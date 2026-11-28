@@ -30,6 +30,30 @@ After the direct S3 PUT succeeds, store the returned `imageKey` exactly as provi
 
 ---
 
+## Catering menu
+
+Separate from the regular Menu: its own table (`CATERING_MENU_TABLE_NAME`), its own dishes, prices and active flags. Written by `catering-settings` (owner only), priced from by `catering-requests`. `PK` = `LOCATION#<locationId>`; `SK` = `DISH#<dishId>` or `PACKAGE#<packageId>`. A PUT replaces the whole item.
+
+DISH# attributes:
+
+| Attribute | Type |
+|---|---|
+| `name` | String (1-120) |
+| `description` | String (0-500) |
+| `pricePerPortion` | Number (kronor incl. VAT, at most two decimals, 0-10000) |
+| `allergens` | List of String (EU 1169/2011 codes) |
+| `dietary` | List of String (`vegetarian`\|`vegan`\|`gluten_free`\|`lactose_free`) |
+| `active` | Boolean |
+| `sort` | Number (0-10000) |
+| `sourceMenuItemId` | String, optional (the regular dish it was copied from) |
+| `imageKey` | String, optional (a key from `pre-signed-url` under `menu-images/<tenantId>/locations/<locationId>/`, or the pre-tenant `menu-images/locations/<locationId>/` and `locations/<locationId>/` shapes a regular dish may still carry; only letters, digits, `.`, `_`, `-` and `/` with no `..`, ending in avif/jpg/jpeg/png/webp, at most 512 characters; may be the same key as a regular dish) |
+| `imageFocus` | Map `{x, y}`, optional (whole numbers 0-100; only checked and stored with an `imageKey`, dropped without one) |
+| `version` | Number (optimistic lock) |
+
+The guest view (`GET /locations/{locationId}/catering/menu`) returns `dishId`, `name`, `description`, `pricePerPortion`, `allergens`, `dietary` and, when set, `imageKey` and `imageFocus`.
+
+---
+
 ## Users
 
 Directory of all registered internal users (staff / owner-user / super-admin). Staff are scoped to one location; owner-users and super-admins have access to all locations. Mirrors Cognito identities for listing/editing - Cognito remains the auth source of truth.

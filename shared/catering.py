@@ -48,7 +48,9 @@ from boto3.dynamodb.types import TypeDeserializer, TypeSerializer
 from botocore.exceptions import ClientError
 
 from shared import dynamo, geo, orders, safe_compare
+from shared import image_focus
 from shared import menu as menu_rules
+from shared.menu_image import own_image_key
 
 CURRENCY = "sek"
 VAT_RATE = 12
@@ -452,7 +454,7 @@ MAX_MENU_PRICE = 10000  # kronor per portion / guest - typo guard
 DISH = "DISH#"
 PACKAGE = "PACKAGE#"
 _DISH_FIELDS = ("name", "description", "pricePerPortion", "allergens", "dietary", "active", "sort",
-                "sourceMenuItemId")
+                "sourceMenuItemId", "imageKey", "imageFocus")
 _PACKAGE_FIELDS = ("name", "description", "pricePerGuest", "dishIds", "minGuests", "active", "sort")
 
 
@@ -493,7 +495,10 @@ def _common(raw, fields):
             "active": active, "sort": whole(raw.get("sort", 0), 0, 10000, "sort")}
 
 
-def validate_dish(raw):
+def validate_dish(raw, tenant_id=None, location_id=None):
+    """The whole DISH# item (a PUT replaces it, so a left-out imageKey removes the photo).
+    imageKey must be this tenant's own menu image for `location_id`; imageFocus is
+    only kept with a key."""
     dish = _common(raw, _DISH_FIELDS)
     dish["pricePerPortion"] = _price(raw.get("pricePerPortion"), "pricePerPortion")
     dish["allergens"] = _codes(raw.get("allergens"), ALLERGENS, "allergens")
@@ -501,6 +506,12 @@ def validate_dish(raw):
     source = text(raw.get("sourceMenuItemId"), "sourceMenuItemId", max_length=128)
     if source:
         dish["sourceMenuItemId"] = source
+    image_key = own_image_key(raw.get("imageKey"), tenant_id, location_id)
+    if image_key:
+        dish["imageKey"] = image_key
+        focus = image_focus.validate(raw).get(image_focus.FIELD)  # only checked with a key
+        if focus:
+            dish["imageFocus"] = focus
     return dish
 
 
@@ -524,7 +535,7 @@ def _menu_view(item, prefix, id_field):
     return {id_field: item["SK"].removeprefix(prefix), **out}
 
 
-_GUEST_DISH = ("dishId", "name", "description", "pricePerPortion", "allergens", "dietary")
+_GUEST_DISH = ("dishId", "name", "description", "pricePerPortion", "allergens", "dietary", "imageKey", "imageFocus")
 _GUEST_PACKAGE = ("packageId", "name", "description", "pricePerGuest", "dishIds", "minGuests")
 
 

@@ -108,9 +108,9 @@ def _origin(settings, location):
     return {"text": text, "position": [Decimal(str(v)) for v in found] if found else None}
 
 
-def _validate(prefix, body, menu):
+def _validate(prefix, body, menu, tenant_id, location_id):
     if prefix == c.DISH:
-        return c.validate_dish(body)
+        return c.validate_dish(body, tenant_id, location_id)
     return c.validate_package(body, {d["dishId"] for d in menu["dishes"]})
 
 
@@ -125,7 +125,7 @@ def _menu(event, method, path):
         return http.respond(200, c.list_catering_menu(location_id, active_only=True))
     collection = next(k for k, v in _KINDS.items() if path in (k, v[0]))
     item_path, prefix, id_field, list_key, limit = _KINDS[collection]
-    tenant.for_jwt(event, location_id=location_id, feature="catering", owner_only=True)
+    ctx = tenant.for_jwt(event, location_id=location_id, feature="catering", owner_only=True)
     table = dynamo.table(c.menu_table())
     menu = c.list_catering_menu(location_id)
     if path == collection:
@@ -133,7 +133,7 @@ def _menu(event, method, path):
             return http.respond(200, {list_key: menu[list_key]})
         if method != "POST":
             return http.respond(405, {"error": "method not allowed"}, {"Allow": "GET, POST"})
-        item = _validate(prefix, http.body(event), menu)
+        item = _validate(prefix, http.body(event), menu, ctx.tenant_id, location_id)
         # shortcut: count read before the write, so two parallel POSTs can pass the limit by one;
         # fine for one owner per location, use a counter item if writers multiply.
         if len(menu[list_key]) >= limit:
@@ -158,7 +158,7 @@ def _menu(event, method, path):
         return http.respond(405, {"error": "method not allowed"}, {"Allow": "PUT, DELETE"})
     body = http.body(event)
     version = c.whole(body.get("version"), 1, 10**9, "version")
-    item = _validate(prefix, body, menu)
+    item = _validate(prefix, body, menu, ctx.tenant_id, location_id)
     item["version"] = version + 1
     try:
         table.put_item(Item={**c.menu_key(location_id, prefix, item_id), **item},

@@ -121,9 +121,122 @@ def test_owner_only_and_tenant_isolation(env):
 
 def test_regular_menu_is_untouched(env):
     dish(env)
+    dish(env, name="Med bild", imageKey=KEY, imageFocus={"x": 10, "y": 90})
     rows = env.res.Table(MENU_TABLE).scan()["Items"]
     assert all(set(r) <= {"PK", "SK", "menuItemId", "name", "description", "price", "category", "imageKey", "active",
                           "alcohol"} for r in rows)
+
+
+# --- dish photos (imageKey from the menu image upload, imageFocus) ---------------------------------
+
+KEY = f"menu-images/{TENANT_A}/locations/{LOC_A}/menu/0b7f6c1e-3a8d-4c1b-9f2e-5d6a7b8c9d0e.webp"
+
+
+def test_dish_photo_and_focus_reach_the_owner_and_the_guest(env):
+    created = dish(env, imageKey=KEY, imageFocus={"x": 20, "y": 75})
+    assert created["imageKey"] == KEY and created["imageFocus"] == {"x": 20, "y": 75}
+    owner = body_of(call(env, "GET", "/dishes"))["dishes"][0]
+    assert owner["imageKey"] == KEY and owner["imageFocus"] == {"x": 20, "y": 75}
+    public = body_of(call(env, "GET", "", public=True))["dishes"][0]
+    assert public["imageKey"] == KEY and public["imageFocus"] == {"x": 20, "y": 75}
+    assert not {"version", "sort", "sourceMenuItemId", "active"} & set(public)
+
+
+def test_legacy_menu_key_shape_is_accepted(env):
+    legacy = f"menu-images/{TENANT_A}/locations/{LOC_A}/lax.JPG"
+    assert dish(env, imageKey=legacy)["imageKey"] == legacy
+
+
+@pytest.mark.parametrize("key", [
+    f"menu-images/{TENANT_B}/locations/{LOC_A}/menu/x.webp",  # another tenant
+    f"menu-images/{TENANT_A}/locations/{LOC_A2}/menu/x.webp",  # another location
+    f"menu-images/{TENANT_A}/locations/{LOC_A}/../{LOC_A2}/x.webp",
+    f"menu-images/{TENANT_A}/locations/{LOC_A}/menu/x.gif",
+    f"menu-images/{TENANT_A}/locations/{LOC_A}/menu/x",
+    f"menu-images/{TENANT_A}/locations/{LOC_A}/menu/{'a' * 512}.webp",
+    f"https://cdn.example.se/menu-images/{TENANT_A}/locations/{LOC_A}/menu/x.webp",
+    123, ["x"], {"key": "x"}, True,
+])
+def test_dish_photo_must_be_this_locations_own(env, key):
+    response = call(env, "POST", "/dishes", {"name": "X", "pricePerPortion": 10, "imageKey": key})
+    assert response["statusCode"] == 400, response
+    assert body_of(call(env, "GET", "/dishes"))["dishes"] == []
+
+
+@pytest.mark.parametrize("focus", [{"x": 101, "y": 5}, {"x": 1.5, "y": 2}, {"x": 5}, "50 50", [50, 50],
+                                   {"x": 5, "y": 5, "z": 1}, {"x": True, "y": 5}, {"x": -1, "y": 5}])
+def test_bad_focus_is_refused(env, focus):
+    response = call(env, "POST", "/dishes", {"name": "X", "pricePerPortion": 10, "imageKey": KEY, "imageFocus": focus})
+    assert response["statusCode"] == 400, response
+
+
+@pytest.mark.parametrize("legacy", ["menu-images/locations/{loc}/menu/abc.jpg", "locations/{loc}/menu/abc.webp"])
+def test_pre_tenant_regular_menu_photo_can_be_copied(env, legacy):
+    """Hämta från menyn copies keys from before tenants (until 2026-10-09)."""
+    key = legacy.format(loc=LOC_A)
+    assert dish(env, imageKey=key)["imageKey"] == key
+
+
+@pytest.mark.parametrize("key", [
+    "menu-images/{t}/locations/{loc}/%2e%2e/%2E%2e/%2e%2e/OTHER/locations/L9/menu/x.jpg",
+    "menu-images/{t}/locations/{loc}/a.html#.png",
+    "menu-images/{t}/locations/{loc}/menu/x.jpg?.png",
+    "menu-images/locations/other-loc/menu/x.jpg",
+])
+def test_encoded_or_foreign_photo_key_is_refused(env, key):
+    body = {"name": "X", "pricePerPortion": 10, "imageKey": key.format(t=TENANT_A, loc=LOC_A)}
+    assert call(env, "POST", "/dishes", body)["statusCode"] == 400
+
+
+@pytest.mark.parametrize("focus", [{"x": 1.5, "y": 2}, "bad", {"x": 101, "y": 0}])
+def test_bad_focus_without_a_photo_is_dropped(env, focus):
+    created = dish(env, imageFocus=focus)
+    assert "imageKey" not in created and "imageFocus" not in created
+
+
+def test_focus_without_a_photo_is_dropped(env):
+    created = dish(env, imageFocus={"x": 10, "y": 10})
+    assert "imageKey" not in created and "imageFocus" not in created
+    assert "imageFocus" not in body_of(call(env, "GET", "/dishes"))["dishes"][0]
+    blank = dish(env, name="Tom", imageKey="", imageFocus={"x": 10, "y": 10})
+    assert "imageKey" not in blank and "imageFocus" not in blank
+
+
+def test_null_focus_keeps_the_photo_centred(env):
+    created = dish(env, imageKey=KEY, imageFocus=None)
+    assert created["imageKey"] == KEY and "imageFocus" not in created
+
+
+@pytest.mark.parametrize("removal", [{}, {"imageKey": None}, {"imageKey": None, "imageFocus": {"x": 1, "y": 1}}])
+def test_put_without_the_photo_removes_it(env, removal):
+    created = dish(env, imageKey=KEY, imageFocus={"x": 30, "y": 40})
+    edit = {"name": "Laxtallrik", "pricePerPortion": 145, "version": created["version"], **removal}
+    put = call(env, "PUT", "/dishes/{dishId}", edit, params={"dishId": created["dishId"]})
+    assert put["statusCode"] == 200, put
+    assert "imageKey" not in body_of(put) and "imageFocus" not in body_of(put)
+    stored = env.res.Table(CATERING_MENU_TABLE).scan()["Items"][0]
+    assert "imageKey" not in stored and "imageFocus" not in stored
+
+
+def test_put_keeps_a_photo_that_is_sent_again(env):
+    created = dish(env, imageKey=KEY, imageFocus={"x": 30, "y": 40})
+    edit = {"name": "Lax", "pricePerPortion": 150, "active": False, "version": created["version"],
+            "imageKey": KEY, "imageFocus": {"x": 30, "y": 40}}
+    put = body_of(call(env, "PUT", "/dishes/{dishId}", edit, params={"dishId": created["dishId"]}))
+    assert put["imageKey"] == KEY and put["imageFocus"] == {"x": 30, "y": 40} and put["version"] == 2
+
+
+def test_public_dish_without_a_photo_has_no_image_fields(env):
+    dish(env)
+    public = body_of(call(env, "GET", "", public=True))["dishes"][0]
+    assert "imageKey" not in public and "imageFocus" not in public
+
+
+def test_validate_dish_without_a_tenant_refuses_a_photo():
+    """The migration calls validate_dish without a tenant: it may not store a key."""
+    assert "imageKey" not in c.validate_dish({"name": "X", "pricePerPortion": 1})
+    with pytest.raises(ValueError):
+        c.validate_dish({"name": "X", "pricePerPortion": 1, "imageKey": KEY})
 
 
 # --- settings ---------------------------------------------------------------------------------

@@ -33,6 +33,10 @@ _TEXT = {
         "confirmed.lead": "Ditt bord är bokat. Välkommen!",
         "changed.subject": "Din bokning är ändrad - {restaurant}",
         "changed.lead": "Restaurangen har ändrat din bokning. Så här ser den ut nu:",
+        "changed_by_guest.subject": "Din bokning är ändrad - {restaurant}",
+        "changed_by_guest.lead": "Din ändring är sparad. Så här ser bokningen ut nu:",
+        "card_added.subject": "Kortet är tillagt - {restaurant}",
+        "card_added.lead": "Kortet är sparat som garanti för din bokning. Inget har dragits.",
         "cancelled_by_guest.subject": "Avbokning bekräftad - {restaurant}",
         "cancelled_by_guest.lead": "Din bokning är avbokad. Hoppas vi ses en annan gång!",
         "cancelled_by_restaurant.subject": "Din bokning är avbokad - {restaurant}",
@@ -66,6 +70,12 @@ _TEXT = {
         "withdraw": "Vill du inte längre få erbjudanden från {restaurant}? Ta tillbaka ditt samtycke här: {link}",
         "sms.confirmed": "{restaurant}: {greeting}Ditt bord är bokat {when}, {guests}.",
         "sms.changed": "{restaurant}: {greeting}Din bokning är ändrad till {when}, {guests}.",
+        "sms.changed_by_guest": "{restaurant}: {greeting}Din ändring är sparad: {when}, {guests}.",
+        "sms.card_added": ("{restaurant}: {greeting}Kortet är tillagt för din bokning {when}, {guests}. "
+                           "Inget har dragits."),
+        # A booking that grew past the card threshold keeps its table: the card is the only step.
+        "sms.card_link": ("{restaurant}: {greeting}Din bokning {when} gäller nu {guests}. "
+                          "Lägg till kort som garanti: {link} Inget dras nu.{fees}"),
         "sms.cancelled_by_guest": "{restaurant}: {greeting}Din bokning {when} är avbokad.",
         "sms.cancelled_by_restaurant": ("{restaurant}: {greeting}Vi är verkligen ledsna, men vi kan tyvärr inte ta emot dig {when} "
                                         "och har därför avbokat ditt bord. Du debiteras ingenting. Vi hoppas få se dig en annan gång. "
@@ -102,6 +112,10 @@ _TEXT = {
         "confirmed.lead": "Your table is booked. See you soon!",
         "changed.subject": "Your booking has changed - {restaurant}",
         "changed.lead": "The restaurant has changed your booking. This is how it looks now:",
+        "changed_by_guest.subject": "Your booking has changed - {restaurant}",
+        "changed_by_guest.lead": "Your change is saved. This is how your booking looks now:",
+        "card_added.subject": "Card added - {restaurant}",
+        "card_added.lead": "Your card is saved as the guarantee for your booking. Nothing has been charged.",
         "cancelled_by_guest.subject": "Cancellation confirmed - {restaurant}",
         "cancelled_by_guest.lead": "Your booking is cancelled. We hope to see you another time!",
         "cancelled_by_restaurant.subject": "Your booking is cancelled - {restaurant}",
@@ -135,6 +149,11 @@ _TEXT = {
         "withdraw": "No longer want offers from {restaurant}? Withdraw your consent here: {link}",
         "sms.confirmed": "{restaurant}: {greeting}Your table is booked {when}, {guests}.",
         "sms.changed": "{restaurant}: {greeting}Your booking is now {when}, {guests}.",
+        "sms.changed_by_guest": "{restaurant}: {greeting}Your change is saved: {when}, {guests}.",
+        "sms.card_added": ("{restaurant}: {greeting}Your card is added for your booking {when}, {guests}. "
+                           "Nothing has been charged."),
+        "sms.card_link": ("{restaurant}: {greeting}Your booking {when} is now for {guests}. "
+                          "Add a card as guarantee: {link} Nothing is charged now.{fees}"),
         "sms.cancelled_by_guest": "{restaurant}: {greeting}Your booking {when} is cancelled.",
         "sms.cancelled_by_restaurant": ("{restaurant}: {greeting}We are truly sorry, but we are unable to host you {when} "
                                         "and have cancelled your table. You will not be charged. We hope to see you another time. "
@@ -167,7 +186,7 @@ _TEXT = {
 }
 
 GUEST_NOTICES = ("confirmed", "changed", "cancelled_by_guest", "cancelled_by_restaurant", "reminder",
-                 "fee_charged", "fee_refunded")
+                 "fee_charged", "fee_refunded", "changed_by_guest", "card_added")
 STAFF_ONLY_NOTICES = ("fee_failed",)
 
 
@@ -187,7 +206,9 @@ def _refund(item):
     """(amount text, reason) of the refund the guest is told about."""
     notice = (item.get("payment") or {}).get("refundNotice") or {}
     return money(notice.get("amount") or 0), notice.get("reason")
-_WITH_LINK = ("confirmed", "changed", "reminder")
+_WITH_LINK = ("confirmed", "changed", "reminder", "changed_by_guest", "card_added")
+# Notices that say the booking changed: the fee sentence follows the lead.
+_CHANGED = ("changed", "changed_by_guest")
 
 
 def fee_sentence(item, lang=None):
@@ -371,7 +392,7 @@ def guest_email(kind, item, tenant_row, location, link):
     subject = _t(lang, f"{kind}.subject", restaurant=name, when=when(item, lang), fee_label=fee_label)
     lead = _t(lang, f"{kind}.lead", amount=amount, fee_label_lower=fee_label.lower(), restaurant=name,
               refund=refund_text)
-    if kind == "changed" and fee_sentence(item, lang):
+    if kind in _CHANGED and fee_sentence(item, lang):
         lead += " " + fee_sentence(item, lang)
     if kind == "fee_charged":
         rows.append((_t(lang, "amount"), amount))
@@ -451,6 +472,12 @@ def guarantee_link_sms(item, tenant_row, location, link, minutes):
     the table is held and the fees of the booking's snapshot."""
     lang = _lang(item)
     snap = item.get("guarantee") if isinstance(item.get("guarantee"), dict) else {}
+    return _t(lang, "sms.guarantee_link", restaurant=restaurant_name(tenant_row, location), when=when(item, lang),
+              guests=_guests(item, lang), link=link, minutes=minutes, fees=_sms_fees(snap, lang))
+
+
+def _sms_fees(snap, lang):
+    """" Avgifter: 800 kr vid uteblivet besök, ..." of a fee snapshot ("" = none)."""
     fees = []
     if int(snap.get("noShowFee") or 0):
         fees.append(_t(lang, "sms.fee_no_show", amount=money(snap["noShowFee"])))
@@ -458,9 +485,18 @@ def guarantee_link_sms(item, tenant_row, location, link, minutes):
     if int(snap.get("lateCancelFee") or 0) and hours:
         fees.append(_t(lang, "sms.fee_late", amount=money(snap["lateCancelFee"]),
                        hours=_t(lang, "g.hour") if hours == 1 else _t(lang, "g.hours", n=hours)))
-    return _t(lang, "sms.guarantee_link", restaurant=restaurant_name(tenant_row, location), when=when(item, lang),
-              guests=_guests(item, lang), link=link, minutes=minutes,
-              fees=_t(lang, "sms.fees" if len(fees) > 1 else "sms.fee", items=", ".join(fees)) if fees else "")
+    return _t(lang, "sms.fees" if len(fees) > 1 else "sms.fee", items=", ".join(fees)) if fees else ""
+
+
+def card_link_sms(item, tenant_row, location, link, snap):
+    """The SMS with the card link of a booking that grew past the card
+    threshold (shared/card_link.py): the table stays booked, the fees are
+    the ones the card will carry (`snap`, öre)."""
+    lang = _lang(item)
+    first = _first_name(item.get("customerName"))
+    return _t(lang, "sms.card_link", restaurant=restaurant_name(tenant_row, location),
+              greeting=_t(lang, "sms.greeting", first=first) if first else "", when=when(item, lang),
+              guests=_guests(item, lang), link=link, fees=_sms_fees(snap or {}, lang))
 
 
 def guest_sms(kind, item, tenant_row, location, link):
@@ -473,7 +509,7 @@ def guest_sms(kind, item, tenant_row, location, link):
               guests=_guests(item, lang),
               contact=contact_line(tenant_row, location) or name, fee_label=fee_label, amount=amount,
               refund=_refund(item)[0])
-    if kind == "changed" and fee_sentence(item, lang):
+    if kind in _CHANGED and fee_sentence(item, lang):
         text += " " + fee_sentence(item, lang)
     if link and kind in _WITH_LINK:
         text += " " + _t(lang, "sms.manage", link=link)
@@ -481,6 +517,18 @@ def guest_sms(kind, item, tenant_row, location, link):
 
 
 # --- restaurant ---------------------------------------------------------------
+
+def _before_guest_change(item):
+    """"2026-09-20 18:00, 3 personer" of the booking before the guest's last
+    change (its guest_changed history entry), or None."""
+    for entry in reversed(item.get("history") or []):
+        if isinstance(entry, dict) and entry.get("action") == "guest_changed":
+            day = entry.get("previousDate") or item.get("date")
+            start = entry.get("previousStartTime") or item.get("startTime")
+            n = int(entry.get("previousPartySize") or item.get("partySize") or 0)
+            return f"{day} {start}, {_guests({'partySize': n}, 'sv')}"
+    return None
+
 
 def staff_email(kind, item, tenant_row, location, admin_url):
     """(subject, text) for the restaurant: a new online booking or a guest
@@ -515,6 +563,12 @@ def staff_email(kind, item, tenant_row, location, admin_url):
     elif kind == "confirmed":
         subject = f"Ny bokning {item['date']} {item['startTime']}, {_guests(item, 'sv')} - {name}"
         lead = "En gäst har bokat bord via er webbplats."
+    elif kind == "changed_by_guest":
+        subject = f"Ändrad bokning {item['date']} {item['startTime']}, {_guests(item, 'sv')} - {name}"
+        lead = "En gäst har ändrat sin bokning."
+        before = _before_guest_change(item)
+        if before:
+            lines.append(f"Tidigare: {before}")
     else:
         subject = f"Avbokning {item['date']} {item['startTime']}, {_guests(item, 'sv')} - {name}"
         lead = "En gäst har avbokat sin bokning. Bordet är frigjort."

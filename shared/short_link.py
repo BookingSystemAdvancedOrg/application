@@ -67,10 +67,12 @@ def _https(value):
     return isinstance(value, str) and value.startswith("https://") and len(value) <= 4096
 
 
-def put_op(code, *, table, target, item, expires, serialize, done_url=None, keep_until=None):
+def put_op(code, *, table, target, item, expires, serialize, done_url=None, keep_until=None, purpose=None):
     """TransactWriteItems Put of the link to `target` for booking `item`
     (tenantId, locationId, reservationId), valid until `expires`; the row
-    itself is kept until `keep_until` (the visit's end) when that is later."""
+    itself is kept until `keep_until` (the visit's end) when that is later.
+    `purpose` "card_needed": the card link of a booking that already holds
+    its table (shared/card_link.py); unset: a pending booking's card page."""
     if not valid_code(code):
         raise ValueError("invalid short link code")
     if not _https(target):
@@ -87,6 +89,8 @@ def put_op(code, *, table, target, item, expires, serialize, done_url=None, keep
     }
     if _https(done_url):
         row["doneUrl"] = done_url
+    if purpose:
+        row["purpose"] = purpose
     return {"Put": {"TableName": table, "Item": serialize(row),
                     "ConditionExpression": "attribute_not_exists(PK)"}}
 

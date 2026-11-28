@@ -322,10 +322,12 @@ def _customer(item, account):
     }, account=account, idempotency_key=f"customer-{item['reservationId']}")
 
 
-def start_setup(item, account):
-    """Customer + SetupIntent on the restaurant's account. Idempotent per booking."""
+def start_setup(item, account, *, extra_metadata=None):
+    """Customer + SetupIntent on the restaurant's account. Idempotent per
+    booking. `extra_metadata`: e.g. a guest change hold's purpose and the
+    booking it changes (shared/guest_change.py)."""
     rid = item["reservationId"]
-    metadata = _metadata(item)
+    metadata = {**_metadata(item), **(extra_metadata or {})}
     customer = _customer(item, account)
     intent = stripe.request("POST", "/v1/setup_intents", {
         "customer": customer["id"],
@@ -570,6 +572,11 @@ def confirm_if_ready(item, now, actor, *, intent=None):
     (possibly updated) item; raises r.InvalidState('card_not_confirmed')
     while the guest hasn't finished, r.InvalidState('expired') if the hold
     ran out first."""
+    if item["status"] in (r.RESERVED, r.ARRIVED) and isinstance(item.get("cardLink"), dict):
+        # A booking that grew past the card threshold keeps its table and its
+        # status: the card of its link is attached as it is (shared/card_link.py).
+        from shared import card_link  # local: card_link imports this module
+        return card_link.attach_if_ready(item, now, actor, intent=intent)
     if item["status"] == r.RESERVED or item["status"] not in (r.PENDING, r.EXPIRED):
         return item
     if item["status"] == r.EXPIRED:

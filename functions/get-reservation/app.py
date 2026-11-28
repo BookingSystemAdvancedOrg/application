@@ -30,6 +30,13 @@ PURPOSE:
     restaurant. The target is never taken from the request (no open
     redirect); the link's tenant must own its location.
 
+    A card link of a RESERVED booking that grew past the card threshold
+    (row purpose card_needed, shared/card_link.py) redirects to its Stripe
+    page while the booking still needs the card and the code is the
+    booking's current link; once the card is in (or the page was completed
+    and the webhook is on its way: Stripe is asked) it answers "Kortet är
+    tillagt". The booking keeps its table either way.
+
     Multi-tenant: staff routes check the token's tenant (staff limited to
     their own location); the guest route resolves the tenant from the
     location. Reads are by key/partition - never Scan.
@@ -49,7 +56,7 @@ from datetime import date
 
 from botocore.exceptions import BotoCoreError, ClientError
 
-from shared import guarantee, http, manage_link, messages, short_link, tenant
+from shared import card_link, guarantee, http, manage_link, messages, short_link, tenant
 from shared import reservations as r
 
 _LIST = "/locations/{locationId}/reservations"
@@ -124,8 +131,8 @@ _CANCELLED = (r.CANCELLED_BY_GUEST, r.CANCELLED_BY_RESTAURANT, r.CANCELLED_CHARG
 _PAGE = """<!doctype html><html lang="sv"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1"><title>{title}</title>
 <meta name="robots" content="noindex"></head>
-<body style="margin:0;background:#f4f2ee;font-family:-apple-system,Segoe UI,Helvetica,Arial,sans-serif;color:#1a1a1a">
-<main style="max-width:460px;margin:12vh auto;padding:32px 28px;background:#fdfaf6;border-radius:10px;line-height:1.5">
+<body style="margin:0;padding:0 16px;background:#f4f2ee;font-family:-apple-system,Segoe UI,Helvetica,Arial,sans-serif;color:#1a1a1a">
+<main style="box-sizing:border-box;max-width:460px;margin:12vh auto;padding:32px 28px;background:#fdfaf6;border-radius:10px;line-height:1.5;overflow-wrap:anywhere">
 <h1 style="font-size:20px;margin:0 0 8px">{title}</h1>{body}</main></body></html>"""
 _SECURITY = {"Cache-Control": "no-store", "Referrer-Policy": "no-referrer", "X-Robots-Tag": "noindex"}
 
@@ -178,7 +185,9 @@ def _short(event):
         return _expired()
     now = r.now_utc()
     status = item.get("status")
-    held = isinstance(item.get("pendingExpiresAt"), str) and r.parse_iso(item["pendingExpiresAt"]) > now
+    if row.get("purpose") == card_link.PURPOSE:
+        return _card_needed_link(ctx, row, item, code, now)
+    held =isinstance(item.get("pendingExpiresAt"), str) and r.parse_iso(item["pendingExpiresAt"]) > now
     if status == r.PENDING and held and short_link.open_at(row, now):
         return _redirect(row["target"])
     if status in _BOOKED:
@@ -188,6 +197,26 @@ def _short(event):
                      [f"Kortet är tillagt och bordet hos {messages.restaurant_name(ctx.tenant, ctx.location)} "
                       "är bokat. Bekräftelsen kommer i ett sms."])
     return _expired(ctx, cancelled=status in _CANCELLED)
+
+
+def _card_needed_link(ctx, row, item, code, now):
+    """The card link of a booking that grew past the card threshold
+    (shared/card_link.py): the booking keeps its table whatever happens
+    here. Only the booking's current link leads to the card page; a link a
+    resend replaced still says "Kortet är tillagt" once its page was done."""
+    name = messages.restaurant_name(ctx.tenant, ctx.location)
+    current = (item.get("cardLink") or {}).get("code") == code
+    if card_link.page_done(item, code):
+        return _html(200, "Kortet är tillagt",
+                     [f"Kortet är sparat som garanti för din bokning hos {name}. Inget har dragits."])
+    if item.get("status") in _CANCELLED:
+        return _expired(ctx, cancelled=True)
+    if current and card_link.waiting(item) and short_link.open_at(row, now):
+        return _redirect(row["target"])
+    contact = messages.contact_line(ctx.tenant, ctx.location)
+    return _html(404, "Länken har gått ut",
+                 ["Din bokning finns kvar.",
+                  f"Frågor? Ring {name} på {contact}." if contact else f"Frågor? Kontakta {name}."])
 
 
 _ROUTES = {_LIST: _list, _ONE: _one, _GUEST: _guest, _SHORT: _short}

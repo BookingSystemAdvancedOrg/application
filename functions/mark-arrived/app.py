@@ -11,7 +11,11 @@ TRIGGER:
           or, on its own, a new end: {"endTime", "overrideRule"}
           (extend / shorten, docs/RESERVATIONS.md "Booking length")
           A changed partySize also restamps the card guarantee's fees and
-          answers partyChange (docs/RESERVATIONS.md "Changing the party")
+          answers partyChange (docs/RESERVATIONS.md "Changing the party");
+          a reserved booking that grows past the card threshold without a
+          card gets the card link by SMS (shared/card_link.py, Stripe
+          Checkout page, the table and status stay); {"sendCardLink": true}
+          sends it again (at most 3 per booking)
     POST  /locations/{locationId}/reservations/{reservationId}/payment
           {"action": "charge"}                 charge / retry the fee
           {"action": "refund", "amount": öre,  refund (owner only; amount
@@ -59,7 +63,15 @@ ENV_VARS:
     ENVIRONMENT, TENANT_TABLE_NAME, LOCATION_TABLE_NAME, LOCATION_ID_INDEX_NAME,
     PUBLISHED_LAYOUT_SNAPSHOT_TABLE_NAME, SLOT_OCCUPANCY_TABLE_NAME,
     RESERVATION_TABLE_NAME, USER_TABLE_NAME,
-    STRIPE_SECRET_ARN, STRIPE_API_VERSION (fees and refunds)
+    STRIPE_SECRET_ARN, STRIPE_API_VERSION (fees, refunds, the card link page)
+    NOTIFICATION_FUNCTION_NAME (notification:live alias ARN: the card link
+        SMS, RequestResponse; unset: no link, cardLinkSkipped sms_unavailable)
+    SHORT_LINK_BASE (the SMS link's short form; unset: no link)
+
+AWS RESOURCE ACCESS:
+    Item access on the reservation and slot occupancy tables, read on the
+    published layouts, GetSecretValue on the Stripe key,
+    lambda:InvokeFunction on notification:live only (the card link SMS).
 
 Full details: docs/RESERVATIONS.md
 """
@@ -70,7 +82,7 @@ from decimal import Decimal
 
 from botocore.exceptions import BotoCoreError, ClientError
 
-from shared import availability, booking_rules, guarantee, http, refunds, table_names, tenant
+from shared import availability, booking_rules, card_link, guarantee, http, refunds, table_names, tenant
 from shared import reservations as r
 from shared import stripe_client as stripe
 
@@ -79,7 +91,8 @@ _EDIT = "/locations/{locationId}/reservations/{reservationId}"
 _PAYMENT = "/locations/{locationId}/reservations/{reservationId}/payment"
 _ARRIVE_EARLY = timedelta(hours=3)
 _EDIT_FIELDS = {"date", "startTime", "tableIds", "partySize", "name", "email",
-                "phone", "notes", "language", "notifyGuest", "endTime", "overrideRule", "waiveCard"}
+                "phone", "notes", "language", "notifyGuest", "endTime", "overrideRule", "waiveCard",
+                "sendCardLink"}
 _EXTEND_STEP = 15  # minutes (booking_rules.TIME_STEP)
 
 
@@ -402,14 +415,14 @@ def _party_fees(ctx, item, party, now, waive):
     elif item["status"] == r.RESERVED and item.get("source") != "walk_in":
         required_now = guarantee.required(ctx.location, ctx.tenant, party)
         if needed and waive:
-            drops.append("cardNeeded")
+            drops += ["cardNeeded", "cardLink"]
             waived = True
             entries.append(r.history_entry("guarantee_waived", ctx.sub, now))
         elif needed:
             if required_now:
                 sets["cardNeeded"] = guarantee.card_needed(ctx.location, party, needed.get("since") or r.iso(now))
             else:
-                drops.append("cardNeeded")
+                drops += ["cardNeeded", "cardLink"]  # an open card page is closed after the write
         elif required_now and party > old and not guarantee.required(ctx.location, ctx.tenant, old):
             if waive:
                 waived = True
@@ -426,8 +439,7 @@ def _party_fees(ctx, item, party, now, waive):
         "from": old, "to": party, "noShowFee": fees[0], "lateCancelFee": fees[1],
         "previousNoShowFee": previous[0], "previousLateCancelFee": previous[1], "currency": currency,
         "cardOnFile": bool(item.get("stripePaymentMethodId")), "cardRequired": "cardNeeded" in sets,
-        # No sender exists for a booking that already holds its table: see
-        # docs/RESERVATIONS.md "Changing the party" (blockers).
+        # Set once the card link SMS went out, after the write (_card_link).
         "cardLinkSent": False, "cardWaived": waived, "notified": False,
     }
     if cutoff is not None:
@@ -439,7 +451,7 @@ def _waive_card(ctx, item, now):
     """Staff skip the missing card of a booking that grew past the threshold:
     item.cardNeeded is cleared (logged), version guarded."""
     entry = r.history_entry("guarantee_waived", ctx.sub, now)
-    new_item = {k: v for k, v in item.items() if k != "cardNeeded"}
+    new_item = {k: v for k, v in item.items() if k not in ("cardNeeded", "cardLink")}
     version = int(item.get("version", 0))
     new_item.update({"updatedAt": r.iso(now), "updatedBy": ctx.sub, "version": version + 1,
                      "history": (item.get("history") or []) + [entry]})
@@ -447,7 +459,8 @@ def _waive_card(ctx, item, now):
         "TableName": r.reservation_table(),
         "Key": r.serialize(r.reservation_key(item["locationId"], item["date"], item["reservationId"])),
         "UpdateExpression": "SET updatedAt = :now, updatedBy = :by, version = :next, "
-                            "history = list_append(if_not_exists(history, :empty), :entry) REMOVE cardNeeded",
+                            "history = list_append(if_not_exists(history, :empty), :entry) "
+                            "REMOVE cardNeeded, cardLink",
         "ConditionExpression": "#s = :status AND (attribute_not_exists(version) OR version = :v)",
         "ExpressionAttributeNames": {"#s": "status"},
         "ExpressionAttributeValues": r.serialize({
@@ -457,7 +470,43 @@ def _waive_card(ctx, item, now):
     return new_item
 
 
-def _edit(event, ctx, item):
+def _link_closes(before, after):
+    """The edit drops an open card link (need waived or gone, a new date or
+    time): its page is closed after the write."""
+    link = before.get("cardLink")
+    return isinstance(link, dict) and not link.get("doneAt") and not isinstance(after.get("cardLink"), dict)
+
+
+def _link_will_text(ctx, after, now, notify):
+    """The card link SMS goes out right after this write (_card_link without
+    force): the change notice then skips its own SMS (the card link text says
+    the time and the party), the email still goes."""
+    if not notify or not isinstance(after.get("cardNeeded"), dict):
+        return False
+    link = after.get("cardLink") if isinstance(after.get("cardLink"), dict) else None
+    if link and not link.get("smsFailed"):
+        return False
+    return (card_link.blocked(after, ctx.location, now) is None
+            and bool(guarantee.stripe_account(ctx.tenant, ctx.location)))
+
+
+def _card_link(ctx, after, now, lambda_context, *, force=False, notify=True):
+    """After a committed edit: the card link SMS of a booking that needs a
+    card (shared/card_link.py), once per need (again with force, at most
+    card_link.MAX_SENDS per booking). Not again by itself after a definite
+    failure only (smsFailed; an unconfirmed SMS may have gone out). Returns
+    (booking, sent, reason not sent)."""
+    if not isinstance(after.get("cardNeeded"), dict):
+        return after, False, None
+    link = after.get("cardLink") if isinstance(after.get("cardLink"), dict) else None
+    if not force and link and not link.get("smsFailed"):
+        return after, False, "already_sent"
+    if not notify and not force:
+        return after, False, "notify_off"
+    return card_link.send(ctx, after, now, ctx.sub, lambda_context=lambda_context)
+
+
+def _edit(event, ctx, item, lambda_context=None):
     data = http.body(event, allowed=_EDIT_FIELDS)
     notify = r.notify_flag(data)
     data.pop("notifyGuest", None)
@@ -467,13 +516,27 @@ def _edit(event, ctx, item):
     waive = data.pop("waiveCard", False)
     if not isinstance(waive, bool):
         raise ValueError("waiveCard must be true or false")
+    send_link = data.pop("sendCardLink", False)
+    if not isinstance(send_link, bool):
+        raise ValueError("sendCardLink must be true or false")
     if "endTime" in data:
         if set(data) != {"endTime"}:
             raise ValueError("endTime is changed on its own")
         new_item = _extend(ctx, item, data["endTime"], override, r.now_utc())
         return r.staff_view(new_item or item)
     if not data and waive and isinstance(item.get("cardNeeded"), dict):
-        return r.staff_view(_waive_card(ctx, item, r.now_utc()))
+        waived = _waive_card(ctx, item, r.now_utc())
+        card_link.close(item)
+        return r.staff_view(waived)
+    if not data and send_link:
+        if not isinstance(item.get("cardNeeded"), dict):
+            raise r.InvalidState("no_card_needed")
+        stored, sent, reason = _card_link(ctx, item, r.now_utc(), lambda_context, force=True)
+        view = r.staff_view(stored)
+        view["cardLinkSent"] = sent
+        if reason:
+            view["cardLinkSkipped"] = reason
+        return view
     if not data:
         raise ValueError("nothing to update")
     now = r.now_utc()
@@ -588,12 +651,18 @@ def _edit(event, ctx, item):
     new_item.pop("notice", None)
     if {"date", "startTime"} & set(changes):
         new_item.pop("reminderSentAt", None)  # a new time earns a new reminder
+        # The card page closes at the old start and its short link row lives
+        # until the old end: a new time gets a new link.
+        new_item.pop("cardLink", None)
+    link_closes = _link_closes(item, new_item)
     # The guest hears about a new date/time or party (not about a table swap):
     # one notice, whatever mix changed. A party change of a booking not
     # reserved (pending, arrived) is no news to the guest.
     party_news = party_change is not None and item["status"] == r.RESERVED
     if notify and (({"date", "startTime"} & set(changes)) or party_news) and r.can_be_notified(new_item):
         new_item["notice"] = r.notice(r.NOTICE_CHANGED, now)
+        if _link_will_text(ctx, new_item, now, notify):
+            new_item["notice"]["smsBy"] = "card_link"
         if party_change:
             party_change["notified"] = True
     for field in ("customerEmail", "customerPhone", "notes"):
@@ -638,9 +707,22 @@ def _edit(event, ctx, item):
             "ExpressionAttributeValues": r.serialize({":d": new_item["date"], ":ttl": new_item["ttl"]}),
         }})
     r.transact(ops)
-    view = r.staff_view(new_item)
+    if link_closes:
+        card_link.close(item)
+    stored, sent, reason = new_item, False, None
+    if party_change is not None or send_link or link_closes:
+        stored, sent, reason = _card_link(ctx, new_item, now, lambda_context, force=send_link,
+                                          notify=notify)
+    view = r.staff_view(stored)
     if party_change:
+        party_change["cardLinkSent"] = sent
+        if party_change["cardRequired"] and not sent and reason:
+            party_change["cardLinkSkipped"] = reason
         view["partyChange"] = party_change
+    elif send_link or (link_closes and isinstance(new_item.get("cardNeeded"), dict)):
+        view["cardLinkSent"] = sent
+        if reason:
+            view["cardLinkSkipped"] = reason
     return view
 
 
@@ -675,7 +757,7 @@ def handler(event, context):
             return http.respond(200, r.staff_view(updated))
         if path == _PAYMENT:
             return http.respond(200, r.staff_view(_payment(event, ctx, item)))
-        return http.respond(200, _edit(event, ctx, item))
+        return http.respond(200, _edit(event, ctx, item, context))
     except tenant.TenantError as exc:
         return exc.response()
     except r.NotFound:

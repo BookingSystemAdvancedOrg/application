@@ -16,7 +16,11 @@ PURPOSE:
                                      a phone booking's only path: the
                                      SetupIntent of its Checkout page
                                      (setup_intent_data.metadata) is stored
-                                     on the booking then)
+                                     on the booking then); metadata.purpose
+                                     card_needed: the card of a reserved
+                                     booking that grew past the threshold is
+                                     attached, status and tables unchanged
+                                     (shared/card_link.py)
       payment_intent.succeeded       a fee whose result was unknown
       payment_intent.payment_failed  (Stripe unreachable / processing) ->
                                      *_charged / *_charge_failed
@@ -64,7 +68,7 @@ import time
 import boto3
 from botocore.exceptions import BotoCoreError, ClientError
 
-from shared import feature_hooks, guarantee, refunds, tenant
+from shared import card_link, feature_hooks, guarantee, refunds, tenant
 from shared import reservations as r
 from shared import stripe_client as stripe
 
@@ -126,7 +130,18 @@ def _booking(obj, account):
 
 def _setup_succeeded(obj, account, now):
     item = _booking(obj, account)
+    purpose = (obj.get("metadata") or {}).get("purpose")
+    if item and purpose == card_link.PURPOSE:
+        # A booking that grew past the card threshold: the card is attached,
+        # its status and tables stay as they are.
+        try:
+            done = card_link.attach_if_ready(item, now, "stripe", intent=guarantee.with_card_details(obj, account))
+        except r.InvalidState as exc:
+            return f"ignored:{exc.code}"
+        return "card_attached" if done.get("stripePaymentMethodId") and done is not item else "ignored"
     if not item or item["status"] != r.PENDING:
+        # Also a guest change hold's card (purpose change): the guest's own
+        # POST .../change/{holdId}/confirm makes the swap (shared/guest_change.py).
         return "ignored"
     try:
         guarantee.confirm_if_ready(item, now, "stripe", intent=guarantee.with_card_details(obj, account))

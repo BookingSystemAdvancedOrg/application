@@ -15,6 +15,13 @@ TRIGGER:
     POST   /locations/{locationId}/holds             -- Auth: NONE (guests)
     DELETE /locations/{locationId}/holds/{holdId}    -- Auth: NONE, header
                                                          X-Manage-Token
+    GET/POST /locations/{locationId}/reservations/{reservationId}/change
+    POST   .../reservations/{reservationId}/change/{holdId}/confirm
+    DELETE .../reservations/{reservationId}/change/{holdId}
+                                    -- Auth: NONE, header X-Manage-Token (the
+                                       guest changes party, time or table:
+                                       shared/guest_change.py; the pick has
+                                       the table hold's bot check and limit)
 
 TABLE HOLDS:
     The guest picks their table(s) and confirms them (POST .../holds with
@@ -198,7 +205,8 @@ from botocore.exceptions import BotoCoreError, ClientError, ConnectionClosedErro
 from zoneinfo import ZoneInfo
 
 from shared import availability, booking_rules, consent, guarantee, http, manage_link, marketing
-from shared import bot_check, messages, payment_domains, request_guard, short_link, site, sms, table_names, tenant
+from shared import bot_check, guest_change, messages, payment_domains, request_guard, short_link, site, sms
+from shared import table_names, tenant
 from shared import reservations as r
 from shared import stripe_client as stripe
 
@@ -211,6 +219,11 @@ _CONFIRM = "/locations/{locationId}/reservations/{reservationId}/confirm"
 _HOLDS = "/locations/{locationId}/holds"
 _HOLD = "/locations/{locationId}/holds/{holdId}"
 _RESEND = "/locations/{locationId}/reservations/{reservationId}/guarantee-link"
+_CHANGE = "/locations/{locationId}/reservations/{reservationId}/change"
+_CHANGE_HOLD = "/locations/{locationId}/reservations/{reservationId}/change/{holdId}"
+_CHANGE_CONFIRM = "/locations/{locationId}/reservations/{reservationId}/change/{holdId}/confirm"
+_METHODS = {_ONLINE: ("POST",), _MANUAL: ("POST",), _CONFIRM: ("POST",), _HOLDS: ("POST",), _HOLD: ("DELETE",),
+            _RESEND: ("POST",), _CHANGE: ("GET", "POST"), _CHANGE_HOLD: ("DELETE",), _CHANGE_CONFIRM: ("POST",)}
 _HOLD_FIELDS = {"date", "startTime", "tableIds", "partySize", "turnstileToken"}
 _ONLINE_FIELDS = {
     "date", "startTime", "tableIds", "partySize", "name", "email", "phone",
@@ -1087,14 +1100,56 @@ def _confirm(event):
     return http.respond(200, r.guest_view(item, ctx.location, now=now))
 
 
+def _guest_booking(event):
+    """(ctx, booking) of a guest route: the booking's own manage token, a
+    wrong one answers like an unknown booking (404)."""
+    location_id = http.path_id(event, "locationId")
+    ctx = tenant.for_public(location_id, feature="reservations")
+    item = r.load(location_id, http.path_id(event, "reservationId"))
+    if not manage_link.matches(item, http.header(event, "x-manage-token")):
+        raise r.NotFound
+    return ctx, item
+
+
+def _change(event, method):
+    """The guest changes their own booking (shared/guest_change.py)."""
+    ctx, item = _guest_booking(event)
+    now = r.now_utc()
+    if method == "GET":
+        return http.respond(200, guest_change.options(ctx, item, http.query(event), now))
+    data = http.body(event, allowed=guest_change.FIELDS)
+    # Each pick blocks tables for 15 minutes: the table hold's limit and bot check.
+    request_guard.check([("hold-ip", http.source_ip(event), *HOLD_IP_LIMIT)], now)
+    bot_check.verify(event, "change")
+    return http.respond(201, guest_change.hold(ctx, item, data, now))
+
+
+def _change_confirm(event):
+    ctx, item = _guest_booking(event)
+    http.body(event, allowed=set(), required=False)
+    status, body = guest_change.confirm(ctx, item, http.path_id(event, "holdId"), r.now_utc())
+    return http.respond(status, body)
+
+
+def _change_release(event):
+    _ctx, item = _guest_booking(event)
+    http.body(event, allowed=set(), required=False)
+    return http.respond(200, guest_change.release(item, http.path_id(event, "holdId"), r.now_utc()))
+
+
 def handler(event, context):
     method, path = http.route(event)
-    if path not in (_ONLINE, _MANUAL, _CONFIRM, _HOLDS, _HOLD, _RESEND):
+    if path not in _METHODS:
         return http.error(404, "not found")
-    allowed = "DELETE" if path == _HOLD else "POST"
-    if method != allowed:
-        return http.respond(405, {"error": "method not allowed"}, {"Allow": allowed})
+    if method not in _METHODS[path]:
+        return http.respond(405, {"error": "method not allowed"}, {"Allow": ", ".join(_METHODS[path])})
     try:
+        if path == _CHANGE:
+            return _change(event, method)
+        if path == _CHANGE_CONFIRM:
+            return _change_confirm(event)
+        if path == _CHANGE_HOLD:
+            return _change_release(event)
         if path == _HOLDS:
             return _hold(event)
         if path == _HOLD:

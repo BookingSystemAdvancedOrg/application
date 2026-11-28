@@ -212,11 +212,13 @@ def load_facts(tenant_id, row):
         connection = _guard(lambda: table(os.environ["GOOGLE_BUSINESS_TABLE_NAME"]).get_item(
             Key={"PK": f"TENANT#{tenant_id}", "SK": "CONNECTION"}).get("Item") or {})
         f.google_connected = None if connection is None else connection.get("status") == "connected"
+    layout_on = rule.applies(rule.BY_ID["layout"], features)
     for loc in sorted(tenant.list_locations(tenant_id), key=lambda r: (str(r.get("name") or ""), r["locationId"])):
         lid = loc["locationId"]
         lf = rule.LocationFacts(location_id=lid, name=str(loc.get("name") or ""), has_hours=_has_hours(loc),
-                                active_menu_items=_guard(lambda: _menu_items(lid)),
-                                live_layout=_guard(lambda: _live_layout(lid)))
+                                active_menu_items=_guard(lambda: _menu_items(lid)))
+        if layout_on:
+            lf.live_layout = _guard(lambda: _live_layout(lid))
         if features.get("ordering"):
             printers = _guard(lambda: _printers(lid))
             if printers is not None:

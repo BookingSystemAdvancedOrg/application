@@ -12,8 +12,10 @@ THE RULE (docs/SETUP-CHECKLIST.md):
       - a location step (hours, menu, printers, layout, google, phone) at
         every location of the tenant; a tenant without locations is never
         complete.
-    A step applies when the plan has its feature (printers: ordering,
-    google: googleBusiness, phone: phoneAgent); the rest always apply.
+    A step applies when the plan has its feature, or any of them for a
+    tuple (printers: ordering; layout: reservations or ordering; stripe:
+    any feature that takes money online, PAYMENT_FEATURES; google:
+    googleBusiness; phone: phoneAgent); the rest always apply.
     Skipped = the owner pressed "Hoppa över" (SETUPSKIP# rows) or used the
     step's own skip ("Inga skrivare än" for printers, "Vi har ingen
     Google-profil" for google). Every step except dpa can be skipped: the
@@ -29,11 +31,18 @@ fails for a step that returns no state.
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from typing import Callable, Optional
+from typing import Callable, Optional, Union
 
 DONE, SKIPPED, OPEN = "done", "skipped", "open"
 STATES = (DONE, SKIPPED, OPEN)
 TENANT, LOCATION = "tenant", "location"
+
+# Features that take card payments through the restaurant's Stripe account:
+# card guarantee (reservations), order payments (ordering), gift cards,
+# event tickets (events) and catering prepayments and invoices.
+PAYMENT_FEATURES = ("reservations", "ordering", "giftCards", "events", "catering")
+# The table map: bookings and table orders.
+LAYOUT_FEATURES = ("reservations", "ordering")
 
 # The phone assistant's five sub-steps (admin features/phone-agent/setup.ts).
 PHONE_SUBSTEPS = ("namn", "tider", "nummer", "koppla", "prova")
@@ -76,7 +85,8 @@ class Step:
     scope: str            # TENANT or LOCATION
     # facts, location (None for a tenant step) -> True done, False not done, None unknown
     check: Callable
-    feature: Optional[str] = None
+    # a key, or a tuple meaning any of them; None always applies
+    feature: Union[str, tuple, None] = None
     skippable: bool = True
     # facts, location -> True when the step's own skip is on
     own_skip: Optional[Callable] = None
@@ -114,9 +124,9 @@ STEPS: tuple[Step, ...] = (
     Step("printers", "Kvittoskrivare", "Receipt printers", LOCATION, lambda f, loc: _positive(loc.printers),
          feature="ordering", own_skip=lambda f, loc: loc.printers_skipped),
     Step("layout", "Publicera och aktivera en bordslayout", "Table layout live", LOCATION,
-         lambda f, loc: loc.live_layout),
+         lambda f, loc: loc.live_layout, feature=LAYOUT_FEATURES),
     Step("stripe", "Slutför Stripe för kortbetalningar", "Stripe for card payments", TENANT,
-         lambda f, _: f.stripe_ready),
+         lambda f, _: f.stripe_ready, feature=PAYMENT_FEATURES),
     Step("staff", "Bjud in personal", "Staff invited", TENANT, lambda f, _: _positive(f.staff_count)),
     Step("google", "Google-profil (valfritt)", "Google profile (optional)", LOCATION, _google_done,
          feature="googleBusiness", own_skip=lambda f, loc: loc.google_skipped),
@@ -131,7 +141,12 @@ def skip_key(step_id: str, location_id: Optional[str] = None) -> str:
 
 
 def applies(step: Step, features: dict) -> bool:
-    return step.feature is None or bool((features or {}).get(step.feature))
+    features = features or {}
+    if step.feature is None:
+        return True
+    if isinstance(step.feature, tuple):
+        return any(features.get(k) for k in step.feature)
+    return bool(features.get(step.feature))
 
 
 def _state(step: Step, f: Facts, loc: Optional[LocationFacts]) -> dict:

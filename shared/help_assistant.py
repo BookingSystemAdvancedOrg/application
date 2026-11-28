@@ -38,7 +38,7 @@ from functools import lru_cache
 from pathlib import Path
 from typing import Optional
 
-from shared import help_dates, staff_access
+from shared import help_dates, setup_checklist, staff_access
 
 HERE = Path(__file__).parent
 APPS = ("admin", "console")
@@ -365,6 +365,11 @@ def visible(doc: dict, *, role: str, features: dict, staff_insights: bool = True
         keys = feature if isinstance(feature, list) else [feature]
         if not any(features.get(k) for k in keys):
             return False
+    # A Kom igång guide (setup) follows its checklist step: hidden when the
+    # plan has none of the step's features, as on Översikt.
+    step = setup_checklist.BY_ID.get(doc.get("setup") or "")
+    if step and not setup_checklist.applies(step, features):
+        return False
     if doc.get("insights") and role != "owner_user" and not staff_insights:
         return False
     return True

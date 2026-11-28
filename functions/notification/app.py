@@ -17,6 +17,12 @@ PURPOSE:
       notice type               guest (email + SMS*)      restaurant (email)
       confirmed                 confirmation + link       new online booking
       changed                   new date/time + link      -
+      changed_by_guest          new booking + link        guest changed it
+                                (the guest changed it     (any source)
+                                from the manage link)
+      card_added                card saved + terms        -
+                                (the card link of a booking that grew past
+                                the threshold; texted like the link)
       cancelled_by_guest        cancellation receipt      guest cancelled
       cancelled_by_restaurant   cancellation notice       -
       reminder                  reminder + cancel link    -
@@ -426,8 +432,16 @@ def _reservation(record):
     # (a developer's test booking must never end in a silent skip); reminders
     # still follow it so seeded bookings with fake numbers are not texted.
     dev_test = os.environ.get("ENVIRONMENT") == "dev" and kind != "reminder"
+    # The card of a link Booqy texted (cardLink): the guest hears it the same way.
     sms_on = (settings["sms"] or kind == "cancelled_by_restaurant" or dev_test
-              or (kind == "confirmed" and isinstance(new.get("guaranteeLink"), dict)))
+              or (kind == "confirmed" and isinstance(new.get("guaranteeLink"), dict))
+              or (kind == "card_added" and isinstance(new.get("cardLink"), dict)))
+    if phone and new["notice"].get("smsBy") == "card_link":
+        # Staff changed the booking and the card link SMS (mark-arrived) says
+        # the new time and party: one SMS, not two. The email still goes.
+        logger.info(json.dumps({"skipped": "guest_sms", "reason": "card_link",
+                                "reservationId": new.get("reservationId")}))
+        phone = None
     if phone and sms_on and not sms_allowed(phone):
         logger.info(json.dumps({"skipped": "guest_sms", "reason": "country",
                                 "reservationId": new.get("reservationId")}))
@@ -451,8 +465,9 @@ def _reservation(record):
             logger.exception("guest_sms failed for %s", new.get("reservationId"))
 
     staff_to = location.get("email") or tenant_row.get("replyToEmail")
-    staff_wanted = staff_only or (kind in _STAFF_NOTICES and new.get("source") == "online"
-                                  and settings["staffEmails"])
+    # A guest's own change is news to the restaurant whoever made the booking.
+    staff_wanted = staff_only or (settings["staffEmails"] and (
+        (kind in _STAFF_NOTICES and new.get("source") == "online") or kind == "changed_by_guest"))
     if staff_wanted and staff_to:
         try:
             subject, text = messages.staff_email(kind, new, tenant_row, location,

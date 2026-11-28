@@ -4080,8 +4080,12 @@ paths:
         pending booking with a snapshot and no card yet. A booking WITHOUT a card
         whose party grew past the location's minPartySize keeps its table
         and gets `cardNeeded` (the amounts that will apply); `waiveCard`
-        skips that (history `guarantee_waived`), alone it clears an existing `cardNeeded`. No card link is sent yet
-        (`partyChange.cardLinkSent` is always false). The guest gets the
+        skips that (history `guarantee_waived`), alone it clears an existing `cardNeeded`. A reserved booking
+        that newly needs the card gets the card link by SMS right after the write (a Stripe Checkout page in
+        mode setup on the restaurant's account, behind a short `/k/` link; the table and the status stay):
+        `partyChange.cardLinkSent` true, else `cardLinkSkipped` says why. `sendCardLink: true` on its own
+        texts it again (at most 3 per booking; 409 `no_card_needed` without a `cardNeeded`), the answer
+        then carries `cardLinkSent` / `cardLinkSkipped` at the top level. The guest gets the
         `changed` notice (also for a party-only change, with the no-show
         fee sentence when the booking has fees) unless `notifyGuest` is
         false. A repeated identical PATCH changes nothing.
@@ -4180,7 +4184,10 @@ paths:
         Checkout or the booking's manage page on the restaurant's site) while the booking is pending and its
         hold runs; once the card is added, to the booking's manage page (or a short "booked" page). Otherwise a
         Swedish HTML page (404) saying the link has expired and how to reach the restaurant. The target is never
-        read from the request. Code: 10 letters or digits.
+        read from the request. Code: 10 letters or digits. The card link of a reserved booking that grew past the
+        card threshold redirects to its Stripe page while the card is still needed and the code is the booking's
+        newest; "Kortet är tillagt" (200) once the card is in or the page was completed; the booking keeps its
+        table either way.
       security: []
       parameters:
         - name: code
@@ -4373,6 +4380,206 @@ paths:
           $ref: '#/components/responses/ReservationConflict'
         '503':
           $ref: '#/components/responses/ReservationServiceUnavailable'
+
+  /locations/{locationId}/reservations/{reservationId}/change:
+    parameters:
+      - $ref: '#/components/parameters/LocationId'
+      - $ref: '#/components/parameters/ReservationId'
+      - $ref: '#/components/parameters/ManageToken'
+    get:
+      tags:
+        - Reservations
+      summary: The guest's options for a change (manage link)
+      operationId: getGuestChangeOptions
+      description: |
+        Public, with the `X-Manage-Token`. The guest view of the availability (the shape of
+        `GET /availability?partySize=`) for `date` (default the booking's) and `partySize` (default the
+        booking's), with the booking's own tables counted as free; `cardRequired` says whether that party
+        would need the card. 409 `not_changeable` / `change_closed` as for POST.
+      security: []
+      x-required-groups: []
+      parameters:
+        - name: date
+          in: query
+          required: false
+          schema: {type: string, format: date}
+        - name: partySize
+          in: query
+          required: false
+          schema: {type: string, pattern: '^[0-9]{1,2}$'}
+      responses:
+        '200':
+          description: The options.
+          headers:
+            Cache-Control:
+              $ref: '#/components/headers/CacheControlNoStore'
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: true
+                properties:
+                  slots:
+                    type: array
+                    items:
+                      type: object
+                      additionalProperties: true
+                  cardRequired:
+                    type: boolean
+        '400':
+          $ref: '#/components/responses/NoStoreBadRequest'
+        '404':
+          $ref: '#/components/responses/ReservationNotFound'
+        '409':
+          $ref: '#/components/responses/ReservationConflict'
+        '503':
+          $ref: '#/components/responses/ReservationServiceUnavailable'
+    post:
+      tags:
+        - Reservations
+      summary: The guest picks a new party, time or table (manage link)
+      operationId: holdGuestChange
+      description: |
+        Public, with the `X-Manage-Token`, and the bot check and limits of a table hold (the post must
+        come through the site's AWS WAF). Holds the new table(s) for 15 minutes as a change hold: they are
+        unavailable to every other guest at once and free again by themselves at `expiresAt`. The booking
+        stays exactly as it is until `POST .../change/{holdId}/confirm`. A new pick lets the previous one go.
+        Missing fields keep the booking's own. The online booking rules apply (horizon, lead time, opening
+        hours, special days, the online table options, maxPartySizeOnline); the booking's own tables count as
+        free. 409 `not_changeable` (not reserved, a walk-in, a fee charge started), `change_closed` (under
+        30 minutes to the start, or inside the late-cancellation cutoff of a card booking: the restaurant
+        handles it), `table_taken`; 400 `nothing to change` and the booking's validation messages.
+      security: []
+      x-required-groups: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              properties:
+                date: {type: string, format: date}
+                startTime: {type: string, pattern: '^([01][0-9]|2[0-3]):[0-5][0-9]$'}
+                tableIds: {type: array, items: {type: string}, minItems: 1, maxItems: 6}
+                partySize: {type: integer, minimum: 1, maximum: 50}
+                turnstileToken: {type: string, deprecated: true, description: 'Ignored; accepted for older sites.'}
+      responses:
+        '201':
+          description: The change hold.
+          headers:
+            Cache-Control:
+              $ref: '#/components/headers/CacheControlNoStore'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/GuestChangeHold'
+        '400':
+          $ref: '#/components/responses/NoStoreBadRequest'
+        '404':
+          $ref: '#/components/responses/ReservationNotFound'
+        '409':
+          $ref: '#/components/responses/ReservationConflict'
+        '429':
+          description: '`too_many_requests`: too many holds from this address (8 per 15 minutes).'
+        '503':
+          $ref: '#/components/responses/ReservationServiceUnavailable'
+
+  /locations/{locationId}/reservations/{reservationId}/change/{holdId}/confirm:
+    parameters:
+      - $ref: '#/components/parameters/LocationId'
+      - $ref: '#/components/parameters/ReservationId'
+      - name: holdId
+        in: path
+        required: true
+        schema: {type: string, pattern: '^[0-9a-f]{32}$'}
+      - $ref: '#/components/parameters/ManageToken'
+    post:
+      tags:
+        - Reservations
+      summary: The guest confirms the change (manage link)
+      operationId: confirmGuestChange
+      description: |
+        Public, with the booking's `X-Manage-Token`. Swaps the booking to the held date, time, tables and
+        party in ONE transaction (old slot rows released, the hold's rows handed to the booking, fees
+        restamped for a card on file) and sends the `changed_by_guest` notice (guest and restaurant).
+        When the new party needs a card and none is on file the answer is 202 with the card form (a
+        SetupIntent on the restaurant's account, the hold's clock); after Stripe.js confirmed it, call again.
+        A second confirm answers the changed booking. 409 `hold_expired` (ran out or let go: the booking
+        stays), `changed_retry` (staff changed or someone cancelled the booking meanwhile: the hold is let
+        go, the booking stays), `change_closed`.
+      security: []
+      x-required-groups: []
+      responses:
+        '200':
+          description: The changed booking (`changed` true), or the booking as it is after a second confirm.
+          headers:
+            Cache-Control:
+              $ref: '#/components/headers/CacheControlNoStore'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/GuestReservation'
+        '202':
+          description: The card step is open.
+          headers:
+            Cache-Control:
+              $ref: '#/components/headers/CacheControlNoStore'
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [cardRequired, holdId, expiresAt, setup]
+                properties:
+                  cardRequired:
+                    type: boolean
+                  holdId:
+                    type: string
+                  expiresAt:
+                    type: string
+                    format: date-time
+                  setup:
+                    $ref: '#/components/schemas/GuaranteeSetup'
+        '404':
+          $ref: '#/components/responses/ReservationNotFound'
+        '409':
+          $ref: '#/components/responses/ReservationConflict'
+        '503':
+          $ref: '#/components/responses/ReservationServiceUnavailable'
+
+  /locations/{locationId}/reservations/{reservationId}/change/{holdId}:
+    parameters:
+      - $ref: '#/components/parameters/LocationId'
+      - $ref: '#/components/parameters/ReservationId'
+      - name: holdId
+        in: path
+        required: true
+        schema: {type: string, pattern: '^[0-9a-f]{32}$'}
+      - $ref: '#/components/parameters/ManageToken'
+    delete:
+      tags:
+        - Reservations
+      summary: The guest keeps the booking as it is (manage link)
+      operationId: releaseGuestChange
+      description: |
+        Public, with the booking's `X-Manage-Token`. Lets the change hold go (the tables are free at once).
+        Idempotent: `released` false when it already ended. Never changes the booking.
+      security: []
+      x-required-groups: []
+      responses:
+        '200':
+          description: Done.
+          headers:
+            Cache-Control:
+              $ref: '#/components/headers/CacheControlNoStore'
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  released: {type: boolean}
+        '404':
+          $ref: '#/components/responses/ReservationNotFound'
 
   /locations/{locationId}/holds:
     parameters:
@@ -9789,7 +9996,9 @@ components:
           description: The party grew past the card threshold and the booking has no card (see `cardNeeded`).
         cardLinkSent:
           type: boolean
-          description: Always false for now; no card link can be sent to a booking that already holds its table.
+          description: The card link SMS went out to the guest (a booking that grew past the threshold).
+        cardLinkSkipped:
+          $ref: '#/components/schemas/CardLinkSkipped'
         cardWaived:
           type: boolean
           description: Staff sent `waiveCard` and the threshold was crossed.
@@ -9840,6 +10049,11 @@ components:
             With a `partySize` that grows a booking without a card past the
             location's minPartySize: do not require a card (no `cardNeeded`,
             history `guarantee_waived`). Ignored otherwise; not an edit on its own.
+        sendCardLink:
+          type: boolean
+          description: |
+            Text the card link of a booking with `cardNeeded` (again). On its own, or with other changes
+            (sent after the write). At most 3 per booking.
         endTime:
           type: string
           pattern: '^(?:[01]\d|2[0-3]):[0-5]\d$'
@@ -9981,6 +10195,41 @@ components:
               description: Kronor per guest.
         partyChange:
           $ref: '#/components/schemas/PartyChange'
+        cardLink:
+          type: object
+          description: >-
+            The card link SMS of a booking that grew past the card threshold (never its url, a bearer link).
+          properties:
+            sends:
+              type: integer
+              description: Card link SMS sent for this booking (at most 3).
+            textedAt:
+              type: string
+              format: date-time
+            expiresAt:
+              type: string
+              format: date-time
+              description: The card page closes (the visit's start, at most 24 h after the SMS).
+            doneAt:
+              type: string
+              format: date-time
+              description: The card was added from this link.
+            smsFailed:
+              type: boolean
+              description: The SMS did not go out (the next party change texts it again).
+            smsUnconfirmed:
+              type: boolean
+              description: No answer from the SMS step, it may have gone out (never texted again by itself).
+            canSend:
+              type: boolean
+              description: >-
+                Staff may send it (again) with `sendCardLink`, decided from the booking (status, card need,
+                sends, the guest's number, time left).
+        cardLinkSent:
+          type: boolean
+          description: Only on the answer to `sendCardLink`.
+        cardLinkSkipped:
+          $ref: '#/components/schemas/CardLinkSkipped'
         payment:
           $ref: '#/components/schemas/ReservationPayment'
         pendingExpiresAt:
@@ -10058,6 +10307,23 @@ components:
           type: string
         cancellable:
           type: boolean
+        changeable:
+          type: boolean
+          description: >-
+            The guest may change party size, time or table now (POST .../change): reserved, not a walk-in,
+            at least 30 minutes before the start and outside the late-cancellation cutoff of a card booking.
+        changeHold:
+          type: object
+          description: The guest's open pick (a change hold) to resume after a reload.
+          properties:
+            holdId:
+              type: string
+            expiresAt:
+              type: string
+              format: date-time
+        changed:
+          type: boolean
+          description: Only on the answer of POST .../change/{holdId}/confirm that made the change.
         durationMinutes:
           type: integer
         extendable:
@@ -10146,6 +10412,73 @@ components:
               description: Shown once - the guest's link to view or cancel the booking.
             setup:
               $ref: '#/components/schemas/GuaranteeSetup'
+
+    CardLinkSkipped:
+      type: string
+      description: >-
+        Why no card link SMS went out: `already_sent` (one is open; `sendCardLink` texts it again),
+        `notify_off` (notifyGuest false), `not_textable` (no Nordic mobile of the guest's own),
+        `too_soon` (under 31 minutes to the start), `limit` (3 sent), `sms_unavailable`, `no_short_link`,
+        `no_account` (Stripe not ready), `payment_unavailable` (Stripe could not be asked), `sms_failed`,
+        `sms_unconfirmed` (no answer from the SMS step, it may have gone out),
+        `changed_retry` (the booking changed meanwhile: nothing sent).
+      enum: [already_sent, notify_off, not_textable, too_soon, limit, sms_unavailable, no_short_link, no_account,
+             payment_unavailable, sms_failed, sms_unconfirmed, changed_retry, not_reserved, no_card_needed]
+
+    GuestChangeHold:
+      type: object
+      required: [holdId, expiresAt, holdMinutes, date, startTime, endTime, tableIds, partySize, cardRequired, fees,
+                 feeText]
+      properties:
+        holdId:
+          type: string
+        expiresAt:
+          type: string
+          format: date-time
+        holdMinutes:
+          type: integer
+        date:
+          type: string
+          format: date
+        startTime:
+          type: string
+        endTime:
+          type: string
+        tableIds:
+          type: array
+          items:
+            type: string
+        tableLabels:
+          type: array
+          items:
+            type: string
+        partySize:
+          type: integer
+        durationMinutes:
+          type: integer
+        cardRequired:
+          type: boolean
+          description: The confirm asks for the card first (the new party needs one and none is on file).
+        fees:
+          type: object
+          nullable: true
+          description: The fees after the change (öre for the whole party, per person in kronor); null without.
+          properties:
+            noShowFee:
+              type: integer
+            lateCancelFee:
+              type: integer
+            noShowFeePerPerson:
+              type: integer
+            lateCancelFeePerPerson:
+              type: integer
+            cancelCutoffHours:
+              type: integer
+            currency:
+              type: string
+        feeText:
+          type: string
+          description: 'The no-show fee sentence the change notice will carry ("" = none), e.g. "Avgift vid uteblivet besök: 800 kr."'
 
     GuaranteeSetup:
       type: object

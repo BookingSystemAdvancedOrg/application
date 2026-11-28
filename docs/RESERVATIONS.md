@@ -14,6 +14,10 @@ the admin app. Code: `shared/reservations.py` (data, locks, views),
 | `POST /locations/{l}/reservations/{r}/guarantee-link` | JWT (staff: send the card link SMS again) | create-pending-reservation |
 | `POST /locations/{l}/holds` | none (guest) + bot check | create-pending-reservation |
 | `DELETE /locations/{l}/holds/{h}` | none + `X-Manage-Token` | create-pending-reservation |
+| `GET /locations/{l}/reservations/{r}/change?date=&partySize=` | none + `X-Manage-Token` | create-pending-reservation |
+| `POST /locations/{l}/reservations/{r}/change` | none + `X-Manage-Token` + bot check | create-pending-reservation |
+| `POST /locations/{l}/reservations/{r}/change/{h}/confirm` | none + `X-Manage-Token` | create-pending-reservation |
+| `DELETE /locations/{l}/reservations/{r}/change/{h}` | none + `X-Manage-Token` | create-pending-reservation |
 | `GET /locations/{l}/reservations?date=` | JWT | get-reservation |
 | `GET /locations/{l}/reservations/{r}` | JWT | get-reservation |
 | `GET /locations/{l}/reservations/{r}/guest` | none + `X-Manage-Token` | get-reservation |
@@ -92,6 +96,8 @@ to `notification`, which sends once per notice id (OldImage with the same id
 |---|---|---|---|
 | `confirmed` | create (online; staff unless `notifyGuest:false`, walk-ins opt in) | confirmation + link | email for online bookings |
 | `changed` | staff move to another date/time (`notifyGuest`) | new time + link | - |
+| `changed_by_guest` | the guest's own change (Guest self-change) | new booking + fee sentence + link | email (any source; "Tidigare: ..." line) |
+| `card_added` | the card of a `cardNeeded` link is attached | card saved + terms + link (texted whenever the link was) | - |
 | `cancelled_by_guest` | guest cancel | receipt | email for online bookings |
 | `cancelled_by_restaurant` | staff cancel (`notifyGuest`; never for a booking still `pending`, whose guest had no confirmation) | notice (reason is never sent) | - |
 | `reminder` | `reservation-reminders` (every 15 min) | reminder + cancel link | - |
@@ -122,6 +128,8 @@ Reservation table:
 |---|---|
 | `LOCATION#<l>` / `RESERVATION#<date>#<id>` | the booking: times (`bookedFor`/`endsAt` UTC, local `date`/`startTime`/`endTime`, `timezone`), `tableIds`, `tableLabels` (Table names), `seats`, `partySize`, `layoutVersion`, guest fields, `source` (online/phone/walk_in/staff), `status`, `linkVersion` (`manageTokenHash` on older bookings), `notice`, `reminderSentAt`, `termsAcceptedAt`, `history[]`, `version`, `tenantId`, `ttl`; a phone booking with a card link also `guaranteeLink` {url, page, by, sends, textedAt} (Phone bookings) |
 | `LOCATION#<l>` / `RID#<id>` | pointer: id -> `date` (read a booking by id; moves update it) |
+| (booking) | also `cardNeeded`, `cardLink` {code, url, sessionId, expiresAt, partySize, sends, textedAt, smsFailed?, smsUnconfirmed?, doneAt?, earlier?}, `cardLinkSends`, `changeHold` {holdId, expiresAt} |
+| `LOCATION#<l>` / `RESERVATION#<date>#<hold>` | a change hold (`held`, `changeOf`, `baseVersion`, `claimedTableIds`, `cardRequired`, `appliedAt` once applied) |
 
 Slot Occupancy table:
 
@@ -272,20 +280,68 @@ charge or a release never uses a stale amount or stale tables. The guest's
 late-cancel consent can carry the amount shown (`fee`, öre): a different
 current fee answers 409 `fee_applies` again.
 
-**Card link for `cardNeeded`: not built.** The existing card link
-(create-pending-reservation) belongs to a NEW booking: it needs status
-pending, a `/k/` short link that only redirects pending bookings (a reserved
-one is answered "booked"), the confirm path (`confirm_if_ready`, the
-`setup_intent.succeeded` webhook) only accepts pending bookings, and the
-SMS goes out through `lambda:InvokeFunction` on notification:live, which
-mark-arrived has neither IAM nor `NOTIFICATION_FUNCTION_NAME` for. Moving
-the booking back to pending would release the table on expiry, so it is
-not done. `partyChange.cardLinkSent` is therefore always false and no
-link is ever sent or resent for a reserved booking; staff
-collect the card themselves (or waive). Building it needs: a
-`kind: card_needed` Checkout/SetupIntent (metadata purpose) completing a
-RESERVED booking in the webhook, a /k/ branch for it, and the SMS
-permission on mark-arrived (an infrastructure and IAM change).
+**Card link for `cardNeeded`** (`shared/card_link.py`). A RESERVED booking
+(not a walk-in) that newly gets `cardNeeded` in a PATCH texts the guest a
+card link right after the edit's write, unless `notifyGuest` is false:
+
+| Step | What happens |
+|---|---|
+| Checks | Nordic mobile of the guest's own (not a filler, not the restaurant's number), `NOTIFICATION_FUNCTION_NAME` and `SHORT_LINK_BASE` set, Stripe ready, at most 3 link SMS per booking (`cardLinkSends`, never reset), at least 31 minutes to the start. Otherwise nothing is sent: `partyChange.cardLinkSkipped` says why. |
+| Page | Customer (reused on the same account) + Checkout Session (mode setup) on the restaurant's account, `expires_at` = the start, at most 24 h; metadata (and its SetupIntent's) `{reservationId, locationId, tenantId, date, purpose: card_needed, cardLinkCode}`; `success_url` = the short link; the fee terms of `cardNeeded` above the button. |
+| Record | ONE version-guarded transaction BEFORE the SMS: `cardLink` {code, url, sessionId, expiresAt, partySize, sends, textedAt}, `cardLinkSends`, `stripeAccountId`, `stripeCustomerId`, history `card_link_sent`, and the `LINK#<code>` row (`purpose: card_needed`). A staff edit in between: nothing sent (`changed_retry`), the page is expired. The Stripe idempotency keys carry the code (`customer-cn-<r>-<code>`, `checkout-cn-<r>-<code>`), so an attempt that was never stored (a racing edit, a timeout) never blocks the next. A resend keeps the replaced links in `cardLink.earlier` [{code, sessionId}]. |
+| SMS | `notification:live`, RequestResponse, kind `reservations.guarantee-link` (`shared/link_sms.py`, the staff phone booking's contract): "Din bokning ... gäller nu 4 personer. Lägg till kort som garanti: <link> Inget dras nu. Avgifter: ...". Failed: `cardLink.smsFailed`, `cardLinkSkipped: sms_failed` (the next party change texts again). No answer (timeout, maybe sent): `cardLink.smsUnconfirmed`, `cardLinkSkipped: sms_unconfirmed`, never texted again by itself (staff may resend). The edit's `changed` notice then sends only its email (`notice.smsBy: card_link`): the card link text already says the time and the party. |
+| /k/ | Redirects to the Stripe page while the booking still needs the card and the code is its newest link; "Kortet är tillagt" (200) once the card is in or the page was completed (Stripe is asked; also for a link a resend replaced); otherwise "Länken har gått ut" with "Din bokning finns kvar", or "Bokningen är avbokad". |
+| Attach | `setup_intent.succeeded` (stripe-webhook) or `POST .../confirm` (`confirm_if_ready`, reads the Checkout Session): the SetupIntent must have succeeded, be the booking's customer's, carry its reservationId and the `cardLinkCode` of the current link or one in `earlier` (a guest who finished the older page during a resend keeps that card; the newer page is then expired). Stripe down on the confirm: the booking is answered unchanged. One version-guarded update: `guarantee` = the per-person amounts of `cardNeeded` times the current party (the card-on-file restamp rule, so a later party change before the card is covered), `stripePaymentMethodId`, `setupIntentId`, `guaranteeCard`, `cardLink.doneAt`, history `guarantee_confirmed` (purpose card_needed), a `card_added` notice; `cardNeeded` removed. Status (reserved or arrived), tables, slot rows, locks and `pendingExpiresAt` are never touched; it never goes back to pending. A cancelled booking, a charge already started or an old link's SetupIntent is refused. |
+| Again | `{"sendCardLink": true}` (alone or with other fields) sends a new link (new page and code; the previous page is expired and its code stops working). A later party change with an open link sends nothing new (`already_sent`). |
+| Closed | `cardNeeded` dropped (party back under the threshold) or waived, a new date or time (staff or guest), or a guest change that brought the card: `cardLink` is dropped and the open page expired (best effort). A staff move that keeps `cardNeeded` texts a new link (same checks). |
+
+Staff views carry `cardLink` {sends, textedAt, expiresAt, doneAt?,
+smsFailed?, smsUnconfirmed?, canSend}, never the url. `canSend` comes from the
+booking only (status, card need, sends, the guest's number, time left), so
+get-reservation and mark-arrived answer the same. mark-arrived has
+`lambda:InvokeFunction` on `notification:live` only for this (infrastructure).
+
+## Guest self-change
+
+From the manage link (SMS / e-mail) the guest changes party size and/or
+date, time and table(s) (`shared/guest_change.py`, routes above, all with
+the booking's own `X-Manage-Token`; a wrong one is 404).
+
+| Step | What happens |
+|---|---|
+| Options | `GET .../change?date=&partySize=`: the guest view of availability (the shape of `/availability?partySize=`), the booking's own tables counted as free, plus `cardRequired`. |
+| Pick | `POST .../change` `{date?, startTime?, tableIds?, partySize?}` (missing = the booking's), bot check and the hold limit (8 per IP per 15 min) -> 201 change hold {holdId, expiresAt, holdMinutes: 15, date, startTime, endTime, tableIds, tableLabels, partySize, durationMinutes, cardRequired, fees, feeText}. |
+| Hold | A reservation item `held` (holdOnly, fromHold, `changeOf`, `baseVersion` = the booking's version, `claimedTableIds`, `cardRequired`) with a PENDING# marker: the "Table holds" mechanics, so the new tables are unavailable to everyone else and free by themselves at expiry. Only slot rows the booking does not own already are claimed (a party-only change on its tables claims none). The booking itself only gets `changeHold` {holdId, expiresAt} (no version bump), written only over the pointer the pick read (two racing picks: one wins, the other 409 `changed_retry` with its rows rolled back); a new pick lets the previous hold go first. |
+| Confirm | `POST .../change/{h}/confirm`: ONE transaction: locks of the old and new date bumped, the booking's old rows it does not keep deleted, the hold's rows handed to the booking (reservationId, ttl, holdExpiresAt removed; condition: the hold still owns them), the booking written (condition: reserved, version = baseVersion, no `payment`; another date: Delete + Put + the RID pointer), the hold set `expired` with `appliedAt` (condition: still held and not expired), its marker deleted. History `guest_changed` {previousDate, previousStartTime, previousPartySize, previousTableIds, ...fees}, notice `changed_by_guest`. A new start time takes that time's rule (extension gone, a new reminder); the same time keeps the booking's own end. |
+| Abandon | `DELETE .../change/{h}` (idempotent) or the clock: the hold ends, the booking is as it was. The reminders sweep tidies expired holds. |
+
+Rules: only a `reserved` booking that is not a walk-in and has no fee
+charge started (409 `not_changeable`), at least 30 minutes before its
+start and, for a card booking, outside its late-cancellation cutoff (409
+`change_closed`: inside it a smaller party or a later time would dodge the
+fee; the guest calls the restaurant). The new slot goes through the online
+booking rules: horizon, lead time, opening hours, special days, `no_online`
+days, the online table options and `maxPartySizeOnline`.
+
+Fees: a card on file is restamped (the per-person amounts the guest
+accepted times the new party). Without a card, a party that grows past
+`minPartySize` (or a `cardNeeded` booking) needs the card first: the
+confirm opens the card step on the hold (Customer + SetupIntent with the
+guest's name and contact, metadata `purpose: change`, `changeOf`) and
+answers 202 `{cardRequired, holdId, expiresAt, setup}`; after Stripe.js
+confirmed it the guest confirms again and the swap stores the card and the
+policy's snapshot for the new party. The card step keeps the hold's 15
+minutes. The webhook never makes the swap (stripe-webhook has no slot
+occupancy access); a guest who closes the tab after the card keeps the old
+booking. `cardNeeded` follows the new party (dropped below the threshold).
+
+Races: two guests on one table: the lock and the row conditions let one
+win, the other gets 409 `table_taken`. An expired hold: 409
+`hold_expired`, the booking stays (another guest may already hold the
+table). Double confirm: the second answers the changed booking (200), the
+booking changes once. A staff edit, a status change or a cancel during the
+hold: 409 `changed_retry`, the hold is let go and the booking stays as staff
+left it.
 
 ### Phone bookings
 
@@ -417,8 +473,9 @@ answers a Swedish page with the restaurant's name and phone number
 restaurant as guests know it (`messages.restaurant_name`: never a tenant
 name ending in a company form such as AB, so "Restaurant 1", not
 "RADIN DJ AB Restaurant 1").
-A move never texts a link: a party change into a card size, or any party
-change of a booking waiting for its card, is a callback. The phone
+A move never texts a pending booking's link: any party change of a booking
+waiting for its card is a callback (a reserved booking that grows into a
+card size gets the card link above). The phone
 agent's location setting `phoneGuarantee` (`link` default, `skip` = phone
 bookings never need a card) and hidden or foreign numbers (restaurant
 calls back) decide whether the agent asks for it.

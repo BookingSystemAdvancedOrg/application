@@ -113,6 +113,9 @@ EXPECTED_OPERATIONS = {
     "/locations/{locationId}/reservations/{reservationId}/payment": frozenset(
         {"post"}
     ),
+    "/locations/{locationId}/reservations/{reservationId}/change": frozenset({"get", "post"}),
+    "/locations/{locationId}/reservations/{reservationId}/change/{holdId}/confirm": frozenset({"post"}),
+    "/locations/{locationId}/reservations/{reservationId}/change/{holdId}": frozenset({"delete"}),
     "/locations/{locationId}/holds": frozenset({"post"}),
     "/locations/{locationId}/holds/{holdId}": frozenset({"delete"}),
     "/order": frozenset({"post"}),
@@ -220,6 +223,10 @@ PUBLIC_OPERATIONS = frozenset(
         ("/k/{code}", "get"),
         ("/locations/{locationId}/reservations/{reservationId}/cancel", "post"),
         ("/locations/{locationId}/reservations/{reservationId}/confirm", "post"),
+        ("/locations/{locationId}/reservations/{reservationId}/change", "get"),
+        ("/locations/{locationId}/reservations/{reservationId}/change", "post"),
+        ("/locations/{locationId}/reservations/{reservationId}/change/{holdId}/confirm", "post"),
+        ("/locations/{locationId}/reservations/{reservationId}/change/{holdId}", "delete"),
         ("/locations/{locationId}/holds", "post"),
         ("/locations/{locationId}/holds/{holdId}", "delete"),
         ("/order", "post"),

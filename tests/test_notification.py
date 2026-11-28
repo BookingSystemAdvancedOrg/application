@@ -660,3 +660,14 @@ def test_messages_staff_email_uses_labels_or_a_neutral_line(kind):
     assert "Bord: 3, 4" in text and UUID_A not in subject + text and UUID_B not in subject + text
     subject, text = messages.staff_email(kind, old, tenant, loc, "https://admin.example.se")
     assert "Bord: se bokningen i admin" in text and UUID_A not in subject + text
+
+
+def test_a_change_texted_with_the_card_link_sends_only_the_email(env):
+    """mark-arrived texts the card link (it says the time and the party):
+    the change notice of the same edit sends its email, not a second SMS."""
+    module, ses, sns = env
+    item = booking(notice={"id": "c" * 32, "type": "changed", "at": (NOW - timedelta(seconds=5)).isoformat(),
+                           "smsBy": "card_link"})
+    assert run(module, record(item)) == {"batchItemFailures": []}
+    assert sns.calls == []
+    assert [c["Destination"]["ToAddresses"] for c in ses.calls] == [["anna@example.se"]]

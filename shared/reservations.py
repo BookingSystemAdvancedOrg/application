@@ -140,9 +140,12 @@ NOTICE_REMINDER = "reminder"
 NOTICE_FEE_CHARGED = "fee_charged"   # guest receipt for a no-show / late-cancel fee
 NOTICE_FEE_FAILED = "fee_failed"     # restaurant only: the fee could not be charged
 NOTICE_FEE_REFUNDED = "fee_refunded"  # guest: the restaurant refunded (part of) the fee
+NOTICE_CHANGED_BY_GUEST = "changed_by_guest"  # guest changed it from the manage link: guest + restaurant
+NOTICE_CARD_ADDED = "card_added"  # guest: the card of a booking that grew past the threshold is saved
 NOTICE_TYPES = frozenset({NOTICE_CONFIRMED, NOTICE_CHANGED, NOTICE_CANCELLED_BY_GUEST,
                           NOTICE_CANCELLED_BY_RESTAURANT, NOTICE_REMINDER,
-                          NOTICE_FEE_CHARGED, NOTICE_FEE_FAILED, NOTICE_FEE_REFUNDED})
+                          NOTICE_FEE_CHARGED, NOTICE_FEE_FAILED, NOTICE_FEE_REFUNDED,
+                          NOTICE_CHANGED_BY_GUEST, NOTICE_CARD_ADDED})
 
 
 def notice(kind, at):
@@ -636,6 +639,10 @@ def staff_view(item):
         # Who texted the card link, how often, and whether staff may send it
         # again; never the url (a bearer link to the card page).
         view["guaranteeLink"] = guarantee.link_view(item, now_utc())
+    if isinstance(item.get("cardLink"), dict):
+        from shared import card_link  # local: card_link imports this module
+        # The card link of a booking that grew past the threshold: never the url.
+        view["cardLink"] = card_link.view(item, now_utc())
     return view
 
 
@@ -684,6 +691,12 @@ def guest_view(item, location=None, *, now=None):
         view["fee"] = {"kind": pay.get("kind"), "status": pay.get("status"),
                        "amount": int(pay.get("amount") or 0),
                        "refundedAmount": int(pay.get("refundedAmount") or 0)}
+    from shared import guest_change  # local: guest_change imports this module
+    # The guest may change party, time or table from the manage link (shared/guest_change.py).
+    view["changeable"] = guest_change.closed_reason(item, now) is None
+    pending = guest_change.open_hold(item, now)
+    if pending:
+        view["changeHold"] = pending
     if location:
         view["location"] = {
             "locationId": location.get("locationId"),

@@ -1607,6 +1607,11 @@ def test_other_tenants_owner_cannot_reach_this_location(app_and_table):
     f"menu-images/{TENANT_A}/locations/other-location-id/menu/x.webp",            # other location
     f"menu-images/{TENANT_A}/locations/location-id/../../{TENANT_B}/x.webp",
     "locations/location-id/menu/x.webp",                                          # legacy shape
+    # frontends paste the key into the URL raw: %2e%2e resolves as .., ? and # hide the file
+    f"menu-images/{TENANT_A}/locations/location-id/%2e%2e/%2e%2e/%2e%2e/{TENANT_B}/locations/l/menu/x.webp",
+    f"menu-images/{TENANT_A}/locations/location-id/a.html#.png",
+    f"menu-images/{TENANT_A}/locations/location-id/menu/x.jpg?.png",
+    f"menu-images/{TENANT_A}/locations/location-id/menu\\x.jpg",
 ])
 def test_new_image_must_belong_to_this_tenant_and_location(app_and_table, image_key):
     app, menu_table = app_and_table

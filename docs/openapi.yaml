@@ -2824,7 +2824,8 @@ paths:
         uploading with the required Content-Type header, store the complete
         returned imageKey, including its `menu-images/` prefix, through the
         menu-item create or update operation. The client cannot choose an S3
-        key or CloudFront distribution.
+        key or CloudFront distribution. The same keys are also stored on
+        catering dishes (`imageKey` on the catering menu dish create and update).
       security:
         - bearerAuth: []
       x-required-groups:
@@ -9596,6 +9597,18 @@ components:
         active: {type: boolean, default: true}
         sort: {type: integer, minimum: 0, maximum: 10000, default: 0}
         sourceMenuItemId: {type: string, maxLength: 128, description: The regular menu dish it was copied from.}
+        imageKey:
+          type: string
+          nullable: true
+          maxLength: 512
+          description: >-
+            Complete key from /menu-images/presigned-url for this tenant and location, or an
+            older regular menu key for this location (menu-images/locations/... or
+            locations/...). Letters, digits, '.', '_', '-' and '/' only, no '..', ending in avif,
+            jpg, jpeg, png or webp. A PUT replaces the whole dish, so leaving it out or sending
+            null removes the photo; imageFocus is ignored without it.
+        imageFocus:
+          $ref: '#/components/schemas/MenuImageFocus'
         version: {type: integer, minimum: 1, description: Required on PUT.}
     CateringDish:
       allOf:
@@ -9641,6 +9654,9 @@ components:
               pricePerPortion: {type: number}
               allergens: {type: array, items: {type: string}}
               dietary: {type: array, items: {type: string}}
+              imageKey: {type: string, description: Left out when the dish has no photo.}
+              imageFocus:
+                $ref: '#/components/schemas/MenuImageFocus'
         packages:
           type: array
           items:

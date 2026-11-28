@@ -42,6 +42,7 @@ from botocore.exceptions import BotoCoreError, ClientError
 from shared import console_invoke, image_focus, menu, prices, tenant
 from shared.auth import Unauthorized, get_claims, get_sub
 from shared.dynamo import table
+from shared.menu_image import safe_path
 from shared.responses import json_response
 
 ENVIRONMENT = os.environ["ENVIRONMENT"]
@@ -570,7 +571,8 @@ def _require_own_image(fields, tenant_id, location_id, previous=None):
     if key is None or (previous is not None and previous.get("imageKey") == key):
         return
     prefix = f"menu-images/{tenant_id}/locations/{location_id}/"
-    if not key.startswith(prefix) or ".." in key or len(key) > 512:
+    # safe_path: frontends paste the key into the URL raw, so %2e%2e, ?, # or \ could load another object.
+    if not key.startswith(prefix) or not safe_path(key) or len(key) > 512:
         raise ValueError("imageKey must be an image uploaded for this location")
 
 

@@ -774,3 +774,16 @@ def test_aws_error_is_503_with_the_request_id(app, monkeypatch):
 def test_success_has_no_request_id(app):
     code, body = _call(app, with_tenant_claims({"routeKey": "GET /tenant/help-assistant"}, TENANT_A, "owner_user"))
     assert code == 200 and "requestId" not in body
+
+
+def test_setup_guides_follow_their_checklist_step():
+    # A Kom igång guide is hidden when Översikt hides its step (shared/setup_checklist.py).
+    docs = {d["id"]: d for d in help.bundled("admin")["docs"]}
+    stripe, layout, staff = docs["kom-igang-stripe"], docs["kom-igang-layout"], docs["kom-igang-staff"]
+    off = {"role": "owner_user", "features": {}}
+    assert not help.visible(stripe, **off) and not help.visible(layout, **off)
+    assert help.visible(staff, **off)
+    for feature in ("reservations", "ordering", "giftCards", "events", "catering"):
+        assert help.visible(stripe, role="owner_user", features={feature: True})
+    assert not help.visible(stripe, role="owner_user", features={"marketing": True, "waitlist": True})
+    assert help.visible({**stripe, "feature": None}, role="operator", features={})

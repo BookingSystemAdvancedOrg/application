@@ -257,3 +257,92 @@ def test_own_staff_pass_the_dpa_gate_but_guests_and_other_tenants_do_not(aws):
 def test_existing_tenant_without_the_flag_is_never_gated(aws):
     assert "dpaRequired" not in tenant.get_tenant(TENANT_B, fresh=True)
     assert tenant.for_public(LOC_B).tenant_id == TENANT_B
+
+
+def _count_fresh_reads(monkeypatch):
+    calls = []
+    real = tenant.get_tenant
+
+    def counting(tenant_id, *, fresh=False):
+        calls.append(fresh)
+        return real(tenant_id, fresh=fresh)
+    monkeypatch.setattr(tenant, "get_tenant", counting)
+    return calls
+
+
+def _put_features(**features):
+    boto3.resource("dynamodb", region_name=REGION).Table(TENANT_TABLE).put_item(
+        Item=tenant_row(TENANT_A, features=features))
+
+
+def test_feature_turned_on_a_moment_ago_is_allowed_despite_the_cache(aws, monkeypatch):
+    _put_features(reservations=False, ordering=True)
+    tenant.reset_caches()
+    assert err(tenant.for_jwt, ev(), location_id=LOC_A, feature="reservations") == (403, "feature_not_in_plan")
+    assert err(tenant.for_public, LOC_A, feature="reservations") == (404, "not found")
+    _put_features(reservations=True, ordering=True)           # operator turns it on; cache still says off
+    calls = _count_fresh_reads(monkeypatch)
+    ctx = tenant.for_jwt(ev(), location_id=LOC_A, feature="reservations")
+    assert ctx.tenant["entitlements"]["features"]["reservations"] is True
+    assert calls == [False, True]
+    calls.clear()
+    assert tenant.for_public(LOC_A, feature="reservations").tenant_id == TENANT_A
+    assert calls == [False]                                    # the fresh read refreshed the cache
+
+
+def test_feature_turned_on_a_moment_ago_reaches_public_routes(aws):
+    _put_features(reservations=False)
+    tenant.reset_caches()
+    assert err(tenant.for_public, LOC_A, feature="reservations") == (404, "not found")
+    _put_features(reservations=True)
+    assert tenant.for_public(LOC_A, feature="reservations").tenant_id == TENANT_A
+
+
+def test_feature_off_in_the_fresh_row_is_refused(aws, monkeypatch):
+    _put_features(reservations=False)
+    tenant.reset_caches()
+    calls = _count_fresh_reads(monkeypatch)
+    assert err(tenant.for_jwt, ev(), location_id=LOC_A, feature="reservations") == (403, "feature_not_in_plan")
+    assert calls == [False, True]
+    calls.clear()
+    assert err(tenant.for_public, LOC_A, feature="reservations") == (404, "not found")
+    assert calls == [False, True]
+    calls.clear()
+    assert err(tenant.for_jwt, ev(), feature=("reservations", "catering")) == (403, "feature_not_in_plan")
+    assert calls == [False, True]
+
+
+def test_feature_turned_off_is_refused_once_the_fresh_row_says_so(aws):
+    _put_features(reservations=True)
+    tenant.reset_caches()
+    assert tenant.for_jwt(ev(), feature="reservations")
+    _put_features(reservations=False)
+    tenant.invalidate(TENANT_A)
+    assert err(tenant.for_jwt, ev(), feature="reservations") == (403, "feature_not_in_plan")
+
+
+def test_no_extra_read_when_the_cached_row_allows(aws, monkeypatch):
+    _put_features(reservations=True, ordering=True)
+    tenant.reset_caches()
+    tenant.get_tenant(TENANT_A)                                # warm the cache
+    calls = _count_fresh_reads(monkeypatch)
+    assert tenant.for_jwt(ev(), location_id=LOC_A, feature="reservations").tenant_id == TENANT_A
+    assert tenant.for_jwt(ev(), feature=("catering", "ordering")).tenant_id == TENANT_A
+    assert tenant.for_jwt(ev()).tenant_id == TENANT_A
+    assert tenant.for_public(LOC_A, feature="ordering").tenant_id == TENANT_A
+    assert calls == [False, False, False, False]
+
+
+def test_a_suspension_seen_by_the_fresh_read_is_refused(aws):
+    _put_features(reservations=False)
+    tenant.reset_caches()
+    tenant.get_tenant(TENANT_A)
+    boto3.resource("dynamodb", region_name=REGION).Table(TENANT_TABLE).put_item(
+        Item=tenant_row(TENANT_A, status="suspended", features={"reservations": True}))
+    assert err(tenant.for_jwt, ev(), feature="reservations") == (403, "tenant_inactive")
+    tenant.invalidate(TENANT_A)
+    _put_features(reservations=False)
+    tenant.get_tenant(TENANT_A)
+    boto3.resource("dynamodb", region_name=REGION).Table(TENANT_TABLE).put_item(
+        Item=tenant_row(TENANT_A, status="suspended", features={"reservations": True}))
+    assert err(tenant.for_public, LOC_A, feature="reservations") == (404, "not found")

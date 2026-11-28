@@ -29,7 +29,7 @@
   ],
   "expect": {
    "source": "bokning-ny",
-   "pageAction": "new-booking"
+   "route": "/bokningar/ny"
   }
  },
  {

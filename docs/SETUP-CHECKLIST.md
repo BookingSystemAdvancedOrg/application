@@ -13,8 +13,8 @@ across all of the tenant's locations.
 - **Tenant steps** count once for the tenant. **Location steps** must be
   finished at **every** location of the tenant. A tenant with no locations
   is never complete.
-- A step **applies** when the plan has its feature; steps without a feature
-  always apply.
+- A step **applies** when the plan has its feature (or any of its features);
+  steps without a feature always apply.
 - **Skipped** means the owner pressed "Hoppa över" on Översikt (a
   `SETUPSKIP#` row), or used the step's own skip (printers: "Inga skrivare
   än"; Google: "Vi har ingen Google-profil"). Every step except `dpa` can be
@@ -27,8 +27,8 @@ across all of the tenant's locations.
 | `hours` Lägg in öppettider | location | always | at least one day has opening hours |
 | `menu` Lägg upp menyn | location | always | at least one active menu item |
 | `printers` Kvittoskrivare | location | `ordering` | at least one printer |
-| `layout` Publicera och aktivera en bordslayout | location | always | a layout version is active |
-| `stripe` Slutför Stripe för kortbetalningar | tenant | always | the connected account can take charges |
+| `layout` Publicera och aktivera en bordslayout | location | `reservations` or `ordering` | a layout version is active |
+| `stripe` Slutför Stripe för kortbetalningar | tenant | any of `reservations` (card guarantee), `ordering`, `giftCards`, `events`, `catering` | the connected account can take charges |
 | `staff` Bjud in personal | tenant | always | at least one staff user (system accounts excluded) |
 | `google` Google-profil (valfritt) | location | `googleBusiness` | Google connected and the location linked |
 | `phone` Telefonassistent | location | `phoneAgent` | all five sub-steps: namn, tider, nummer, koppla, prova |

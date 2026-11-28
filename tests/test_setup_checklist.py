@@ -7,13 +7,15 @@ import pytest
 
 from shared import setup_checklist as rule
 
-ALL = {"ordering": True, "googleBusiness": True, "phoneAgent": True}
+ALL = {"reservations": True, "ordering": True, "googleBusiness": True, "phoneAgent": True}
 PHONE_ALL = {"tider": True, "nummer": True, "koppla": True, "prova": True}
 
 
 def done_location(lid="loc-1", **extra):
-    return rule.LocationFacts(location_id=lid, name=lid, has_hours=True, active_menu_items=3, live_layout=True,
-                              printers=1, google_linked=True, phone=dict(PHONE_ALL), **extra)
+    base = dict(location_id=lid, name=lid, has_hours=True, active_menu_items=3, live_layout=True,
+                printers=1, google_linked=True, phone=dict(PHONE_ALL))
+    base.update(extra)
+    return rule.LocationFacts(**base)
 
 
 def done_facts(**extra):
@@ -42,8 +44,41 @@ def test_a_new_restaurant_is_open():
 
 def test_steps_follow_the_plan():
     r = rule.evaluate(done_facts(features={}))
-    assert [s["id"] for s in r["steps"]] == ["dpa", "hours", "menu", "layout", "stripe", "staff"]
+    assert [s["id"] for s in r["steps"]] == ["dpa", "hours", "menu", "staff"]
     assert r["complete"] is True
+
+
+@pytest.mark.parametrize("feature", ["reservations", "ordering"])
+def test_layout_only_with_bookings_or_ordering(feature):
+    ids = [s["id"] for s in rule.evaluate(done_facts(features={feature: True}))["steps"]]
+    assert "layout" in ids
+    for other in ("catering", "giftCards", "events", "marketing", "waitlist", "guestCrm"):
+        ids = [s["id"] for s in rule.evaluate(done_facts(features={other: True}))["steps"]]
+        assert "layout" not in ids, other
+
+
+@pytest.mark.parametrize("feature", ["reservations", "ordering", "giftCards", "events", "catering"])
+def test_stripe_only_when_a_feature_takes_money_online(feature):
+    ids = [s["id"] for s in rule.evaluate(done_facts(features={feature: True}))["steps"]]
+    assert "stripe" in ids
+
+
+@pytest.mark.parametrize("feature", ["marketing", "waitlist", "guestCrm", "metaAds", "socialPosting",
+                                     "personalliggare", "accountingSync", "dishMargin", "googleBusiness",
+                                     "phoneAgent"])
+def test_no_stripe_step_without_online_payments(feature):
+    ids = [s["id"] for s in rule.evaluate(done_facts(features={feature: True}))["steps"]]
+    assert "stripe" not in ids
+
+
+def test_a_feature_turned_off_drops_its_open_step():
+    f = done_facts(features={"catering": True}, stripe_ready=False,
+                   locations=[done_location(live_layout=False, printers=0)])
+    r = rule.evaluate(f)
+    assert [s["id"] for s in r["steps"]] == ["dpa", "hours", "menu", "stripe", "staff"]
+    assert r["open"] == 1
+    f.features = {"marketing": True}
+    assert rule.evaluate(f)["complete"] is True
 
 
 def test_skipped_counts_as_finished():

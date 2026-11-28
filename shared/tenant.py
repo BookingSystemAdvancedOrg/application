@@ -221,6 +221,22 @@ def require_feature(tenant_row: dict, feature: Union[str, tuple, None]) -> None:
         raise TenantError(403, "feature_not_in_plan")
 
 
+def _with_feature(tenant_id: str, tenant_row: dict, feature: Union[str, tuple, None]) -> dict:
+    """require_feature on the cached row; when it refuses, ask once more,
+    strongly consistent (which also refreshes the cache), before refusing:
+    an operator may have turned the feature on a moment ago, and GET /tenant
+    already shows it on. Returns the row the check passed on."""
+    try:
+        require_feature(tenant_row, feature)
+        return tenant_row
+    except TenantError:
+        fresh = get_tenant(tenant_id, fresh=True)
+        if not fresh:
+            raise
+    require_feature(fresh, feature)
+    return fresh
+
+
 def ever_on(tenant_row: dict, key: str) -> bool:
     """A feature that is on now or has ever been on (`entitlements.featuresEver`,
     stamped by the console): its data may still exist, so erase, export,
@@ -323,7 +339,9 @@ def for_jwt(
     tenant_row = get_tenant(tenant_id)
     if not tenant_row or tenant_row.get("status") != "active":
         raise TenantError(403, "tenant_inactive")
-    require_feature(tenant_row, feature)
+    tenant_row = _with_feature(tenant_id, tenant_row, feature)
+    if tenant_row.get("status") != "active":
+        raise TenantError(403, "tenant_inactive")
     if area is not None and not staff_access.allows(tenant_row, role, sub, area):
         # The cached row may predate a grant the owner just made: ask once
         # more, strongly consistent, before refusing.
@@ -374,8 +392,10 @@ def for_public(
     if dpa.blocks_public(tenant_row) and (staff_tenant is None or staff_tenant() != tenant_id):
         raise _not_found()
     try:
-        require_feature(tenant_row, feature)
+        tenant_row = _with_feature(tenant_id, tenant_row, feature)
     except TenantError:
+        raise _not_found()
+    if tenant_row.get("status") != "active":
         raise _not_found()
     location = get_location(tenant_id, location_id, consistent=False)
     if not location:

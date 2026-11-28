@@ -5,6 +5,7 @@
   "/",
   "/statistik",
   "/bokningar",
+  "/bokningar/ny",
   "/bestallningar",
   "/bestallningar/bord/ny",
   "/bestallningar/bord/:tabId/lagg-till",
@@ -80,10 +81,10 @@
     "Lägg in öppettider under Inställningar, Restaurangen, Öppettider och avvikande dagar.",
     "Lägg upp menyn under Meny.",
     "Lägg till kvittoskrivare under Inställningar, Beställning, Kvittoskrivare. Steget finns när ni har beställningar.",
-    "Publicera och aktivera en bordslayout under Layout.",
-    "Slutför Stripe under Inställningar, Ekonomi, Betalningar.",
+    "Publicera och aktivera en bordslayout under Layout. Steget finns när ni har bordsbokning eller beställningar.",
+    "Slutför Stripe under Inställningar, Ekonomi, Betalningar. Steget finns när ni tar betalt online (bokningar, beställningar, presentkort, evenemang eller catering).",
     "Bjud in personalen under Personal.",
-    "Koppla Google-profilen (valfritt) under Inställningar, Restaurangen, Google-profil.",
+    "Koppla Google-profilen (valfritt, när den ingår i er plan) under Inställningar, Restaurangen, Google-profil.",
     "Ställ in telefonassistenten under Telefon (när den ingår i er plan)."
    ],
    "actions": [
@@ -276,6 +277,10 @@
    "route": "/layout",
    "title": "Kom igång: Publicera och aktivera en bordslayout",
    "audience": "owner",
+   "feature": [
+    "reservations",
+    "ordering"
+   ],
    "setup": "layout",
    "keywords": [
     "bordslayout",
@@ -785,9 +790,10 @@
   },
   {
    "id": "bokning-ny",
-   "route": "/bokningar",
+   "route": "/bokningar/ny",
    "title": "Lägga in en ny bokning",
    "audience": "all",
+   "feature": "reservations",
    "keywords": [
     "bokning",
     "boka",
@@ -806,17 +812,16 @@
    "steps": [
     "Öppna Bokningar.",
     "Tryck Ny bokning och välj Telefon eller Drop-in.",
-    "Fyll i Antal personer, Datum och Tid. Tryck sedan på ett eller flera lediga bord på bordskartan.",
+    "Fyll i Datum och Antal personer. Tryck sedan på ett ledigt bord på bordskartan och välj en tid.",
     "Fyll i Namn och telefon. E-post och anteckning är valfria.",
-    "Tryck Boka.",
+    "Tryck Boka bordet.",
     "Kräver bordet kortgaranti får gästen en kortlänk i sms. Bokningen visar Väntar på kort tills kortet är sparat, sedan går bekräftelsen ut."
    ],
    "actions": [
     {
      "id": "bokning-ny-open",
      "label": "Öppna Ny bokning",
-     "to": "/bokningar",
-     "pageAction": "new-booking"
+     "to": "/bokningar/ny"
     }
    ],
    "suggestion": "Hur lägger jag in en bokning?",
@@ -827,6 +832,7 @@
    "route": "/bokningar",
    "title": "Ändra eller förlänga en bokning",
    "audience": "all",
+   "feature": "reservations",
    "keywords": [
     "ändra bokning",
     "redigera bokning",
@@ -858,6 +864,7 @@
    "route": "/bokningar",
    "title": "Avboka en bokning",
    "audience": "all",
+   "feature": "reservations",
    "keywords": [
     "avboka",
     "avbokning",
@@ -891,6 +898,7 @@
    "route": "/bokningar",
    "title": "Markera att gästen har kommit",
    "audience": "all",
+   "feature": "reservations",
    "keywords": [
     "anlänt",
     "kommit",
@@ -918,6 +926,7 @@
    "route": "/bokningar",
    "title": "Gäst som uteblev (no-show)",
    "audience": "all",
+   "feature": "reservations",
    "keywords": [
     "uteblev",
     "no-show",
@@ -948,6 +957,7 @@
    "route": "/bokningar",
    "title": "Återbetala en no-show-avgift",
    "audience": "owner",
+   "feature": "reservations",
    "keywords": [
     "återbetala avgift",
     "återbetala no-show",
@@ -1085,7 +1095,7 @@
     "Tryck OK när ni har sett beställningarna. Nästa beställning öppnar en ny ruta.",
     "Står det Tryck för att slå på ljudet i rutan: tryck där. iPad och telefon spelar ljud först efter ett tryck i appen.",
     "Står iPaden eller telefonen på ljudlöst hörs inget ljud, men rutan visas ändå.",
-    "Ljudet slås på eller av för varje enhet under Inställningar, Den här enheten, Utseende och ljud, Ljud vid ny beställning. Testa spelar det."
+    "Ljudet slås på eller av för varje enhet under Inställningar, Den här enheten, Utseende och ljud, Larmljud. Testa spelar det."
    ],
    "actions": [
     {
@@ -1099,6 +1109,46 @@
     "help:utseende:bestallningsljud"
    ],
    "area": "bestallningar",
+   "kind": "guide"
+  },
+  {
+   "id": "catering-larm",
+   "route": "/installningar",
+   "title": "Ljud och ruta vid ny cateringförfrågan",
+   "audience": "all",
+   "feature": "catering",
+   "keywords": [
+    "ny cateringförfrågan",
+    "cateringförfrågan",
+    "förfrågan",
+    "catering",
+    "larm",
+    "ljud",
+    "pling",
+    "notis",
+    "ruta",
+    "popup",
+    "hörs inte",
+    "inget ljud"
+   ],
+   "answer": "När en gäst skickar en cateringförfrågan spelar Admin ett högt ljud och visar rutan Ny cateringförfrågan, på vilken sida du än är. Tryck på en rad för att öppna förfrågan under Catering. Är Admin öppet i flera flikar larmar bara en av dem.",
+   "steps": [
+    "Tryck OK när ni har sett förfrågningarna. Nästa förfrågan öppnar en ny ruta.",
+    "Står det Tryck för att slå på ljudet i rutan: tryck där. iPad och telefon spelar ljud först efter ett tryck i appen.",
+    "Ljudet slås på eller av för varje enhet under Inställningar, Den här enheten, Utseende och ljud, Larmljud. Testa spelar det."
+   ],
+   "actions": [
+    {
+     "id": "catering-larm-open",
+     "label": "Öppna Utseende och ljud",
+     "to": "/installningar",
+     "hash": "utseende"
+    }
+   ],
+   "highlight": [
+    "help:utseende:bestallningsljud"
+   ],
+   "area": "catering",
    "kind": "guide"
   },
   {
@@ -2070,6 +2120,10 @@
    "route": "/layout",
    "title": "Rita matsalen",
    "audience": "all",
+   "feature": [
+    "reservations",
+    "ordering"
+   ],
    "keywords": [
     "layout",
     "planritning",
@@ -2103,6 +2157,10 @@
    "route": "/layout",
    "title": "Publicera bordslayouten",
    "audience": "owner",
+   "feature": [
+    "reservations",
+    "ordering"
+   ],
    "keywords": [
     "publicera layout",
     "aktivera layout",
@@ -2693,6 +2751,7 @@
    "route": "/installningar",
    "title": "Hur länge en bokning varar",
    "audience": "owner",
+   "feature": "reservations",
    "keywords": [
     "bokningstid",
     "standardlängd",
@@ -2764,6 +2823,7 @@
    "route": "/installningar",
    "title": "Bord som kan bokas online",
    "audience": "owner",
+   "feature": "reservations",
    "keywords": [
     "antal personer per bord",
     "bordsregler",
@@ -2826,6 +2886,7 @@
    "route": "/installningar",
    "title": "Kortgaranti och avgifter vid avbokning",
    "audience": "owner",
+   "feature": "reservations",
    "keywords": [
     "kortgaranti",
     "avbokningsregler",
@@ -3159,6 +3220,7 @@
    "route": null,
    "title": "Så bokar gästerna online",
    "audience": "all",
+   "feature": "reservations",
    "keywords": [
     "gästerna bokar",
     "onlinebokning",
@@ -3187,6 +3249,7 @@
    "route": null,
    "title": "Så avbokar gästerna själva",
    "audience": "all",
+   "feature": "reservations",
    "keywords": [
     "gästen avbokar",
     "själv",
@@ -3306,6 +3369,7 @@
    "route": "/statistik",
    "title": "Gäster idag",
    "audience": "all",
+   "feature": "reservations",
    "insights": true,
    "keywords": [
     "antal gäster",
@@ -3343,6 +3407,7 @@
    "route": "/statistik",
    "title": "Bokningar idag",
    "audience": "all",
+   "feature": "reservations",
    "insights": true,
    "keywords": [
     "antal bokningar",
@@ -3379,6 +3444,7 @@
    "route": "/statistik",
    "title": "Har kommit idag",
    "audience": "all",
+   "feature": "reservations",
    "insights": true,
    "keywords": [
     "hur många har kommit",
@@ -3414,6 +3480,7 @@
    "route": "/statistik",
    "title": "Beläggning idag",
    "audience": "all",
+   "feature": "reservations",
    "insights": true,
    "keywords": [
     "beläggning",
@@ -3448,6 +3515,7 @@
    "route": "/statistik",
    "title": "Uteblivna idag",
    "audience": "all",
+   "feature": "reservations",
    "insights": true,
    "keywords": [
     "uteblev idag",
@@ -3548,6 +3616,7 @@
    "route": "/statistik",
    "title": "Gäster denna vecka",
    "audience": "all",
+   "feature": "reservations",
    "insights": true,
    "keywords": [
     "gäster denna vecka",
@@ -3583,6 +3652,7 @@
    "route": "/statistik",
    "title": "Gäster denna månad",
    "audience": "all",
+   "feature": "reservations",
    "insights": true,
    "keywords": [
     "gäster denna månad",
@@ -3618,6 +3688,7 @@
    "route": "/statistik",
    "title": "Bokningar denna månad",
    "audience": "all",
+   "feature": "reservations",
    "insights": true,
    "keywords": [
     "bokningar denna månad",
@@ -3737,6 +3808,7 @@
     "help:nav:/bokningar"
    ],
    "audience": "all",
+   "feature": "reservations",
    "area": "bokningar"
   },
   {
@@ -3819,6 +3891,10 @@
     "help:nav:/layout"
    ],
    "audience": "all",
+   "feature": [
+    "reservations",
+    "ordering"
+   ],
    "area": "layout"
   },
   {
@@ -3963,7 +4039,8 @@
    "highlight": [
     "help:settings-tab:bord"
    ],
-   "audience": "owner"
+   "audience": "owner",
+   "feature": "reservations"
   },
   {
    "id": "settings:google",
@@ -4003,7 +4080,8 @@
    "highlight": [
     "help:settings-tab:avbokning"
    ],
-   "audience": "owner"
+   "audience": "owner",
+   "feature": "reservations"
   },
   {
    "id": "settings:integritet",
@@ -4302,12 +4380,13 @@
     "text:Ny bokning"
    ],
    "audience": "all",
+   "feature": "reservations",
    "area": "bokningar"
   },
   {
    "id": "features-bokningar-NewReservationModal:antal-personer:field",
    "kind": "element",
-   "route": "/bokningar",
+   "route": "/bokningar/ny",
    "title": "Antal personer",
    "where": "Bokningar",
    "text": "",
@@ -4315,12 +4394,13 @@
     "text:Antal personer"
    ],
    "audience": "all",
+   "feature": "reservations",
    "area": "bokningar"
   },
   {
    "id": "features-bokningar-NewReservationModal:namn:field",
    "kind": "element",
-   "route": "/bokningar",
+   "route": "/bokningar/ny",
    "title": "Namn",
    "where": "Bokningar",
    "text": "",
@@ -4328,12 +4408,13 @@
     "text:Namn"
    ],
    "audience": "all",
+   "feature": "reservations",
    "area": "bokningar"
   },
   {
    "id": "features-bokningar-NewReservationModal:telefon:field",
    "kind": "element",
-   "route": "/bokningar",
+   "route": "/bokningar/ny",
    "title": "Telefon",
    "where": "Bokningar",
    "text": "",
@@ -4341,12 +4422,13 @@
     "text:Telefon"
    ],
    "audience": "all",
+   "feature": "reservations",
    "area": "bokningar"
   },
   {
    "id": "features-bokningar-NewReservationModal:telefon-valfritt:field",
    "kind": "element",
-   "route": "/bokningar",
+   "route": "/bokningar/ny",
    "title": "Telefon (valfritt)",
    "where": "Bokningar",
    "text": "",
@@ -4354,12 +4436,13 @@
     "text:Telefon (valfritt)"
    ],
    "audience": "all",
+   "feature": "reservations",
    "area": "bokningar"
   },
   {
    "id": "features-bokningar-NewReservationModal:e-post-valfritt:field",
    "kind": "element",
-   "route": "/bokningar",
+   "route": "/bokningar/ny",
    "title": "E-post (valfritt)",
    "where": "Bokningar",
    "text": "",
@@ -4367,12 +4450,13 @@
     "text:E-post (valfritt)"
    ],
    "audience": "all",
+   "feature": "reservations",
    "area": "bokningar"
   },
   {
    "id": "features-bokningar-NewReservationModal:anteckning-valfritt:field",
    "kind": "element",
-   "route": "/bokningar",
+   "route": "/bokningar/ny",
    "title": "Anteckning (valfritt)",
    "where": "Bokningar",
    "text": "",
@@ -4380,12 +4464,13 @@
     "text:Anteckning (valfritt)"
    ],
    "audience": "all",
+   "feature": "reservations",
    "area": "bokningar"
   },
   {
    "id": "features-bokningar-NewReservationModal:avbryt:button",
    "kind": "element",
-   "route": "/bokningar",
+   "route": "/bokningar/ny",
    "title": "Avbryt",
    "where": "Bokningar",
    "text": "",
@@ -4393,6 +4478,21 @@
     "text:Avbryt"
    ],
    "audience": "all",
+   "feature": "reservations",
+   "area": "bokningar"
+  },
+  {
+   "id": "features-bokningar-NewReservationModal:ny-bokning:heading",
+   "kind": "element",
+   "route": "/bokningar/ny",
+   "title": "Ny bokning",
+   "where": "Bokningar",
+   "text": "",
+   "highlight": [
+    "text:Ny bokning"
+   ],
+   "audience": "all",
+   "feature": "reservations",
    "area": "bokningar"
   },
   {
@@ -4406,6 +4506,7 @@
     "text:Markera som utebliven"
    ],
    "audience": "all",
+   "feature": "reservations",
    "area": "bokningar"
   },
   {
@@ -4419,6 +4520,7 @@
     "text:Avboka bokningen"
    ],
    "audience": "all",
+   "feature": "reservations",
    "area": "bokningar"
   },
   {
@@ -4432,6 +4534,7 @@
     "text:Stäng"
    ],
    "audience": "all",
+   "feature": "reservations",
    "area": "bokningar"
   },
   {
@@ -4445,6 +4548,7 @@
     "text:Ändra sluttid"
    ],
    "audience": "all",
+   "feature": "reservations",
    "area": "bokningar"
   },
   {
@@ -4458,6 +4562,7 @@
     "text:Ny sluttid"
    ],
    "audience": "all",
+   "feature": "reservations",
    "area": "bokningar"
   },
   {
@@ -4471,6 +4576,35 @@
     "text:Intern anteckning (valfri)"
    ],
    "audience": "all",
+   "feature": "reservations",
+   "area": "bokningar"
+  },
+  {
+   "id": "features-bokningar-ReservationModal:namn:field",
+   "kind": "element",
+   "route": "/bokningar",
+   "title": "Namn",
+   "where": "Bokningar",
+   "text": "",
+   "highlight": [
+    "text:Namn"
+   ],
+   "audience": "all",
+   "feature": "reservations",
+   "area": "bokningar"
+  },
+  {
+   "id": "features-bokningar-ReservationModal:antal-personer:field",
+   "kind": "element",
+   "route": "/bokningar",
+   "title": "Antal personer",
+   "where": "Bokningar",
+   "text": "",
+   "highlight": [
+    "text:Antal personer"
+   ],
+   "audience": "all",
+   "feature": "reservations",
    "area": "bokningar"
   },
   {
@@ -4484,6 +4618,35 @@
     "text:Meddelande / anteckning"
    ],
    "audience": "all",
+   "feature": "reservations",
+   "area": "bokningar"
+  },
+  {
+   "id": "features-bokningar-ReservationModal:sag-till-gasten:heading",
+   "kind": "element",
+   "route": "/bokningar",
+   "title": "Säg till gästen",
+   "where": "Bokningar",
+   "text": "",
+   "highlight": [
+    "text:Säg till gästen"
+   ],
+   "audience": "all",
+   "feature": "reservations",
+   "area": "bokningar"
+  },
+  {
+   "id": "features-bokningar-ReservationModal:klart:button",
+   "kind": "element",
+   "route": "/bokningar",
+   "title": "Klart",
+   "where": "Bokningar",
+   "text": "",
+   "highlight": [
+    "text:Klart"
+   ],
+   "audience": "all",
+   "feature": "reservations",
    "area": "bokningar"
   },
   {
@@ -4497,6 +4660,7 @@
     "text:Datum"
    ],
    "audience": "all",
+   "feature": "reservations",
    "area": "bokningar"
   },
   {
@@ -4510,6 +4674,7 @@
     "text:Tid"
    ],
    "audience": "all",
+   "feature": "reservations",
    "area": "bokningar"
   },
   {
@@ -4523,6 +4688,7 @@
     "text:Bord"
    ],
    "audience": "all",
+   "feature": "reservations",
    "area": "bokningar"
   },
   {
@@ -4538,6 +4704,58 @@
    "audience": "all",
    "feature": "catering",
    "area": "catering"
+  },
+  {
+   "id": "features-cateringkalkyl-CateringDishModal:namn:field",
+   "kind": "element",
+   "route": "/cateringkalkyl",
+   "title": "Namn",
+   "where": "Cateringinställningar",
+   "text": "",
+   "highlight": [
+    "text:Namn"
+   ],
+   "audience": "owner",
+   "feature": "catering"
+  },
+  {
+   "id": "features-cateringkalkyl-CateringDishModal:beskrivning-frivilligt:field",
+   "kind": "element",
+   "route": "/cateringkalkyl",
+   "title": "Beskrivning (frivilligt)",
+   "where": "Cateringinställningar",
+   "text": "",
+   "highlight": [
+    "text:Beskrivning (frivilligt)"
+   ],
+   "audience": "owner",
+   "feature": "catering"
+  },
+  {
+   "id": "features-cateringkalkyl-CateringDishModal:pris-per-portion-kr-inkl-moms:field",
+   "kind": "element",
+   "route": "/cateringkalkyl",
+   "title": "Pris per portion (kr inkl. moms)",
+   "where": "Cateringinställningar",
+   "text": "",
+   "highlight": [
+    "text:Pris per portion (kr inkl. moms)"
+   ],
+   "audience": "owner",
+   "feature": "catering"
+  },
+  {
+   "id": "features-cateringkalkyl-CateringDishModal:avbryt:button",
+   "kind": "element",
+   "route": "/cateringkalkyl",
+   "title": "Avbryt",
+   "where": "Cateringinställningar",
+   "text": "",
+   "highlight": [
+    "text:Avbryt"
+   ],
+   "audience": "owner",
+   "feature": "catering"
   },
   {
    "id": "features-cateringkalkyl-CateringMenuCard:ratter:heading",
@@ -4566,19 +4784,6 @@
    "feature": "catering"
   },
   {
-   "id": "features-cateringkalkyl-CateringMenuCard:namn:field",
-   "kind": "element",
-   "route": "/cateringkalkyl",
-   "title": "Namn",
-   "where": "Cateringinställningar",
-   "text": "",
-   "highlight": [
-    "text:Namn"
-   ],
-   "audience": "owner",
-   "feature": "catering"
-  },
-  {
    "id": "features-cateringkalkyl-CateringMenuCard:beskrivning-valfri:field",
    "kind": "element",
    "route": "/cateringkalkyl",
@@ -4587,32 +4792,6 @@
    "text": "",
    "highlight": [
     "text:Beskrivning (valfri)"
-   ],
-   "audience": "owner",
-   "feature": "catering"
-  },
-  {
-   "id": "features-cateringkalkyl-CateringMenuCard:pris-per-portion-kr-inkl-moms:field",
-   "kind": "element",
-   "route": "/cateringkalkyl",
-   "title": "Pris per portion (kr inkl. moms)",
-   "where": "Cateringinställningar",
-   "text": "",
-   "highlight": [
-    "text:Pris per portion (kr inkl. moms)"
-   ],
-   "audience": "owner",
-   "feature": "catering"
-  },
-  {
-   "id": "features-cateringkalkyl-CateringMenuCard:avbryt:button",
-   "kind": "element",
-   "route": "/cateringkalkyl",
-   "title": "Avbryt",
-   "where": "Cateringinställningar",
-   "text": "",
-   "highlight": [
-    "text:Avbryt"
    ],
    "audience": "owner",
    "feature": "catering"
@@ -5156,20 +5335,20 @@
    "hash": "utseende",
    "title": "Volym",
    "where": "Inställningar, Den här enheten, Utseende och ljud",
-   "text": "",
+   "text": "Ett högt ljud och en ruta när en gäst beställer online eller skickar en cateringförfrågan, på varje sida. Gäller den här enheten, oavsett klickljudet och volymen. På iPad och telefon hörs det efter första trycket i appen.",
    "highlight": [
     "help:utseende:volym"
    ],
    "audience": "all"
   },
   {
-   "id": "features-installningar-AppearanceCard:ljud-vid-ny-bestallning:heading",
+   "id": "features-installningar-AppearanceCard:larmljud:heading",
    "kind": "element",
    "route": "/installningar",
    "hash": "utseende",
-   "title": "Ljud vid ny beställning",
+   "title": "Larmljud",
    "where": "Inställningar, Den här enheten, Utseende och ljud",
-   "text": "Ett högt ljud och en ruta när en gäst beställer online, på varje sida. Gäller den här enheten, oavsett klickljudet och volymen. På iPad och telefon hörs det efter första trycket i appen.",
+   "text": "Ett högt ljud och en ruta när en gäst beställer online eller skickar en cateringförfrågan, på varje sida. Gäller den här enheten, oavsett klickljudet och volymen. På iPad och telefon hörs det efter första trycket i appen.",
    "highlight": [
     "help:utseende:bestallningsljud"
    ],
@@ -5292,7 +5471,8 @@
    "highlight": [
     "text:Högst"
    ],
-   "audience": "owner"
+   "audience": "owner",
+   "feature": "reservations"
   },
   {
    "id": "features-installningar-BookingTimeCard:standardlangd:field",
@@ -5305,7 +5485,8 @@
    "highlight": [
     "text:Standardlängd"
    ],
-   "audience": "owner"
+   "audience": "owner",
+   "feature": "reservations"
   },
   {
    "id": "features-installningar-BookingTimeCard:sista-sittning-fore-stangning:field",
@@ -5318,7 +5499,8 @@
    "highlight": [
     "text:Sista sittning före stängning"
    ],
-   "audience": "owner"
+   "audience": "owner",
+   "feature": "reservations"
   },
   {
    "id": "features-installningar-BookingTimeCard:specialtider:heading",
@@ -5331,7 +5513,8 @@
    "highlight": [
     "text:Specialtider"
    ],
-   "audience": "owner"
+   "audience": "owner",
+   "feature": "reservations"
   },
   {
    "id": "features-installningar-BookingTimeCard:namn-visas-for-gasten:field",
@@ -5344,7 +5527,8 @@
    "highlight": [
     "text:Namn (visas för gästen)"
    ],
-   "audience": "owner"
+   "audience": "owner",
+   "feature": "reservations"
   },
   {
    "id": "features-installningar-BookingTimeCard:langd:field",
@@ -5357,7 +5541,8 @@
    "highlight": [
     "text:Längd"
    ],
-   "audience": "owner"
+   "audience": "owner",
+   "feature": "reservations"
   },
   {
    "id": "features-installningar-BookingTimeCard:veckodagar:heading",
@@ -5370,7 +5555,8 @@
    "highlight": [
     "text:Veckodagar"
    ],
-   "audience": "owner"
+   "audience": "owner",
+   "feature": "reservations"
   },
   {
    "id": "features-installningar-BookingTimeCard:starttider-fran:field",
@@ -5383,7 +5569,8 @@
    "highlight": [
     "text:Starttider från"
    ],
-   "audience": "owner"
+   "audience": "owner",
+   "feature": "reservations"
   },
   {
    "id": "features-installningar-BookingTimeCard:till-inte-med:field",
@@ -5396,7 +5583,8 @@
    "highlight": [
     "text:till (inte med)"
    ],
-   "audience": "owner"
+   "audience": "owner",
+   "feature": "reservations"
   },
   {
    "id": "features-installningar-BookingTimeCard:fran-datum-valfritt:field",
@@ -5409,7 +5597,8 @@
    "highlight": [
     "text:Från datum (valfritt)"
    ],
-   "audience": "owner"
+   "audience": "owner",
+   "feature": "reservations"
   },
   {
    "id": "features-installningar-BookingTimeCard:till-datum-valfritt:field",
@@ -5422,7 +5611,8 @@
    "highlight": [
     "text:Till datum (valfritt)"
    ],
-   "audience": "owner"
+   "audience": "owner",
+   "feature": "reservations"
   },
   {
    "id": "features-installningar-BookingTimeCard:prioritet:field",
@@ -5435,7 +5625,8 @@
    "highlight": [
     "text:Prioritet"
    ],
-   "audience": "owner"
+   "audience": "owner",
+   "feature": "reservations"
   },
   {
    "id": "features-installningar-BookingTimeCard:lagg-till-specialtid:button",
@@ -5448,7 +5639,8 @@
    "highlight": [
     "text:Lägg till specialtid"
    ],
-   "audience": "owner"
+   "audience": "owner",
+   "feature": "reservations"
   },
   {
    "id": "features-installningar-CancellationPolicyCard:kort-kravs-fran-antal-personer:field",
@@ -5461,7 +5653,8 @@
    "highlight": [
     "text:Kort krävs från (antal personer)"
    ],
-   "audience": "owner"
+   "audience": "owner",
+   "feature": "reservations"
   },
   {
    "id": "features-installningar-CancellationPolicyCard:sen-avbokning-senare-an-timmar-fore:field",
@@ -5474,7 +5667,8 @@
    "highlight": [
     "text:Sen avbokning: senare än (timmar före)"
    ],
-   "audience": "owner"
+   "audience": "owner",
+   "feature": "reservations"
   },
   {
    "id": "features-installningar-CancellationPolicyCard:no-show-avgift-kr-per-person:field",
@@ -5487,7 +5681,8 @@
    "highlight": [
     "text:No-show-avgift (kr per person)"
    ],
-   "audience": "owner"
+   "audience": "owner",
+   "feature": "reservations"
   },
   {
    "id": "features-installningar-CancellationPolicyCard:avgift-sen-avbokning-kr-per-person:field",
@@ -5500,7 +5695,8 @@
    "highlight": [
     "text:Avgift sen avbokning (kr per person)"
    ],
-   "audience": "owner"
+   "audience": "owner",
+   "feature": "reservations"
   },
   {
    "id": "features-installningar-DesktopAppCard:appen-pa-telefonen:heading",
@@ -6090,7 +6286,8 @@
    "highlight": [
     "text:Kombinationer"
    ],
-   "audience": "owner"
+   "audience": "owner",
+   "feature": "reservations"
   },
   {
    "id": "features-installningar-TableRulesCard:ny-kombination:heading",
@@ -6103,7 +6300,8 @@
    "highlight": [
     "text:Ny kombination"
    ],
-   "audience": "owner"
+   "audience": "owner",
+   "feature": "reservations"
   },
   {
    "id": "features-installningar-TableRulesCard:fran-pers:field",
@@ -6116,7 +6314,8 @@
    "highlight": [
     "text:Från (pers)"
    ],
-   "audience": "owner"
+   "audience": "owner",
+   "feature": "reservations"
   },
   {
    "id": "features-installningar-TableRulesCard:till-pers:field",
@@ -6129,7 +6328,8 @@
    "highlight": [
     "text:Till (pers)"
    ],
-   "audience": "owner"
+   "audience": "owner",
+   "feature": "reservations"
   },
   {
    "id": "features-installningar-TableRulesCard:lagg-till-kombination:button",
@@ -6142,124 +6342,50 @@
    "highlight": [
     "text:Lägg till kombination"
    ],
-   "audience": "owner"
+   "audience": "owner",
+   "feature": "reservations"
   },
   {
    "id": "features-layout-editor-FloorBooking:ingen-bordskarta-an:heading",
    "kind": "element",
-   "route": "/layout",
+   "route": "/bokningar/ny",
    "title": "Ingen bordskarta än",
-   "where": "Layout",
+   "where": "Bokningar",
    "text": "Publicera en layout först.",
    "highlight": [
     "text:Ingen bordskarta än"
    ],
    "audience": "all",
-   "area": "layout"
+   "feature": "reservations",
+   "area": "bokningar"
   },
   {
    "id": "features-layout-editor-FloorBooking:datum:field",
    "kind": "element",
-   "route": "/layout",
+   "route": "/bokningar/ny",
    "title": "Datum",
-   "where": "Layout",
+   "where": "Bokningar",
    "text": "",
    "highlight": [
     "text:Datum"
    ],
    "audience": "all",
-   "area": "layout"
-  },
-  {
-   "id": "features-layout-editor-FloorBooking:antal-personer:field",
-   "kind": "element",
-   "route": "/layout",
-   "title": "Antal personer",
-   "where": "Layout",
-   "text": "",
-   "highlight": [
-    "text:Antal personer"
-   ],
-   "audience": "all",
-   "area": "layout"
+   "feature": "reservations",
+   "area": "bokningar"
   },
   {
    "id": "features-layout-editor-FloorBooking:lediga-tider:heading",
    "kind": "element",
-   "route": "/layout",
+   "route": "/bokningar/ny",
    "title": "Lediga tider",
-   "where": "Layout",
+   "where": "Bokningar",
    "text": "Hämtar tider…",
    "highlight": [
     "text:Lediga tider"
    ],
    "audience": "all",
-   "area": "layout"
-  },
-  {
-   "id": "features-layout-editor-FloorBooking:namn:field",
-   "kind": "element",
-   "route": "/layout",
-   "title": "Namn",
-   "where": "Layout",
-   "text": "",
-   "highlight": [
-    "text:Namn"
-   ],
-   "audience": "all",
-   "area": "layout"
-  },
-  {
-   "id": "features-layout-editor-FloorBooking:telefon:field",
-   "kind": "element",
-   "route": "/layout",
-   "title": "Telefon",
-   "where": "Layout",
-   "text": "",
-   "highlight": [
-    "text:Telefon"
-   ],
-   "audience": "all",
-   "area": "layout"
-  },
-  {
-   "id": "features-layout-editor-FloorBooking:telefon-valfritt:field",
-   "kind": "element",
-   "route": "/layout",
-   "title": "Telefon (valfritt)",
-   "where": "Layout",
-   "text": "",
-   "highlight": [
-    "text:Telefon (valfritt)"
-   ],
-   "audience": "all",
-   "area": "layout"
-  },
-  {
-   "id": "features-layout-editor-FloorBooking:e-post-valfritt:field",
-   "kind": "element",
-   "route": "/layout",
-   "title": "E-post (valfritt)",
-   "where": "Layout",
-   "text": "",
-   "highlight": [
-    "text:E-post (valfritt)"
-   ],
-   "audience": "all",
-   "area": "layout"
-  },
-  {
-   "id": "features-layout-editor-FloorBooking:anteckning-valfritt:field",
-   "kind": "element",
-   "route": "/layout",
-   "title": "Anteckning (valfritt)",
-   "where": "Layout",
-   "text": "",
-   "highlight": [
-    "text:Anteckning (valfritt)"
-   ],
-   "audience": "all",
-   "area": "layout"
+   "feature": "reservations",
+   "area": "bokningar"
   },
   {
    "id": "features-layout-editor-LayoutEditorPage:angra-andringar:button",
@@ -6272,6 +6398,10 @@
     "text:Ångra ändringar"
    ],
    "audience": "all",
+   "feature": [
+    "reservations",
+    "ordering"
+   ],
    "area": "layout"
   },
   {
@@ -6285,6 +6415,10 @@
     "text:Vrid borden 90° (Shift+R)"
    ],
    "audience": "all",
+   "feature": [
+    "reservations",
+    "ordering"
+   ],
    "area": "layout"
   },
   {
@@ -6298,6 +6432,10 @@
     "text:Vrid 90° (Shift+R)"
    ],
    "audience": "all",
+   "feature": [
+    "reservations",
+    "ordering"
+   ],
    "area": "layout"
   },
   {
@@ -6311,6 +6449,10 @@
     "text:+ Lägg till våning"
    ],
    "audience": "all",
+   "feature": [
+    "reservations",
+    "ordering"
+   ],
    "area": "layout"
   },
   {
@@ -6324,6 +6466,10 @@
     "text:Versioner"
    ],
    "audience": "all",
+   "feature": [
+    "reservations",
+    "ordering"
+   ],
    "area": "layout"
   },
   {
@@ -6337,6 +6483,10 @@
     "text:Stäng"
    ],
    "audience": "all",
+   "feature": [
+    "reservations",
+    "ordering"
+   ],
    "area": "layout"
   },
   {
@@ -7017,7 +7167,7 @@
    "area": "meny"
   },
   {
-   "id": "features-meny-DishModal:bild-frivilligt:field",
+   "id": "features-meny-DishImageField:bild-frivilligt:field",
    "kind": "element",
    "route": "/meny",
    "title": "Bild (frivilligt)",
@@ -7779,7 +7929,7 @@
    "route": "/statistik",
    "title": "Hemsidan",
    "where": "Statistik",
-   "text": "Besök på restaurangens hemsida (räknas utan cookies) och bokningar och beställningar som gjordes direkt efter ett besök, räknat på dagen de gjordes. Bokningar längre upp räknas på besöksdagen, så siffrorna kan skilja.",
+   "text": "",
    "highlight": [
     "help:card:hemsidan"
    ],
@@ -7797,6 +7947,7 @@
     "text:Använd"
    ],
    "audience": "all",
+   "feature": "reservations",
    "area": "bokningar"
   },
   {
@@ -7823,6 +7974,7 @@
     "text:Ingen plats än"
    ],
    "audience": "all",
+   "feature": "reservations",
    "area": "bokningar"
   },
   {
@@ -7850,6 +8002,7 @@
     "text:Belopp (kr)"
    ],
    "audience": "all",
+   "feature": "reservations",
    "area": "bokningar"
   },
   {
@@ -7863,6 +8016,21 @@
     "text:Anledning (valfri)"
    ],
    "audience": "all",
+   "feature": "reservations",
+   "area": "bokningar"
+  },
+  {
+   "id": "shared-RefundDialog:avbryt:button",
+   "kind": "element",
+   "route": "/bokningar",
+   "title": "Avbryt",
+   "where": "Bokningar",
+   "text": "",
+   "highlight": [
+    "text:Avbryt"
+   ],
+   "audience": "all",
+   "feature": "reservations",
    "area": "bokningar"
   },
   {

@@ -9,23 +9,35 @@ charges, platform key + Stripe-Account header, shared/stripe_client.py).
                     invoice in the account's invoice numbering series.
                     embedded: ui_mode "elements", paid with Stripe's Payment
                     Element on the site's own page (same session and events).
-    company         Stripe Invoice (send_invoice, due in paymentTermsDays),
+    company         Stripe Invoice (send_invoice, due on the offer's
+                    invoiceDueDate, "Fakturan ska vara betald senast", at
+                    23:59:59 local time; older offers: in paymentTermsDays),
                     created and sent when the offer is signed; Stripe e-mails
                     it and the overdue reminders. Paid by card on Stripe's
                     invoice page (Apple Pay and Google Pay ride on it) or by
                     Bankgiro: Klarna and Swish are for consumers (Stripe
                     Invoicing has no Swish), so the invoice names card only.
 
-Every line carries the account's inclusive tax rate for the offer's VAT rate
-(12 % or 6 %, shared/catering.py vat_rate_for; prices on the offer include
-VAT); each rate is found or created once per account.
+Both are read by the guest, so neither names a per-dish price (D4, S6): one
+food line "Catering enligt offert vN" (the dishes after the discount, no
+coupon and no negative line) plus "Leverans" and "Rengöringsavgift" as their
+own lines. Every line carries the account's inclusive tax rate for the
+offer's VAT rate (12 % or 6 %, shared/catering.py vat_rate_for; prices on
+the offer include VAT; one rate per offer, so the tax is unchanged); each
+rate is found or created once per account.
 Idempotency keys make every create safe to retry.
 """
+
+import json
+import logging
+from datetime import datetime, time as dtime, timezone
+from zoneinfo import ZoneInfo
 
 from shared import catering as c
 from shared import payment_methods as pm
 from shared import stripe_client as stripe
 
+logger = logging.getLogger()
 _tax_cache = {}
 
 
@@ -59,19 +71,21 @@ def _metadata(item, offer):
 
 
 def _amount_lines(offer):
-    """(name, unit öre, quantity) incl. delivery and cleaning as own lines."""
-    out = [(line["name"], int(line["unitPrice"]), int(line["quantity"])) for line in offer["lines"]]
+    """(name, unit öre, quantity): the food after the discount as one line,
+    then delivery and cleaning as their own lines (S6: no per-dish prices)."""
     totals = offer["totals"]
+    food = int(totals.get("subtotal") or 0) - int(totals.get("discount") or 0)
+    out = [(f"Catering enligt offert v{int(offer['version'])}", food, 1)] if food > 0 else []
     if int(totals.get("deliveryFee") or 0):
         out.append(("Leverans", int(totals["deliveryFee"]), 1))
     if int(totals.get("cleaningFee") or 0):
-        out.append(("Rengöring av utrustning", int(totals["cleaningFee"]), 1))
+        out.append(("Rengöringsavgift", int(totals["cleaningFee"]), 1))
     return out
 
 
 def checkout(item, offer, account, success_url, cancel_url, now, attempt, *, embedded=False):
-    """Checkout for a private guest. The tier discount is a Checkout
-    discount via a one-off coupon (Checkout has no negative lines)."""
+    """Checkout for a private guest. The tier discount is already in the
+    food line (_amount_lines), so no coupon."""
     rate = _offer_rate(account, offer)
     params = {
         "mode": "payment",
@@ -96,14 +110,6 @@ def checkout(item, offer, account, success_url, cancel_url, now, attempt, *, emb
         params.update({"ui_mode": "elements", "return_url": success_url})
     else:
         params.update({"locale": "sv", "success_url": success_url, "cancel_url": cancel_url})
-    discount = int(offer["totals"].get("discount") or 0)
-    if discount:
-        coupon = stripe.request("POST", "/v1/coupons", {
-            "amount_off": discount, "currency": c.CURRENCY, "duration": "once",
-            "name": f"Rabatt {int(offer['totals'].get('discountPercent') or 0)} %"[:40],
-            "max_redemptions": 1,
-        }, account=account, idempotency_key=f"coupon-{item['requestId']}-v{int(offer['version'])}")
-        params["discounts"] = [{"coupon": coupon["id"]}]
     # Only card (Apple Pay, Google Pay), Swish and Klarna (shared/payment_methods.py).
     return pm.checkout_session(params, account=account, idempotency_key=f"checkout-{item['requestId']}-{attempt}")
 
@@ -119,7 +125,22 @@ def _days_until_due(offer, settings):
     return max(1, int(30 if days is None else days))
 
 
-def invoice(item, offer, account, settings):
+def _due(offer, settings, location, now):
+    """The invoice's due terms: invoiceDueDate (end of that local day) when
+    the offer has one, else days_until_due. Stripe needs the due date in
+    the future: less than a day ahead is sent due in one day."""
+    due = offer.get("invoiceDueDate")
+    if not due:
+        return {"days_until_due": _days_until_due(offer, settings)}
+    tz = ZoneInfo((location or {}).get("timezone") or "Europe/Stockholm")
+    end = datetime.combine(datetime.fromisoformat(str(due)).date(), dtime(23, 59, 59), tzinfo=tz)
+    if (end - (now or c.now_utc())).total_seconds() < 24 * 3600:
+        logger.info(json.dumps({"invoice": "due_date_too_close", "dueDate": str(due)}))
+        return {"days_until_due": 1}
+    return {"due_date": int(end.astimezone(timezone.utc).timestamp())}
+
+
+def invoice(item, offer, account, settings, location=None, now=None):
     """Creates, finalizes and sends the company's invoice. Returns the
     finalized invoice object."""
     rid = item["requestId"]
@@ -137,7 +158,7 @@ def invoice(item, offer, account, settings):
     draft = stripe.request("POST", "/v1/invoices", {
         "customer": customer["id"],
         "collection_method": "send_invoice",
-        "days_until_due": _days_until_due(offer, settings),
+        **_due(offer, settings, location, now),
         "auto_advance": False,
         "currency": c.CURRENCY,
         "pending_invoice_items_behavior": "exclude",
@@ -147,9 +168,6 @@ def invoice(item, offer, account, settings):
         "metadata": _metadata(item, offer),
     }, account=account, idempotency_key=f"invoice-{rid}")
     lines = _amount_lines(offer)
-    discount = int(offer["totals"].get("discount") or 0)
-    if discount:
-        lines.append((f"Rabatt {int(offer['totals'].get('discountPercent') or 0)} %", -discount, 1))
     for n, (name, unit, qty) in enumerate(lines):
         stripe.request("POST", "/v1/invoiceitems", {
             "customer": customer["id"], "invoice": draft["id"], "currency": c.CURRENCY,

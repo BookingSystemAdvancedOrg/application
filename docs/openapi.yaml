@@ -6801,7 +6801,7 @@ paths:
         - Catering
       summary: The guest's catering menu
       operationId: getCateringMenu
-      description: Active dishes and active packages whose dishes are all active, sorted by sort then name. 404 while catering is switched off.
+      description: 'Active dishes and active packages whose dishes are all active, sorted by sort then name, without prices (the guest sees only the totals of a quote). Until the phase D flip (shared/catering.py GUEST_TOTALS_ONLY, together with NEW_SIGN_ORDER) pricePerPortion and pricePerGuest stay for the old site-kit 0.7.x. 404 while catering is switched off.'
       security: []
       x-required-groups: []
       responses:
@@ -7185,7 +7185,7 @@ paths:
         - Catering
       summary: Price a catering choice
       operationId: quoteCatering
-      description: 'The server is the only source of prices: packages x guests, dishes x portions, the tier discount by guests, the delivery band from the road distance (Amazon Location), the cleaning fee and the VAT per line, plus the earliest date the guest count allows. An estimate until the offer is signed. Limited per IP (429).'
+      description: 'The server is the only source of prices: packages x guests, dishes x portions (or, with split, the guest''s percent of the guests, largest remainder so the portions add up to the guests), the tier discount by guests, the delivery band from the road distance (Amazon Location), the cleaning fee (estimated GN pans x cleaningFeePerTray when not_cleaned) and the VAT per line, plus the earliest date the guest count allows. The answer is the guest projection: dishes with portions (and percent), fees as their own amounts and three totals (totalExVat, vat, total); never a unit price, subtotal or discount amount. Until the phase D flip (shared/catering.py GUEST_TOTALS_ONLY, together with NEW_SIGN_ORDER) lines[].unitPrice, subtotal and discount stay for the old site-kit 0.7.x. An estimate until the offer is signed. Limited per IP (429).'
       security: []
       x-required-groups: []
       requestBody:
@@ -7215,7 +7215,7 @@ paths:
         - Catering
       summary: Send a catering request
       operationId: createCateringRequest
-      description: 'Priced again exactly like the quote. Needs guests >= minGuests, the lead time for that many guests, a company signatory (name, role, authority) and the bot check (the post must come through the site''s AWS WAF when enforced, 400 bot_check_failed). Answers the guest''s link token.'
+      description: 'Priced again exactly like the quote. Needs guests >= minGuests, Leverans (deliveryDate and deliveryTime, both required; the lead time for that many guests, and a time today at least an hour ahead: 409 catering_too_soon with field deliveryDate or deliveryTime), a company signatory (name, role, authority) and the bot check (the post must come through the site''s AWS WAF when enforced, 400 bot_check_failed). Optional percent split (split + percent per dish, adding up to 100: 400 with field split). Answers the guest''s link token and the guest projection of the price (no unit prices; the stored snapshot keeps them for the restaurant).'
       security: []
       x-required-groups: []
       requestBody:
@@ -7232,7 +7232,7 @@ paths:
         '400': {$ref: '#/components/responses/BadRequest'}
         '404':
           description: Unknown location (or another tenant's), catering not in the plan, unknown request or wrong link token.
-        '409': {description: 'catering_disabled, catering_too_soon, catering_closed_day, catering_day_full, catering_outside_area, ...'}
+        '409': {description: 'catering_disabled, catering_too_soon, catering_closed_day, catering_day_full, catering_outside_area, ... (with field deliveryDate / deliveryTime when it is about Leverans)'}
         '429': {description: too_many_requests (Retry-After).}
         '503':
           description: The catering service (or a provider it needs) is unavailable.
@@ -7241,7 +7241,7 @@ paths:
         - Catering
       summary: List catering requests
       operationId: listCateringRequests
-      description: 'Newest first; ?status= filters (comma separated).'
+      description: 'Newest first; ?status= filters (comma separated, e.g. requested,change_requested,customer_signed). Rows carry customerSignedAt, countersignBy, invoiceDueDate and signOrder (customer_first; absent = legacy) when set.'
       security:
         - bearerAuth: []
       x-required-groups: [staff_user, owner_user]
@@ -7268,7 +7268,7 @@ paths:
         - Catering
       summary: A catering request with its offers and history
       operationId: getCateringRequest
-      description: 'Includes `signing` (who has signed the current version) and `capacityLeft`.'
+      description: 'Includes `signing` (who has signed the current version), `signOrder` (customer_first; absent = legacy, the restaurant signed first), `nextSignOrder` (customer_first or restaurant_first: the order the next locked version gets, on every staff response of this API, so the admin shows the right steps before a version exists), customerSignedAt, countersignBy (last day the restaurant can sign a customer-first version), invoiceDueDate, payBy, split, `cleaningTraysEstimate` (GN pans for the current lines, the offer editor''s prefill) and `capacityLeft`. Prices are kept (staff only).'
       security:
         - bearerAuth: []
       x-required-groups: [staff_user, owner_user]
@@ -7323,7 +7323,7 @@ paths:
         - Catering
       summary: Save an offer draft
       operationId: saveCateringOfferDraft
-      description: 'Marks the request under review (reviewedAt).'
+      description: 'Marks the request under review (reviewedAt). Validated like a version; defaults filled in (validUntil, invoiceDueDate for companies, cleaningTrays). 400 bodies name the field (validUntil, invoiceDueDate, deliveryDate, deliveryTime, cleaningTrays).'
       security:
         - bearerAuth: []
       x-required-groups: [owner_user]
@@ -7354,9 +7354,9 @@ paths:
     post:
       tags:
         - Catering
-      summary: Lock offer version N (step 1)
+      summary: Lock offer version N (customer first, this sends it)
       operationId: createCateringOfferVersion
-      description: 'Step 1 of 3. Locks the offer as version N: renders the PDF, cancels the previous signing order and opens a new one, holds the day''s capacity. The guest does not get it yet: the restaurant signs it with BankID (restaurant-sign, step 2) and then sends it (offer/send, step 3). Every new version needs a new restaurant signature. Without a body the saved draft is locked.'
+      description: 'Locks the offer as version N: renders the PDF (totals only, the three dates), cancels the previous signing order and opens a new one, holds the day''s capacity (both days when Leverans moves). The signing order is chosen per version. Customer first (signOrder customer_first): this is "Skicka offerten": sentToCustomerAt is set, the guest is told (catering_offer_sent) and signs first, then the restaurant (restaurant-sign) by countersignBy; a new version from customer_signed voids the customer''s signature. Legacy: the guest does not get it yet: the restaurant signs it with BankID (restaurant-sign) and then sends it (offer/send). Without a body the saved draft is locked (missing dates get their defaults).'
       security:
         - bearerAuth: []
       x-required-groups: [owner_user]
@@ -7376,7 +7376,7 @@ paths:
         '403': {$ref: '#/components/responses/Forbidden'}
         '404':
           description: Unknown location (or another tenant's), catering not in the plan, unknown request or wrong link token.
-        '409': {description: 'not_editable, capacity_full or changed_retry.'}
+        '409': {description: 'not_editable, capacity_full, catering_closed_day (field deliveryDate) or changed_retry.'}
         '503': {description: 'document_unavailable, signing_unavailable or the catering service is unavailable.'}
   /locations/{locationId}/catering/requests/{requestId}/offer/send:
     parameters:
@@ -7385,9 +7385,9 @@ paths:
     post:
       tags:
         - Catering
-      summary: Send the signed offer version N to the guest (step 3)
+      summary: Send the signed offer version N to the guest (legacy)
       operationId: sendCateringOffer
-      description: 'Step 3 of 3. Only a version the restaurant has signed (restaurant-sign) reaches the guest; then the guest is told (email and SMS) and may sign. Sending the same version again changes nothing.'
+      description: 'Legacy, used only for versions locked before customer first (restaurant first): only a version the restaurant has signed (restaurant-sign) reaches the guest; then the guest is told (email and SMS) and may sign. Sending the same version again changes nothing. A customer-first version went to the guest when it was locked: 200, nothing changes.'
       security:
         - bearerAuth: []
       x-required-groups: [owner_user]
@@ -7423,7 +7423,7 @@ paths:
         - Catering
       summary: Start the restaurant's signature
       operationId: startCateringRestaurantSigning
-      description: 'BankID here (kind bankid: autoStartToken, qrData) or the provider''s page (kind redirect: url, back with ?signering=klar).'
+      description: 'BankID here (kind bankid: autoStartToken, qrData) or the provider''s page (kind redirect: url, back with ?signering=klar). Customer first: only once the customer has signed (status customer_signed) and until countersignBy; the restaurant''s signature makes the contract binding. A company''s invoiceDueDate must be tomorrow or later then.'
       security:
         - bearerAuth: []
       x-required-groups: [owner_user]
@@ -7438,7 +7438,7 @@ paths:
         '403': {$ref: '#/components/responses/Forbidden'}
         '404':
           description: Unknown location (or another tenant's), catering not in the plan, unknown request or wrong link token.
-        '409': {description: 'not_signable, already_signed or signing_<code>.'}
+        '409': {description: 'not_signable, already_signed, offer_expired (legacy), awaiting_customer (customer first: the customer has not signed yet), countersign_expired (customer first: countersignBy has passed), invoice_due_passed (the invoice date has passed: a new version is needed) or signing_<code>.'}
         '503': {description: signing_unavailable.}
 
   /locations/{locationId}/catering/requests/{requestId}/restaurant-sign/status:
@@ -7478,7 +7478,7 @@ paths:
         - Catering
       summary: Decline the request
       operationId: declineCateringRequest
-      description: 'Before signing; releases capacity and cancels the signing order.'
+      description: 'Before the contract is binding (also customer_signed: the customer signed a customer-first version, the restaurant has not); releases capacity and cancels the signing order.'
       security:
         - bearerAuth: []
       x-required-groups: [owner_user]
@@ -7672,7 +7672,7 @@ paths:
         - Catering
       summary: The guest's view
       operationId: getCateringRequestAsGuest
-      description: 'Magic link: the token from the link in the X-Order-Token header (wrong token: 404). canSign once the restaurant has signed; canAccept where simple acceptance is allowed.'
+      description: 'Magic link: the token from the link in the X-Order-Token header (wrong token: 404). canSign once the version is sent (customer first: at once; legacy: once the restaurant has signed); canAccept where simple acceptance is allowed; customerSigned once the guest has signed (status customer_signed until the restaurant signs). Never a per-dish price: request and offer are guest projections (dishes with portions, fee lines, totalExVat, vat, total). invoiceDueDate for companies, payBy for private guests once binding.'
       security: []
       x-required-groups: []
       responses:
@@ -7697,7 +7697,7 @@ paths:
         - Catering
       summary: Start the guest's signature
       operationId: startCateringCustomerSigning
-      description: 'After the restaurant. kind bankid or redirect. Limited per request and IP (429).'
+      description: 'Customer first: as soon as the version is sent; legacy: after the restaurant. Until validUntil (Sista dag att signera). kind bankid or redirect. Limited per request and IP (429).'
       security: []
       x-required-groups: []
       responses:
@@ -7709,7 +7709,7 @@ paths:
         '400': {$ref: '#/components/responses/BadRequest'}
         '404':
           description: Unknown location (or another tenant's), catering not in the plan, unknown request or wrong link token.
-        '409': {description: 'not_signable, awaiting_restaurant, offer_expired, already_signed or signing_<code>.'}
+        '409': {description: 'not_signable, awaiting_restaurant (legacy only), offer_expired, already_signed (also status customer_signed), invoice_due_passed (legacy, company) or signing_<code>.'}
         '429': {description: too_many_requests (Retry-After).}
         '503': {description: signing_unavailable.}
 
@@ -7723,7 +7723,7 @@ paths:
         - Catering
       summary: Poll the guest's signature
       operationId: pollCateringCustomerSigning
-      description: 'status pending (hintCode, qrData), failed (hintCode), complete (request) or none.'
+      description: 'status pending (hintCode, qrData), failed (hintCode), complete (request; also while customer_signed) or none. 409 offer_expired when the signing finished after Sista dag att signera (validUntil): not recorded, the provider document is cancelled.'
       security: []
       x-required-groups: []
       responses:
@@ -7735,6 +7735,8 @@ paths:
         '400': {$ref: '#/components/responses/BadRequest'}
         '404':
           description: Unknown location (or another tenant's), catering not in the plan, unknown request or wrong link token.
+        '409':
+          description: 'offer_expired: the signing finished after Sista dag att signera.'
         '503':
           description: The catering service (or a provider it needs) is unavailable.
 
@@ -7765,7 +7767,7 @@ paths:
         '400': {$ref: '#/components/responses/BadRequest'}
         '404':
           description: Unknown location (or another tenant's), catering not in the plan, unknown request or wrong link token.
-        '409': {description: 'acceptance_not_allowed, not_signable, awaiting_restaurant or offer_expired.'}
+        '409': {description: 'acceptance_not_allowed, not_signable, awaiting_restaurant (legacy only), already_signed, offer_expired or invoice_due_passed (legacy, company).'}
         '429': {description: too_many_requests (Retry-After).}
         '503':
           description: The catering service (or a provider it needs) is unavailable.
@@ -7780,7 +7782,7 @@ paths:
         - Catering
       summary: Pay the signed offer
       operationId: startCateringCheckout
-      description: 'Private guests; {embedded: true} answers clientSecret and stripeAccount, else checkoutUrl. Both carry methods (the offered card, swish, klarna; no other method is offered) when Stripe says.'
+      description: 'Private guests, once binding (signed), until payBy (customer first) or validUntil (legacy). One food line "Catering enligt offert vN" (after the discount) plus Leverans and Rengöringsavgift: no per-dish prices. {embedded: true} answers clientSecret and stripeAccount, else checkoutUrl. Both carry methods (the offered card, swish, klarna; no other method is offered) when Stripe says.'
       security: []
       x-required-groups: []
       requestBody:
@@ -7811,7 +7813,7 @@ paths:
         - Catering
       summary: Ask for changes
       operationId: requestCateringChange
-      description: 'Cancels the open signing order.'
+      description: 'Cancels the open signing order. Not once the guest has signed (409 already_signed).'
       security: []
       x-required-groups: []
       requestBody:
@@ -7828,7 +7830,7 @@ paths:
         '400': {$ref: '#/components/responses/BadRequest'}
         '404':
           description: Unknown location (or another tenant's), catering not in the plan, unknown request or wrong link token.
-        '409': {description: not_changeable.}
+        '409': {description: 'not_changeable or already_signed.'}
         '503':
           description: The catering service (or a provider it needs) is unavailable.
 
@@ -7858,7 +7860,7 @@ paths:
         '400': {$ref: '#/components/responses/BadRequest'}
         '404':
           description: Unknown location (or another tenant's), catering not in the plan, unknown request or wrong link token.
-        '409': {description: not_rejectable.}
+        '409': {description: 'not_rejectable or already_signed.'}
         '503':
           description: The catering service (or a provider it needs) is unavailable.
 
@@ -9411,7 +9413,12 @@ components:
     CateringSettings:
       type: object
       additionalProperties: true
-      description: 'cateringSettings (shared/catering.py DEFAULT_SETTINGS): minGuests, leadTimeRules [{fromGuests, toGuests, days}], deliveryBands [{upToKm, price}], maxDeliveryKm, originAddress, defaultServiceIncluded, ownerReminderHours, signReminderDaysBefore, dayBeforeReminder, allowSimpleAcceptance, cleaningFee, terms, ...'
+      description: 'cateringSettings (shared/catering.py DEFAULT_SETTINGS): minGuests, leadTimeRules [{fromGuests, toGuests, days}], deliveryBands [{upToKm, price}], maxDeliveryKm, originAddress, defaultServiceIncluded, ownerReminderHours, signReminderDaysBefore, dayBeforeReminder, allowSimpleAcceptance, cleaningFeePerTray (whole kr per GN pan returned not cleaned, 0-10000, default 99), offerValidDays (days from sending for "Sista dag att signera", default 7), paymentTermsDays (days after Leverans for "Fakturan ska vara betald senast", companies, default 30), terms, ... The public GET shows cleaningFeePerTray; cleaningFee (a legacy fixed fee in kr) is still accepted and stored for older admins but no new offer uses it and it is not public.'
+      properties:
+        cleaningFeePerTray: {type: integer, minimum: 0, maximum: 10000, description: 'Kronor per GN pan (bleck).'}
+        cleaningFee: {type: integer, minimum: 0, maximum: 100000, deprecated: true, description: 'Legacy fixed fee (kr); owner PUT only.'}
+        offerValidDays: {type: integer, minimum: 1, maximum: 60}
+        paymentTermsDays: {type: integer, minimum: 0, maximum: 90}
     CateringTierInput:
       type: object
       additionalProperties: false
@@ -9436,10 +9443,11 @@ components:
         tiers: {type: array, items: {$ref: '#/components/schemas/CateringTier'}}
     CateringQuoteInput:
       type: object
-      description: Unknown fields are refused (400).
+      description: 'Unknown fields are refused (400). With split true, dishes and items take {id, percent} (integers 1-100 that add up to exactly 100) and no quantity: the portions are the guests split by percent (largest remainder, at least one each). Packages are always for the guests. Errors about the split carry field split.'
       required: [guests, fulfilment]
       properties:
         guests: {type: integer, minimum: 1, maximum: 5000, description: At least the location's minGuests.}
+        split: {type: boolean, default: false, description: '"Fördela mängden (valfritt)": the guest gives a percent per dish.'}
         packages:
           type: array
           items:
@@ -9454,20 +9462,22 @@ components:
           items:
             type: object
             additionalProperties: false
-            required: [dishId, quantity]
+            required: [dishId]
             properties:
               dishId: {type: string}
-              quantity: {type: integer, minimum: 1, description: Portions.}
+              quantity: {type: integer, minimum: 1, description: 'Portions (required without split, refused with it).'}
+              percent: {type: integer, minimum: 1, maximum: 100, description: 'With split only.'}
         items:
           type: array
           description: Regular menu dishes (legacy, until the catering menu is migrated).
           items:
             type: object
             additionalProperties: false
-            required: [menuItemId, quantity]
+            required: [menuItemId]
             properties:
               menuItemId: {type: string}
               quantity: {type: integer, minimum: 1}
+              percent: {type: integer, minimum: 1, maximum: 100, description: 'With split only.'}
         fulfilment: {type: string, enum: [pickup, delivery]}
         deliveryAddress: {$ref: '#/components/schemas/CateringAddress'}
         equipmentReturn: {type: string, enum: [cleaned, not_cleaned]}
@@ -9483,8 +9493,8 @@ components:
         city: {type: string, maxLength: 60}
     CateringQuote:
       type: object
-      description: 'Amounts in öre, incl. VAT. Every line carries its vatRate; delivery and cleaning follow the food.'
-      required: [lines, guests, portions, subtotal, discount, deliveryFee, cleaningFee, total, vat, vatRate, vatBreakdown, deliveryFeeManual, earliestDate]
+      description: 'The guest projection of a price (D4): amounts in öre, incl. VAT; no unit price, subtotal, discount amount or rule references. Fees are their own amounts. The restaurant''s stored snapshot (CateringRequest.request) keeps the unit prices, subtotal, discount, vatBreakdown and ruleRefs. Until the phase D flip (shared/catering.py GUEST_TOTALS_ONLY, together with NEW_SIGN_ORDER) lines[].unitPrice, subtotal and discount are also in the guest projection (old site-kit 0.7.x); never vatBreakdown or ruleRefs.'
+      required: [lines, guests, portions, split, deliveryFee, cleaningFee, totalExVat, vat, vatRate, total, deliveryFeeManual]
       properties:
         lines:
           type: array
@@ -9496,34 +9506,26 @@ components:
               dishId: {type: string}
               menuItemId: {type: string}
               name: {type: string}
-              unitPrice: {type: integer}
-              quantity: {type: integer}
-              vatRate: {type: integer, enum: [6, 12]}
+              quantity: {type: integer, description: 'Portions (packages: guests).'}
+              percent: {type: integer, description: 'The guest''s split, when split.'}
         guests: {type: integer}
         portions: {type: integer}
+        split: {type: boolean}
         tierName: {type: string, nullable: true}
-        subtotal: {type: integer}
-        discountPercent: {type: integer}
-        discount: {type: integer}
+        discountPercent: {type: integer, description: 'Shown as "Mängdrabatt N % ingår"; included in the totals.'}
         deliveryFee: {type: integer}
-        cleaningFee: {type: integer}
-        total: {type: integer}
-        vat: {type: integer}
-        vatRate: {type: integer}
-        vatBreakdown:
-          type: array
-          items:
-            type: object
-            properties:
-              rate: {type: integer}
-              gross: {type: integer}
-              net: {type: integer}
-              vat: {type: integer}
+        equipmentReturn: {type: string, enum: [cleaned, not_cleaned]}
+        cleaningTrays: {type: integer, description: 'Estimated GN pans: ceil(portions / 14), at least 1.'}
+        cleaningFeePerTray: {type: integer, description: Öre per pan.}
+        cleaningFee: {type: integer, description: 'cleaningTrays x cleaningFeePerTray when not_cleaned, else 0 (an estimate: the restaurant counts the pans on the offer).'}
+        totalExVat: {type: integer, description: Pris exkl. moms.}
+        vat: {type: integer, description: Moms.}
+        vatRate: {type: integer, enum: [6, 12]}
+        total: {type: integer, description: Totalt inkl. moms.}
         serviceIncluded: {type: boolean}
         distanceKm: {type: number, nullable: true, description: Road distance; null when not delivered or the address could not be located.}
         deliveryFeeManual: {type: boolean, description: The address could not be located; the restaurant sets the fee in the offer.}
-        ruleRefs: {type: object, additionalProperties: true, description: 'tierId, deliveryBand, minGuests, leadTimeDays, vat.'}
-        earliestDate: {type: string, format: date}
+        earliestDate: {type: string, format: date, description: Quote only.}
     CateringRequestInput:
       allOf:
         - $ref: '#/components/schemas/CateringQuoteInput'
@@ -9540,7 +9542,8 @@ components:
             signatoryName: {type: string, description: 'Company only, required.'}
             signatoryRole: {type: string, description: 'Company only, required.'}
             signatoryAuthority: {type: boolean, description: 'Company only, must be true.'}
-            deliveryTime: {type: string, pattern: '^(?:[01]\d|2[0-3]):[0-5]\d$'}
+            deliveryDate: {type: string, format: date, description: 'Leverans: the day the guest wants the food (lead time, closed days, within a year).'}
+            deliveryTime: {type: string, pattern: '^(?:[01]\d|2[0-3]):[0-5]\d$', description: 'Leverans: the time of day; today at least an hour ahead.'}
             notes: {type: string, maxLength: 1000}
             language: {type: string}
             acceptTerms: {type: boolean, enum: [true]}
@@ -9584,18 +9587,22 @@ components:
         discountPercent: {type: integer, minimum: 0, maximum: 50}
         deliveryFee: {type: number, minimum: 0}
         equipmentReturn: {type: string, enum: [cleaned, not_cleaned]}
-        cleaningFee: {type: number, minimum: 0}
+        cleaningTrays: {type: integer, minimum: 0, maximum: 200, description: 'Antal bleck (GN pans). The fee is cleaningTrays x the location''s cleaningFeePerTray when not_cleaned. Absent: the estimate ceil(portions / 14). 0 waives the fee.'}
+        cleaningFee: {type: number, minimum: 0, deprecated: true, description: 'Older admins: a fixed fee (kr), only without cleaningTrays (both: 400).'}
         serviceIncluded: {type: boolean, description: 'With service 12 % VAT; food only by the takeaway rule (6 % 2026-04-01 to 2027-12-31).'}
         message: {type: string, maxLength: 1000}
-        validUntil: {type: string, format: date}
+        deliveryDate: {type: string, format: date, description: 'Leverans, when the restaurant moves it: not in the past, within a year, not a closed day (409 catering_closed_day). Capacity moves with it. Default: the request''s.'}
+        deliveryTime: {type: string, pattern: '^(?:[01]\d|2[0-3]):[0-5]\d$', description: 'Leverans time; today at least an hour ahead. Default: the request''s.'}
+        validUntil: {type: string, format: date, description: '"Sista dag att signera": last day the customer can sign. Today or later, at most 90 days ahead (the signing provider closes its document then) and before Leverans (Leverans today: today); a customer signature that completes after it is never recorded (409 offer_expired) and the provider document is cancelled. Default: today + offerValidDays, never later than 2 days before Leverans, never before tomorrow; Leverans too close: the day before it.'}
+        invoiceDueDate: {type: string, format: date, description: '"Fakturan ska vara betald senast", companies only (400 for a private customer): today or later, after the last day the contract can become binding (customer first: countersignBy; legacy: validUntil; 400 "invoiceDueDate must be after YYYY-MM-DD, the last day to sign"), at most 120 days after Leverans. Default: Leverans + paymentTermsDays, at least the day after that last signing day. The invoice is due at the end of that day.'}
     CateringRequest:
       type: object
       additionalProperties: true
-      description: The head item for staff (status, customer, request snapshot, offer, offers, history, signing {offerVersion, pdfSha256, restaurant?, customer?}, restaurantSignedAt, sentToCustomerAt (the signed version reached the guest), capacityLeft, settings, paidWith (PaidWith, a private guest's payment or a company invoice paid by card), refundFailed (RefundFailed[])).
+      description: 'The head item for staff (status: requested, offer_sent, customer_signed, change_requested, signed, confirmed, delivered, closed, declined, rejected, expired, cancelled; customer, Leverans (deliveryDate, deliveryTime), request snapshot with unit prices (lines[].percent and split when the guest split it), offer, offers (each with cleaningTrays, cleaningFeePerTray, invoiceDueDate, deliveryDate, deliveryTime, signOrder when set), history, signing {offerVersion, pdfSha256, restaurant?, customer?}, signOrder (customer_first; absent = legacy), nextSignOrder (customer_first or restaurant_first: the order the next locked version gets; staff responses of catering-offer only), restaurantSignedAt, customerSignedAt, sentToCustomerAt (the version reached the guest), validUntil (Sista dag att signera), countersignBy (customer first: the restaurant''s last day), invoiceDueDate (companies), payBy (private, customer first, once binding), cleaningTraysEstimate, capacityLeft, settings, paidWith (PaidWith, a private guest''s payment or a company invoice paid by card), refundFailed (RefundFailed[])).'
     CateringGuestView:
       type: object
       additionalProperties: true
-      description: The guest's fields, the current offer, canSign, canAccept, canPay, documents [offer, signed], signedBy, signedMethod, paidWith (PaidWith).
+      description: 'The guest''s fields (status may be customer_signed: the guest signed, the restaurant signs next), request (CateringQuote, the guest projection), the current offer {version, lines [{name, quantity, kind}], deliveryFee, discountPercent, equipmentReturn, cleaningTrays?, cleaningFeePerTray?, cleaningFee, totalExVat, vat, vatRate, total, validUntil, invoiceDueDate? (company), deliveryDate, deliveryTime, message, terms, documentHash, sentAt}, canSign, canAccept, canPay, customerSigned, signOrder (customer_first; absent = legacy), invoiceDueDate (company), payBy (private, once binding), paymentTermsDays (company, older sites), documents [offer, signed], signedBy, signedMethod, paidWith (PaidWith). Never a unitPrice, pricePerPortion, pricePerGuest or subtotal. Until the phase D flip (shared/catering.py GUEST_TOTALS_ONLY, together with NEW_SIGN_ORDER) the old site-kit 0.7.x still gets request.lines[].unitPrice, request.subtotal, request.discount, offer.lines[].unitPrice and offer.totals (the stored totals: subtotal, discountPercent, discount, deliveryFee, cleaningFee, total, vat, vatRate, vatBreakdown).'
     CateringDishInput:
       type: object
       additionalProperties: false
@@ -9655,19 +9662,18 @@ components:
             packageId: {type: string}
     CateringMenu:
       type: object
-      description: Guest fields only (no version, sort or sourceMenuItemId).
+      description: 'Guest fields only (no version, sort or sourceMenuItemId) and no prices: the guest sees only the totals of a quote (D4). Until the phase D flip (shared/catering.py GUEST_TOTALS_ONLY, together with NEW_SIGN_ORDER) pricePerPortion and pricePerGuest stay for the old site-kit 0.7.x.'
       required: [dishes, packages]
       properties:
         dishes:
           type: array
           items:
             type: object
-            required: [dishId, name, description, pricePerPortion, allergens, dietary]
+            required: [dishId, name, description, allergens, dietary]
             properties:
               dishId: {type: string}
               name: {type: string}
               description: {type: string}
-              pricePerPortion: {type: number}
               allergens: {type: array, items: {type: string}}
               dietary: {type: array, items: {type: string}}
               imageKey: {type: string, description: Left out when the dish has no photo.}
@@ -9677,12 +9683,11 @@ components:
           type: array
           items:
             type: object
-            required: [packageId, name, description, pricePerGuest, dishIds]
+            required: [packageId, name, description, dishIds]
             properties:
               packageId: {type: string}
               name: {type: string}
               description: {type: string}
-              pricePerGuest: {type: number}
               dishIds: {type: array, items: {type: string}}
               minGuests: {type: integer}
     MarketingConsent:

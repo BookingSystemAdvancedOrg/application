@@ -12,22 +12,39 @@ PURPOSE:
     Reacts to status changes of a catering request (shared/catering.py):
 
     - signed + company, no invoice yet: creates, finalizes and sends the
-      Stripe invoice (due in paymentTermsDays) on the restaurant's account
-      -> confirmed (notice catering_confirmed). A Stripe failure fails the
-      record, so the stream retries it (idempotency keys make that safe).
+      Stripe invoice (due on the offer's invoiceDueDate, "Fakturan ska vara
+      betald senast"; older offers: in paymentTermsDays) on the
+      restaurant's account -> confirmed (notice catering_confirmed). A
+      Stripe failure fails the record, so the stream retries it
+      (idempotency keys make that safe).
     - requested: schedule `request-expiry-<id>` at expiresAt.
     - offer_sent: (re)schedule `offer-expiry-<id>` at the end of validUntil.
+    - customer_signed (customer first): reschedule it to the end of
+      countersignBy, the restaurant's last day to sign.
+    - signed, private, customer first: reschedule it to the end of payBy.
     - leaving those states: the schedule is deleted.
-    - a schedule firing: requested / offer_sent / change_requested / signed
-      (unpaid) -> expired, held capacity released, notice catering_expired.
-      A schedule for a request that moved on is a no-op.
+    - a schedule firing: requested / offer_sent / customer_signed /
+      change_requested / signed (unpaid) -> expired, held capacity
+      released, notice catering_expired (what=countersign from
+      customer_signed: the restaurant did not sign in time). An offer that
+      expires while its provider document is open (offer_sent,
+      customer_signed) has that document cancelled, so nobody can sign it
+      on the provider's page after "Sista dag att signera" (customer first
+      keeps it open until countersignBy). Without the provider secret, or
+      when the cancel fails, the order is kept as staleSigningOrder and the
+      signing webhook cancels it at the provider's next callback. A
+      schedule for a request that moved on is a no-op.
     - reminders (issue 5, M5), each a one-time schedule, each a notice when
       it fires and still applies (catering_messages.py sends it):
         owner-reminder-<id>  requested + ownerReminderHours: the request is
                              still unanswered -> owner e-mail + SMS
-        sign-reminder-<id>   the restaurant signed: 10:00 local time,
-                             signReminderDaysBefore days before validUntil,
-                             the guest has not signed -> guest e-mail + SMS
+        sign-reminder-<id>   the version reached the guest (customer first: at
+                             lock; legacy: when the restaurant sent it): 10:00
+                             local time, signReminderDaysBefore days before
+                             validUntil, the guest has not signed -> guest e-mail + SMS
+        countersign-reminder-<id>  customer_signed + ownerReminderHours (not
+                             after countersignBy): the restaurant has not
+                             signed -> owner e-mail + SMS
         day-before-<id>      confirmed: 10:00 local time the day before the
                              delivery, if dayBeforeReminder -> guest e-mail
       A reminder time already passed is skipped. Leaving the state deletes it.
@@ -36,7 +53,8 @@ ENV_VARS:
     ENVIRONMENT, TENANT_TABLE_NAME, LOCATION_TABLE_NAME, LOCATION_ID_INDEX_NAME,
     CATERING_REQUESTS_TABLE_NAME, CATERING_REQUEST_HISTORY_TABLE_NAME,
     STRIPE_SECRET_ARN, STRIPE_API_VERSION,
-    SCHEDULE_GROUP_NAME, SCHEDULER_INVOKE_ROLE_ARN, SCHEDULER_DLQ_ARN
+    SCHEDULE_GROUP_NAME, SCHEDULER_INVOKE_ROLE_ARN, SCHEDULER_DLQ_ARN,
+    SIGNING_PROVIDER_SECRET_ARN (optional: cancels the provider document of an expired offer)
 """
 
 import json
@@ -58,9 +76,12 @@ logger = logging.getLogger()
 logger.setLevel(logging.INFO)
 
 _clients = {}
-EXPIRABLE = {"request": (c.REQUESTED,), "offer": (c.OFFER_SENT, c.CHANGE_REQUESTED, c.SIGNED)}
-REMINDERS = {"owner": "owner-reminder", "sign": "sign-reminder", "day": "day-before"}
-_NOTICE = {"owner": c.N_OWNER_REMINDER, "sign": c.N_SIGN_REMINDER, "day": c.N_DAY_BEFORE}
+EXPIRABLE = {"request": (c.REQUESTED,), "offer": (c.OFFER_SENT, c.CUSTOMER_SIGNED, c.CHANGE_REQUESTED, c.SIGNED)}
+REMINDERS = {"owner": "owner-reminder", "sign": "sign-reminder", "day": "day-before",
+             "countersign": "countersign-reminder"}
+_NOTICE = {"owner": c.N_OWNER_REMINDER, "sign": c.N_SIGN_REMINDER, "day": c.N_DAY_BEFORE,
+           "countersign": c.N_COUNTERSIGN_REMINDER}
+_LEAVES_OFFER = (c.CONFIRMED, c.DECLINED, c.REJECTED, c.CANCELLED, c.EXPIRED)
 
 
 def _scheduler():
@@ -152,7 +173,7 @@ def _invoice_company(item):
         raise RuntimeError("no Stripe account can take charges for this restaurant")
     settings = c.settings_of(location)
     offer = c.load_offer(item["requestId"], item["signedOfferVersion"])
-    invoice = cs.invoice(item, offer, account, settings)
+    invoice = cs.invoice(item, offer, account, settings, location)
     now = c.now_utc()
     try:
         c.transact([
@@ -179,20 +200,24 @@ def _expire(payload):
         return "gone"
     if item["status"] not in EXPIRABLE.get(kind, ()):
         return "moved_on"
-    if item["status"] == c.SIGNED and item.get("paid"):
-        return "paid"
+    if item["status"] == c.SIGNED and (item.get("paid") or item.get("customerType") == c.COMPANY):
+        return "paid" if item.get("paid") else "invoiced"  # a company's binding contract is invoiced, never expired
     if item["status"] == c.SIGNED:
         # An open Checkout must not take money for an expired request; a
         # payment that still lands is refunded by catering-stripe-webhook.
         cs.expire_checkout(item.get("stripeAccountId"), item.get("checkoutSessionId"))
-    _, location = _context(item)
+    what = "countersign" if item["status"] == c.CUSTOMER_SIGNED else kind  # countersign: the restaurant was late
+    sets = ["notice = :n", "updatedAt = :now", "expiredAt = :now", "capacityHeld = :zero"]
     now = c.now_utc()
+    values = {":n": c.notice(c.N_EXPIRED, now, what=what), ":now": c.iso(now), ":zero": 0}
+    order = (item.get("signing") or {}).get("order")
+    if item["status"] in (c.OFFER_SENT, c.CUSTOMER_SIGNED) and order and not _cancel_order(order, item["requestId"]):
+        sets.append("staleSigningOrder = :so")  # the signing webhook cancels it (it has the secret)
+        values[":so"] = order
+    _, location = _context(item)
     try:
         c.transact([
-            c.head_update(item, to_status=c.EXPIRED, sets=["notice = :n", "updatedAt = :now", "expiredAt = :now",
-                                                            "capacityHeld = :zero"],
-                          values={":n": c.notice(c.N_EXPIRED, now, what=kind), ":now": c.iso(now), ":zero": 0},
-                          removes=["signing"]),
+            c.head_update(item, to_status=c.EXPIRED, sets=sets, values=values, removes=["signing"]),
             c.capacity_change(item["locationId"], c.settings_of(location), item["deliveryDate"],
                               -int(item.get("capacityHeld") or 0)),
             c.audit_put(item["requestId"], "expired", "system", now, kind=kind),
@@ -200,6 +225,21 @@ def _expire(payload):
     except c.InvalidState:
         return "moved_on"
     return "expired"
+
+
+def _cancel_order(order, request_id):
+    """Cancels the provider's open document of an expired offer; False when
+    it could not (no provider secret here, or the provider failed)."""
+    if order.get("provider") == "simulator":
+        return True  # nothing open anywhere
+    if not os.environ.get("SIGNING_PROVIDER_SECRET_ARN"):
+        logger.warning(json.dumps({"expire": "cancel_deferred", "requestId": request_id}))
+        return False
+    from shared import catering_signing as sign  # noqa: PLC0415 - only with the provider secret
+    if sign.cancel_quietly(order):
+        return True
+    logger.warning(json.dumps({"expire": "cancel_failed", "requestId": request_id}))
+    return False
 
 
 def _remind(payload):
@@ -214,7 +254,8 @@ def _remind(payload):
     customer_signed = bool(((item.get("signing") or {}).get("signatures") or {}).get("customer"))
     applies = {"owner": item["status"] == c.REQUESTED,
                "sign": item["status"] == c.OFFER_SENT and c.offer_at_customer(item) and not customer_signed,
-               "day": item["status"] == c.CONFIRMED}[kind]
+               "day": item["status"] == c.CONFIRMED,
+               "countersign": item["status"] == c.CUSTOMER_SIGNED}[kind]
     if not applies:
         return "moved_on"
     now = c.now_utc()
@@ -257,6 +298,16 @@ def _reminders(new, old, function_arn):
                 done.append("sign")
     if before in (c.OFFER_SENT, c.CHANGE_REQUESTED) and status != c.OFFER_SENT:
         _delete(f"{REMINDERS['sign']}-{request_id}")
+    if status == c.CUSTOMER_SIGNED and before != c.CUSTOMER_SIGNED and new.get("customerSignedAt"):
+        _, location = _context(new)
+        hours = c.settings_of(location)["ownerReminderHours"]
+        at = c.parse_iso(new["customerSignedAt"]) + timedelta(hours=hours)
+        deadline = new.get("countersignBy") or new.get("validUntil")
+        if hours and (not deadline or at < _end_of_day(deadline, location.get("timezone"))):
+            if _remind_at("countersign", new, at, function_arn):
+                done.append("countersign")
+    if before == c.CUSTOMER_SIGNED and status != c.CUSTOMER_SIGNED:
+        _delete(f"{REMINDERS['countersign']}-{request_id}")
     if status == c.CONFIRMED and before != c.CONFIRMED and new.get("deliveryDate"):
         _, location = _context(new)
         if c.settings_of(location)["dayBeforeReminder"]:
@@ -280,7 +331,20 @@ def _record(record, function_arn):
         logger.info(json.dumps({"reminders": reminded, "requestId": request_id}))
 
     if status == c.SIGNED and new.get("customerType") == c.COMPANY and not new.get("stripeInvoiceId"):
+        if before != c.SIGNED:
+            _delete_schedule("offer", request_id)  # binding and invoiced: nothing left to expire
         return f"invoiced:{_invoice_company(new)}"
+
+    if status == c.CUSTOMER_SIGNED and before != c.CUSTOMER_SIGNED:
+        _, location = _context(new)
+        _schedule("offer", new, _end_of_day(new.get("countersignBy") or new["validUntil"], location.get("timezone")),
+                  function_arn)
+        return "countersign_timer"
+    if status == c.SIGNED and before != c.SIGNED and new.get("customerType") == c.PRIVATE and new.get("payBy") \
+            and c.customer_first(new):
+        _, location = _context(new)
+        _schedule("offer", new, _end_of_day(new["payBy"], location.get("timezone")), function_arn)
+        return "payment_timer"
 
     if status == c.REQUESTED and before != c.REQUESTED and new.get("expiresAt"):
         _schedule("request", new, c.parse_iso(new["expiresAt"]), function_arn)
@@ -293,8 +357,7 @@ def _record(record, function_arn):
         _, location = _context(new)
         _schedule("offer", new, _end_of_day(new["validUntil"], location.get("timezone")), function_arn)
         return "offer_timer"
-    if before in (c.OFFER_SENT, c.CHANGE_REQUESTED, c.SIGNED) and status in (
-            c.CONFIRMED, c.DECLINED, c.REJECTED, c.CANCELLED, c.EXPIRED):
+    if before in (c.OFFER_SENT, c.CUSTOMER_SIGNED, c.CHANGE_REQUESTED, c.SIGNED) and status in _LEAVES_OFFER:
         _delete_schedule("offer", request_id)
         return "offer_timer_removed"
     return "nothing"

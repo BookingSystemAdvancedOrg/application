@@ -13,6 +13,12 @@
     catering_owner_reminder     -                            SMS + e-mail
     catering_sign_reminder      e-mail + SMS (link)          -
     catering_day_before         e-mail                       -
+    catering_customer_signed    -                            SMS + e-mail (sign now)
+    catering_countersign_reminder -                          SMS + e-mail
+
+Customer-first versions (shared/catering_signing.py) get their own texts:
+the customer signs first and the restaurant after. The three dates keep
+their labels: Leverans, Sista dag att signera, Fakturan ska vara betald senast.
 
 Pure functions: request + tenant + location in, (subject, text, html) /
 SMS text out. Everything the guest typed is escaped in HTML.
@@ -20,7 +26,9 @@ SMS text out. Everything the guest typed is escaped in HTML.
 
 import html
 
-from shared.catering import COMPANY, money
+from datetime import date
+
+from shared.catering import COMPANY, customer_first, money
 from shared.messages import _brand_color, contact_line, restaurant_name
 
 # (guest email, guest sms, owner email, owner sms)
@@ -38,7 +46,33 @@ ROUTING = {
     "catering_sign_reminder": (True, True, False, False),
     "catering_day_before": (True, False, False, False),
     "catering_refunded": (True, True, False, False),
+    "catering_customer_signed": (False, False, True, True),
+    "catering_countersign_reminder": (False, False, True, True),
 }
+
+_MONTHS = ("januari", "februari", "mars", "april", "maj", "juni", "juli", "augusti", "september", "oktober",
+           "november", "december")
+
+
+def _date(value):
+    """2026-12-08 -> 8 december 2026 (as typed when it is not a date)."""
+    try:
+        d = date.fromisoformat(str(value))
+    except (TypeError, ValueError):
+        return str(value or "")
+    return f"{d.day} {_MONTHS[d.month - 1]} {d.year}"
+
+
+def _valid_until(item):
+    return _date((item.get("offer") or {}).get("validUntil") or item.get("validUntil"))
+
+
+def _countersign_by(item):
+    return _date(item.get("countersignBy") or item.get("validUntil"))
+
+
+def _invoice_due(item):
+    return _date(item.get("invoiceDueDate") or (item.get("offer") or {}).get("invoiceDueDate"))
 
 
 def _signed_how(item):
@@ -110,6 +144,7 @@ def guest_email(kind, item, tenant_row, location, link):
     name = restaurant_name(tenant_row, location)
     when, total = _when(item), _total(item)
     signed_company = item.get("customerType") == COMPANY
+    cf = customer_first(item)
     texts = {
         "catering_request_received": (
             f"Vi har tagit emot din cateringförfrågan - {name}",
@@ -118,15 +153,18 @@ def guest_email(kind, item, tenant_row, location, link):
             "Visa din förfrågan"),
         "catering_offer_sent": (
             f"Din cateringoffert från {name}",
-            f"Här är offerten för catering {when}, totalt {total} inkl. moms. Restaurangen har signerat den. "
-            f"Du godkänner den genom att signera med BankID - eller ber om ändringar - via länken nedan. "
-            f"Offerten gäller till och med {(item.get('offer') or {}).get('validUntil') or item.get('validUntil')}. "
-            "Priset är bindande först när du har signerat.",
+            (f"Här är offerten för catering {when}, totalt {total} inkl. moms. Läs den och signera med BankID, "
+             f"eller be om ändringar, via länken nedan. Sista dag att signera är {_valid_until(item)}. "
+             "Restaurangen signerar efter dig. Avtalet blir bindande när båda har signerat.") if cf else
+            (f"Här är offerten för catering {when}, totalt {total} inkl. moms. Restaurangen har signerat den. "
+             f"Du godkänner den genom att signera med BankID - eller ber om ändringar - via länken nedan. "
+             f"Sista dag att signera är {_valid_until(item)}. "
+             "Priset är bindande först när du har signerat."),
             "Visa och signera offerten"),
         "catering_sign_reminder": (
             f"Påminnelse: din cateringoffert från {name}",
-            f"Offerten för catering {when} ({total} inkl. moms) väntar på din signatur. Den gäller till och med "
-            f"{(item.get('offer') or {}).get('validUntil') or item.get('validUntil')}.",
+            f"Offerten för catering {when} ({total} inkl. moms) väntar på din signatur. Sista dag att signera är "
+            f"{_valid_until(item)}.",
             "Visa och signera offerten"),
         "catering_day_before": (
             f"I morgon: din catering från {name}",
@@ -140,12 +178,7 @@ def guest_email(kind, item, tenant_row, location, link):
             None),
         "catering_signed": (
             f"Offerten är {_signed_how(item)} - {name}",
-            (f"Tack! Offerten är {_signed_how(item)} av er och restaurangen och avtalet är bindande. Fakturan "
-             "skickas till dig via e-post från restaurangens betalsystem (Stripe). Den signerade offerten "
-             "kan du ladda ner via länken nedan.") if signed_company else
-            (f"Tack! Offerten är {_signed_how(item)} av dig och restaurangen och avtalet är bindande. Sista "
-             "steget är betalningen - betala via länken nedan så är beställningen bekräftad. Där kan du också "
-             "ladda ner den signerade offerten."),
+            _guest_signed(item, signed_company, cf),
             "Visa beställningen" if signed_company else "Betala beställningen"),
         "catering_confirmed": (
             f"Din catering är bekräftad - {name}",
@@ -163,15 +196,40 @@ def guest_email(kind, item, tenant_row, location, link):
             _refunded_lead(item, name),
             "Visa beställningen"),
         "catering_expired": (
-            f"Din cateringförfrågan har gått ut - {name}",
-            "Förfrågan eller offerten gick ut innan den blev klar. Skicka gärna en ny förfrågan om du "
-            "fortfarande vill beställa catering.",
-            None),
+            (f"Din cateringoffert - {name}",
+             f"Restaurangen hann inte signera offerten för catering {when}. Inget är bokat och du betalar inget. "
+             "Kontakta restaurangen om du vill ha en ny offert.",
+             None) if _expired_what(item) == "countersign" else
+            (f"Din cateringförfrågan har gått ut - {name}",
+             "Förfrågan eller offerten gick ut innan den blev klar. Skicka gärna en ny förfrågan om du "
+             "fortfarande vill beställa catering.",
+             None)),
     }
     subject, lead, button = texts[kind]
     return _render(subject, f"Hej {_first(item)}!".replace("Hej !", "Hej!"), lead, link if button else None,
                    button, tenant_row, location, footer=f"Du får det här mejlet för att du har kontaktat {name} "
                    "om catering.")
+
+
+def _expired_what(item):
+    return (item.get("notice") or {}).get("what")
+
+
+def _guest_signed(item, company, cf):
+    if cf and company:
+        return ("Tack! Både du och restaurangen har signerat och avtalet är bindande. Fakturan ska vara betald "
+                f"senast {_invoice_due(item)}. Den skickas till din e-post. Den signerade offerten kan du ladda "
+                "ner via länken nedan.")
+    if cf:
+        return ("Tack! Både du och restaurangen har signerat och avtalet är bindande. Sista steget är "
+                "betalningen. Betala via länken nedan så är beställningen bekräftad.")
+    if company:
+        return (f"Tack! Offerten är {_signed_how(item)} av er och restaurangen och avtalet är bindande. Fakturan "
+                "skickas till dig via e-post från restaurangens betalsystem (Stripe). Den signerade offerten "
+                "kan du ladda ner via länken nedan.")
+    return (f"Tack! Offerten är {_signed_how(item)} av dig och restaurangen och avtalet är bindande. Sista "
+            "steget är betalningen - betala via länken nedan så är beställningen bekräftad. Där kan du också "
+            "ladda ner den signerade offerten.")
 
 
 def guest_sms(kind, item, tenant_row, location, link):
@@ -220,19 +278,33 @@ def owner_email(kind, item, tenant_row, location, admin_link):
             "Den går ut om ni inte svarar."),
         "catering_signed": (
             f"Cateringofferten är {_signed_how(item)} - {who}",
-            f"{who} har {_signed_how(item)} offerten för {when} ({total}). Avtalet är bindande. "
+            (f"Avtalet med {who} för catering {when} är bindande. " if customer_first(item) else
+             f"{who} har {_signed_how(item)} offerten för {when} ({total}). Avtalet är bindande. ")
             + ("Fakturan skapas och skickas automatiskt." if item.get("customerType") == COMPANY
                else "Gästen betalar nu online; du får besked när betalningen är klar.")),
+        "catering_customer_signed": (
+            f"Kunden har signerat, signera nu - {who}",
+            f"{who} har signerat offerten för catering {when}, totalt {total} inkl. moms. Signera med BankID i "
+            f"Booqy senast {_countersign_by(item)}. Avtalet blir bindande när ni har signerat."),
+        "catering_countersign_reminder": (
+            f"Påminnelse: signera cateringofferten - {who}",
+            f"Kunden har signerat offerten för catering {when}. Signera senast {_countersign_by(item)}, annars "
+            "går den ut."),
         "catering_confirmed": (
             f"Catering bekräftad {item.get('deliveryDate')} - {who}",
             f"Cateringen {when} för {who} är bekräftad ({total}). "
             + ("Fakturan är skickad." if item.get("customerType") == COMPANY else "Betalningen är klar.")),
         "catering_expired": (
-            f"Cateringförfrågan gick ut - {who}",
-            f"Förfrågan/offerten för {when} från {who} gick ut utan att bli klar."),
+            (f"Cateringofferten gick ut - {who}",
+             f"Offerten för {when} från {who} gick ut: kunden hade signerat men ni signerade inte i tid. "
+             "Inget är bokat.") if _expired_what(item) == "countersign" else
+            (f"Cateringförfrågan gick ut - {who}",
+             f"Förfrågan/offerten för {when} från {who} gick ut utan att bli klar.")),
     }
     subject, lead = texts[kind]
-    return _render(subject, "Hej!", lead, admin_link, "Öppna i admin", tenant_row, location,
+    button = "Signera i Booqy" if kind in ("catering_customer_signed", "catering_countersign_reminder") \
+        else "Öppna i admin"
+    return _render(subject, "Hej!", lead, admin_link, button, tenant_row, location,
                    footer=f"Skickat från {name}s bokningssystem.")
 
 
@@ -244,6 +316,10 @@ def owner_sms(kind, item, tenant_row, location, admin_link):
         "catering_rejected": f"{who} avböjde cateringofferten ({when}). {admin_link}",
         "catering_signed": f"{who} har {_signed_how(item)} cateringofferten ({when}, {_total(item)}). {admin_link}",
         "catering_owner_reminder": f"Påminnelse: cateringförfrågan från {who} ({when}) är obesvarad. {admin_link}",
+        "catering_customer_signed": f"Booqy: {who} har signerat cateringofferten för {when}. Signera senast "
+                                    f"{_countersign_by(item)}: {admin_link}",
+        "catering_countersign_reminder": f"Booqy: påminnelse, signera cateringofferten för {when} senast "
+                                         f"{_countersign_by(item)}: {admin_link}",
     }
     return texts[kind]
 

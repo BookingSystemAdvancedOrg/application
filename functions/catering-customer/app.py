@@ -6,7 +6,8 @@ TRIGGER:
     request id and its linkVersion). A wrong token answers 404.
 
     GET  /locations/{locationId}/catering/requests/{requestId}/customer
-    POST .../customer/sign             start signing the current offer version (after the restaurant):
+    POST .../customer/sign             start signing the current offer version (customer first: at once;
+                                       legacy: after the restaurant):
                                        {"kind": "bankid", autoStartToken, qrData} or {"kind": "redirect", url}
     POST .../customer/sign/status      poll the signing (QR code, hints, result), also after the redirect back
     POST .../customer/accept           simple acceptance without BankID, where the restaurant allows it:
@@ -21,17 +22,28 @@ TRIGGER:
                                        the signed copy or the signature evidence
 
 PURPOSE:
-    The guest's side. The guest signs exactly one offer version, after the
-    restaurant (shared/catering_signing.py, provider in shared/signing.py);
-    what is signed is the SHA-256 of the offer PDF. On completion:
+    The guest's side. The guest signs exactly one offer version
+    (shared/catering_signing.py, provider in shared/signing.py); what is
+    signed is the SHA-256 of the offer PDF, until "Sista dag att signera"
+    (validUntil, 409 offer_expired after it).
+      - customer first (D3): the guest signs first: offer_sent ->
+        customer_signed (notice catering_customer_signed: the owner signs
+        next); change and reject are refused then (409 already_signed).
+        The restaurant's signature makes it binding.
+      - legacy: the restaurant signed first, the guest's signature makes it
+        binding: offer_sent -> signed.
+    Once binding (both signed):
       - the signature evidence, the signed PDF and a manifest of hashes are
         stored under signed/ with a per-object lock (catering-documents)
-      - offer_sent -> signed (notice catering_signed: restaurant + guest,
-        with the link to the signed copy)
-      - a company is then invoiced by catering-lifecycle (-> confirmed);
-        a private guest pays here (Checkout -> catering-stripe-webhook ->
-        confirmed). A failed or abandoned payment keeps the signature; the
-        guest can pay again from the link until the offer's valid-until.
+      - notice catering_signed: restaurant + guest, with the link to the
+        signed copy
+      - a company is then invoiced by catering-lifecycle (-> confirmed, due
+        on invoiceDueDate); a private guest pays here (Checkout ->
+        catering-stripe-webhook -> confirmed). A failed or abandoned payment
+        keeps the signature; the guest can pay again from the link until
+        payBy (customer first) or the offer's validUntil (legacy).
+    Every response is the guest projection (shared/catering.py guest_view):
+    never a per-dish price (D4).
     Nothing here marks a request paid - only Stripe's webhook does.
     Signing and acceptance attempts are limited per request and per IP
     (shared/request_guard.py): each BankID order costs money.
@@ -95,6 +107,23 @@ def _offer_still_valid(item, location, now):
         raise c.InvalidState("offer_expired")
 
 
+def _binding_checks(item, location, now):
+    """A company's invoice date must not have passed: legacy, the guest's
+    signature makes it binding; customer first, the restaurant must still be
+    able to countersign (checked again then), so the guest never signs a
+    contract that can no longer become binding."""
+    if not c.invoice_due_ok(item, _today(location, now)):
+        raise c.InvalidState("invoice_due_passed")
+
+
+def _open_for_guest(item, code):
+    """The guest may still act on the offer (sign, change, reject)."""
+    if item["status"] == c.CUSTOMER_SIGNED:
+        raise c.InvalidState("already_signed")
+    if item["status"] != c.OFFER_SENT:
+        raise c.InvalidState(code)
+
+
 def _view_of(ctx, item):
     offer = None
     if item.get("currentOfferVersion"):
@@ -118,9 +147,9 @@ def _guard(event, item, kind):
 def _sign(event):
     ctx, item = _context(event)
     http.body(event, allowed=set(), required=False)
-    if item["status"] != c.OFFER_SENT:
-        raise c.InvalidState("not_signable")
+    _open_for_guest(item, "not_signable")
     _offer_still_valid(item, ctx.location, c.now_utc())
+    _binding_checks(item, ctx.location, c.now_utc())
     _guard(event, item, "sign")
     return http.respond(200, {"status": "pending", **sign.begin(item, sign.CUSTOMER, http.source_ip(event),
                                                                  sign.customer_return_url(ctx.tenant_id, ctx.tenant,
@@ -130,11 +159,15 @@ def _sign(event):
 def _sign_status(event):
     ctx, item = _context(event)
     http.body(event, allowed=set(), required=False)
+    if item["status"] == c.CUSTOMER_SIGNED:  # signed a moment ago (customer first): the restaurant is next
+        return http.respond(200, {"status": "complete", "request": _view_of(ctx, item)})
     if item["status"] != c.OFFER_SENT or not (item.get("signing") or {}).get("order"):
         return http.respond(200, {"status": "none", "request": _view_of(ctx, item)})
     try:
         result = sign.poll(item, sign.CUSTOMER, http.source_ip(event))
-    except sign.NotReady:
+    except sign.NotReady as exc:
+        if exc.code == "offer_expired":  # finished after Sista dag att signera: not recorded
+            raise c.InvalidState("offer_expired") from None
         return http.respond(200, {"status": "none", "request": _view_of(ctx, item)})
     if result["state"] == "pending":
         return http.respond(200, {"status": "pending", "hintCode": result.get("hint"), "qrData": result.get("qrData")})
@@ -150,8 +183,7 @@ def _accept(event):
     data = http.body(event, allowed={"name", "role", "confirmAuthority", "acceptTerms"})
     if not c.settings_of(ctx.location)["allowSimpleAcceptance"]:
         raise c.InvalidState("acceptance_not_allowed")
-    if item["status"] != c.OFFER_SENT:
-        raise c.InvalidState("not_signable")
+    _open_for_guest(item, "not_signable")
     if data.get("acceptTerms") is not True:
         raise ValueError("acceptTerms must be true")
     signer = {"name": c.text(data.get("name"), "name", required=True, max_length=120)}
@@ -160,6 +192,7 @@ def _accept(event):
             raise ValueError("confirmAuthority must be true")
         signer.update(role=c.text(data.get("role"), "role", required=True, max_length=80), authorityConfirmed=True)
     _offer_still_valid(item, ctx.location, c.now_utc())
+    _binding_checks(item, ctx.location, c.now_utc())
     _guard(event, item, "accept")
     sign.accept(item, signer, http.source_ip(event), http.header(event, "user-agent"))
     return http.respond(200, _view_of(ctx, c.load(item["locationId"], item["requestId"])))
@@ -190,7 +223,10 @@ def _checkout(event):
     if item["status"] != c.SIGNED or item.get("customerType") != c.PRIVATE:
         raise c.InvalidState("not_payable")
     now = c.now_utc()
-    _offer_still_valid(item, ctx.location, now)
+    # Customer first: pay by payBy (the restaurant may sign after the guest's validUntil). Legacy: validUntil.
+    deadline = item.get("payBy") if sign.customer_first(item) else item.get("validUntil")
+    if not deadline or date.fromisoformat(deadline) < _today(ctx.location, now):
+        raise c.InvalidState("offer_expired")
     account = item.get("stripeAccountId")
     if not account or not account.startswith("acct_"):
         account = o.stripe_account(ctx.tenant, ctx.location)
@@ -226,8 +262,7 @@ def _change(event):
     ctx, item = _context(event)
     data = http.body(event, allowed={"message"})
     message = c.text(data.get("message"), "message", required=True, max_length=c.MESSAGE_MAX)
-    if item["status"] != c.OFFER_SENT:
-        raise c.InvalidState("not_changeable")
+    _open_for_guest(item, "not_changeable")
     now = c.now_utc()
     signing.cancel((item.get("signing") or {}).get("order"))
     c.transact([
@@ -243,6 +278,8 @@ def _reject(event):
     ctx, item = _context(event)
     data = http.body(event, allowed={"reason"}, required=False)
     reason = c.text(data.get("reason"), "reason", max_length=500)
+    if item["status"] == c.CUSTOMER_SIGNED:
+        raise c.InvalidState("already_signed")
     if item["status"] not in (c.REQUESTED, c.OFFER_SENT, c.CHANGE_REQUESTED):
         raise c.InvalidState("not_rejectable")
     now = c.now_utc()
@@ -262,7 +299,7 @@ def _document(event):
     ctx, item = _context(event)
     doc_id = http.path_id(event, "docId")
     if doc_id == "offer" and not c.offer_at_customer(item):
-        raise c.NotFound  # the guest sees a version only once the restaurant has signed it
+        raise c.NotFound  # the guest sees a version only once it is sent (legacy: once the restaurant signed it)
     key, version = sign.document_ref(item, doc_id)
     if not key:
         raise c.NotFound
@@ -285,7 +322,7 @@ def handler(event, context):
     except c.NotFound:
         return http.error(404, "not found")
     except c.InvalidState as exc:
-        return http.error(409, exc.code)
+        return c.state_error(409, exc)
     except c.Unavailable as exc:
         return http.error(503, exc.code)
     except sign.NotReady as exc:
@@ -303,7 +340,7 @@ def handler(event, context):
     except stripe.StripeUnavailable:
         return http.error(503, "payment_unavailable")
     except ValueError as exc:
-        return http.error(400, str(exc))
+        return c.bad_request(exc)
     except (BotoCoreError, ClientError, c.LinkKeyUnavailable):
         logger.exception("catering service unavailable")
         return http.error(503, "catering service unavailable")

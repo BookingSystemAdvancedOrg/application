@@ -19,6 +19,10 @@ PURPOSE:
          (shared/catering_signing.py apply_status), conditionally on the
          request's status and version
       4. the event is written as AUDIT#SIGNING#<eventId> (dedupe + audit)
+    An expired offer whose provider document catering-lifecycle could not
+    cancel keeps that order as staleSigningOrder: a callback that verifies
+    against it cancels the document (nobody signs after "Sista dag att
+    signera") and removes it; nothing is recorded.
     A failure answers 503 and logs SIGNING_WEBHOOK_FAILED (alarm), so
     the provider retries; step 3 is idempotent. Two cases also answer 503 for
     a retry but alarm only when they last: the provider has not sealed the
@@ -75,6 +79,8 @@ def handler(event, context):
         logger.error("SIGNING_WEBHOOK_FAILED %s", json.dumps({"stage": "load"}))
         return _respond(503, {"error": "unavailable"})
     order = (item.get("signing") or {}).get("order")
+    stale = None if order else item.get("staleSigningOrder")
+    order = order or stale
     try:
         verified = signing.verify_webhook(order, {k.lower(): v for k, v in (event.get("headers") or {}).items()},
                                           _raw_body(event), query) if order else None
@@ -83,6 +89,8 @@ def handler(event, context):
     if not verified:
         logger.warning(json.dumps({"signingWebhook": "rejected", "requestId": item["requestId"]}))
         return _respond(401, {"error": "unauthorized"})
+    if stale:
+        return _close_stale(item, stale)
     event_id = verified["eventId"]
     history = c.dynamo.table(c.history_table())
     key = {"PK": f"REQUEST#{item['requestId']}", "SK": f"AUDIT#SIGNING#{event_id}"}
@@ -109,6 +117,28 @@ def handler(event, context):
         return _failed(item, exc)
     logger.info(json.dumps({"signingWebhook": "handled", "requestId": item["requestId"], "recorded": done}))
     return _respond(200, {"result": "handled", "recorded": done})
+
+
+def _close_stale(item, order):
+    """The provider's document of an expired offer: cancel it, then forget it."""
+    if not sign.cancel_quietly(order):
+        return _respond(503, {"error": "retry"})
+    now = c.now_utc()
+    try:
+        c.dynamo.table(c.requests_table()).update_item(
+            Key=c.request_key(item["locationId"], item["requestId"]),
+            UpdateExpression="SET updatedAt = :now REMOVE staleSigningOrder",
+            ConditionExpression="attribute_exists(staleSigningOrder)",
+            ExpressionAttributeValues={":now": c.iso(now)})
+        c.transact([c.audit_put(item["requestId"], "signing_order_cancelled", "system", now,
+                                provider=order.get("provider"), reason="expired")])
+    except ClientError as exc:
+        if exc.response.get("Error", {}).get("Code") != "ConditionalCheckFailedException":
+            return _failed(item, exc)
+    except (BotoCoreError, c.InvalidState) as exc:
+        return _failed(item, exc)
+    logger.info(json.dumps({"signingWebhook": "stale_order_cancelled", "requestId": item["requestId"]}))
+    return _respond(200, {"result": "cancelled"})
 
 
 def _seal_pending(item):

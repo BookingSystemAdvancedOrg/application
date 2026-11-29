@@ -368,15 +368,26 @@ def test_tiers_crud(env):
 
 # --- the guest's request ---------------------------------------------------------------------------
 
-def test_request_is_priced_on_the_server(env):
+@pytest.mark.parametrize("totals_only", [False, True])
+def test_request_is_priced_on_the_server(env, monkeypatch, totals_only):
+    monkeypatch.setattr(c, "GUEST_TOTALS_ONLY", totals_only)
     response = create(env)
     assert response["statusCode"] == 201, response
     body = body_of(response)
     priced = body["request"]
     # 20 x 145 + 15 x 120 = 4700 kr; 35 portions -> Nivå 1 (5 %) = 235 kr; delivery 395 kr
-    assert priced["subtotal"] == 470000 and priced["discount"] == 23500 and priced["deliveryFee"] == 39500
+    assert priced["discountPercent"] == 5 and priced["deliveryFee"] == 39500
     assert priced["total"] == 486000 and priced["tierName"] == "Nivå 1" and priced["portions"] == 35
+    assert priced["totalExVat"] == priced["total"] - priced["vat"]
+    if totals_only:
+        assert "subtotal" not in priced and "discount" not in priced
+        assert all("unitPrice" not in line for line in priced["lines"])
+    else:  # the old site-kit's fields until the flip
+        assert priced["subtotal"] == 470000 and priced["discount"] == 23500
+        assert [line["unitPrice"] for line in priced["lines"]] == [14500, 12000]
     item = c.load(LOC_A, body["requestId"])
+    # the stored snapshot keeps the prices (staff only)
+    assert item["request"]["subtotal"] == 470000 and item["request"]["discount"] == 23500
     assert item["status"] == "requested" and item["notice"]["type"] == "catering_request_received"
     assert item["customerPhone"] == "+46701234567" and item["expiresAt"] == "2026-10-04T10:00:00Z"
     assert c.token_matches(item, body["token"])
@@ -465,17 +476,38 @@ def test_offer_capacity_full_and_validation(env):
     at_limit = {**OFFER, "lines": [{"name": "Tårta", "unitPrice": 10000, "quantity": 1}]}
     assert staff(env, "PUT", "/offer", body=at_limit, request_id=rid)["statusCode"] == 200
     late = {**OFFER, "validUntil": "2026-10-25"}
-    assert "after the delivery date" in body_of(staff(env, "POST", "/offer/version", body=late, request_id=rid))["error"]
+    refused = body_of(staff(env, "POST", "/offer/version", body=late, request_id=rid))
+    # restaurant-first versions (phase A, older admins) may still end on the delivery day
+    assert refused == err("validUntil must not be after the delivery date") and refused["field"] == "validUntil"
+    assert staff(env, "PUT", "/offer", body={**OFFER, "validUntil": DAY}, request_id=rid)["statusCode"] == 200
     assert staff(env, "POST", "/offer/version", body=OFFER, request_id=rid, role="staff_user")["statusCode"] == 403
 
 
-def test_default_valid_until_never_passes_the_delivery_day():
-    default = load("catering-offer", "cat_offer_default").default_valid_until
-    today = date(2026, 10, 30)
-    assert default(today, 7, "2026-11-03") == "2026-11-03"
-    assert default(today, 7, "2026-12-01") == "2026-11-06"
-    assert default(today, 7, None) == "2026-11-06"
-    assert default(today, 7, "2026-10-29") == "2026-11-06"  # past delivery: left to the usual refusal
+@pytest.mark.parametrize("delivery, expected", [
+    ("2026-12-20", "2026-12-08"),  # today + 7
+    ("2026-12-06", "2026-12-04"),  # never later than 2 days before Leverans
+    ("2026-12-03", "2026-12-02"),  # Leverans close: the day before it
+    ("2026-12-02", "2026-12-01"),  # the day before = today
+    ("2026-12-01", "2026-12-01"),  # Leverans today
+    (None, "2026-12-08"),
+])
+def test_default_valid_until_table(delivery, expected):
+    """Sista dag att signera (D2.2); admin defaultValidUntil uses the same table."""
+    assert c.default_valid_until(date(2026, 12, 1), 7, delivery) == expected
+    assert load("catering-offer", "cat_offer_default").default_valid_until(date(2026, 12, 1), 7, delivery) == expected
+
+
+def test_check_valid_until_rules():
+    today = date(2026, 12, 1)
+    assert c.check_valid_until("2026-12-01", "2026-12-05", today) == today
+    with pytest.raises(ValueError, match="must not be in the past"):
+        c.check_valid_until("2026-11-30", "2026-12-05", today)
+    with pytest.raises(ValueError, match="must be before the delivery date"):
+        c.check_valid_until("2026-12-05", "2026-12-05", today)
+    assert c.check_valid_until("2026-12-01", "2026-12-01", today) == today  # Leverans today
+    assert c.check_valid_until("2026-12-05", "2026-12-05", today, legacy=True) == date(2026, 12, 5)
+    with pytest.raises(ValueError, match="YYYY-MM-DD"):
+        c.check_valid_until("snart", "2026-12-05", today)
 
 
 def test_decline_releases_capacity_and_tells_the_guest(env):
@@ -493,11 +525,20 @@ def test_other_tenant_cannot_see_the_request(env):
 
 # --- the guest's side ------------------------------------------------------------------------------
 
-def test_guest_view_needs_the_token(env):
+@pytest.mark.parametrize("totals_only", [False, True])
+def test_guest_view_needs_the_token(env, monkeypatch, totals_only):
+    monkeypatch.setattr(c, "GUEST_TOTALS_ONLY", totals_only)
     rid, token = sent_offer(env)
     body = body_of(guest(env, "GET", "", rid, token))
     assert body["status"] == "offer_sent" and body["canSign"] is True and body["offer"]["version"] == 1
-    assert body["offer"]["totals"]["total"] > 0 and "customerPhone" not in body
+    assert body["offer"]["total"] > 0 and "customerPhone" not in body
+    if totals_only:
+        assert "totals" not in body["offer"] and "subtotal" not in body["request"]
+    else:  # the old site-kit reads offer.totals and the unit prices until the flip
+        stored = c.load_offer(rid, 1)
+        assert body["offer"]["totals"] == json.loads(json.dumps(stored["totals"], default=int))
+        assert [line["unitPrice"] for line in body["offer"]["lines"]] == [14000, 12000, 45000]
+        assert body["request"]["subtotal"] == c.load(LOC_A, rid)["request"]["subtotal"]
     assert guest(env, "GET", "", rid, "wrong")["statusCode"] == 404
 
 
@@ -564,9 +605,14 @@ def test_private_guest_pays_with_checkout(env):
     call = next(x for x in env.stripe.calls if x["path"] == "/v1/checkout/sessions")
     assert call["account"] == ACCOUNT and call["key"] == f"checkout-{rid}-1"
     params = call["params"]
-    assert params["discounts"] == [{"coupon": "co_1"}] and params["invoice_creation"]["enabled"] is True
+    assert "discounts" not in params and params["invoice_creation"]["enabled"] is True
+    assert not any(x["path"] == "/v1/coupons" for x in env.stripe.calls)
     assert params["wallet_options"] == {"link": {"display": "never"}}
-    assert [li["quantity"] for li in params["line_items"]] == [20, 15, 2, 1]
+    # S6: one food line after the discount, then delivery; no per-dish prices on Stripe's page
+    assert [(li["price_data"]["product_data"]["name"], li["quantity"]) for li in params["line_items"]] == \
+        [("Catering enligt offert v1", 1), ("Leverans", 1)]
+    offer = c.load(LOC_A, rid)["offer"]["totals"]
+    assert sum(li["price_data"]["unit_amount"] for li in params["line_items"]) == int(offer["total"])
     assert params["line_items"][0]["tax_rates"] == ["txr_12"]
     assert params["success_url"].endswith(f"/catering/{LOC_A}/{rid}?restaurang=roma&betalning=klar")
     session = {"id": "cs_cat_1", "payment_status": "paid", "payment_intent": "pi_cat",
@@ -663,10 +709,14 @@ def test_company_is_invoiced_by_the_lifecycle(env):
     item = c.load(LOC_A, rid)
     assert item["status"] == "confirmed" and item["stripeInvoiceId"] == "in_1" and item["invoiceNumber"] == "ROMA-0001"
     invoice = next(x for x in env.stripe.calls if x["path"] == "/v1/invoices")
-    assert invoice["params"]["days_until_due"] == 30 and invoice["params"]["collection_method"] == "send_invoice"
+    # Fakturan ska vara betald senast: Leverans 2026-10-20 + 30 days, end of that day in Stockholm
+    assert c.load_offer(rid, 1)["invoiceDueDate"] == "2026-11-19"
+    assert invoice["params"]["due_date"] == int(datetime(2026, 11, 19, 22, 59, 59, tzinfo=timezone.utc).timestamp())
+    assert "days_until_due" not in invoice["params"] and invoice["params"]["collection_method"] == "send_invoice"
     assert {"name": "Org.nr", "value": "556000-1234"} in invoice["params"]["custom_fields"]
     items = [x["params"] for x in env.stripe.calls if x["path"] == "/v1/invoiceitems"]
-    assert [i["unit_amount"] for i in items][-1] < 0 and all(i["tax_rates"] == ["txr_12"] for i in items)
+    assert all(i["unit_amount"] > 0 for i in items) and all(i["tax_rates"] == ["txr_12"] for i in items)
+    assert [i["description"] for i in items] == ["Catering enligt offert v1", "Leverans"]
     assert body_of(guest(env, "GET", "", rid, token))["invoiceUrl"] == "https://invoice.stripe.com/i/in_1"
     # paid by Bankgiro: the owner marks it, Stripe's invoice.paid settles it
     ev = {"routeKey": "POST /locations/{locationId}/catering/invoices/{invoiceId}/mark-paid",
@@ -837,9 +887,9 @@ def test_catering_opt_in_subscribes_and_counts_for_marketing_restaurants(env):
 
 # --- equipment return and cleaning fee ---------------------------------------------------------
 
-def set_cleaning_fee(env, kronor):
+def set_cleaning_fee(env, kronor, key="cleaningFeePerTray"):
     put = {"routeKey": "PUT /locations/{locationId}/catering/settings", "pathParameters": {"locationId": LOC_A},
-           "body": json.dumps({"cleaningFee": kronor})}
+           "body": json.dumps({key: kronor})}
     response = env.m["settings"].handler(with_tenant_claims(put), None)
     assert response["statusCode"] == 200, response
     shared_tenant.reset_caches()
@@ -847,24 +897,45 @@ def set_cleaning_fee(env, kronor):
 
 
 def test_cleaning_fee_setting(env):
-    assert set_cleaning_fee(env, 300)["cleaningFee"] == 300
+    assert c.settings_of({})["cleaningFeePerTray"] == 99  # D1: 99 kr per bleck
+    assert set_cleaning_fee(env, 120)["cleaningFeePerTray"] == 120
     get = env.m["settings"].handler({"routeKey": "GET /locations/{locationId}/catering/settings",
                                      "pathParameters": {"locationId": LOC_A}}, None)
-    assert body_of(get)["cleaningFee"] == 300
-    for bad in (-1, 12.5, "300", 100001):
+    public = body_of(get)
+    assert public["cleaningFeePerTray"] == 120 and "cleaningFee" not in public
+    for bad in (-1, 12.5, "99", 10001):
         put = {"routeKey": "PUT /locations/{locationId}/catering/settings", "pathParameters": {"locationId": LOC_A},
-               "body": json.dumps({"cleaningFee": bad})}
+               "body": json.dumps({"cleaningFeePerTray": bad})}
         assert env.m["settings"].handler(with_tenant_claims(put), None)["statusCode"] == 400
+    # the legacy fixed fee: still accepted and stored (older admins send it back), not public
+    assert set_cleaning_fee(env, 300, key="cleaningFee")["cleaningFee"] == 300
     assert c.settings_of({})["cleaningFee"] == 0
+    with pytest.raises(ValueError, match="unsupported catering settings"):
+        c.validate_settings({"cleaningFeePerBleck": 1})
 
 
-def test_not_cleaned_adds_the_cleaning_fee_as_its_own_amount(env):
-    set_cleaning_fee(env, 300)
+@pytest.mark.parametrize("lines, trays", [
+    ([], 0),
+    ([{"dishId": "d", "quantity": 1}], 1),
+    ([{"dishId": "d", "quantity": 14}], 1),
+    ([{"dishId": "d", "quantity": 15}], 2),
+    ([{"dishId": "d", "quantity": 28}], 2),
+    ([{"dishId": "d", "quantity": 20}, {"menuItemId": "m", "quantity": 9}], 3),
+    ([{"packageId": "p", "quantity": 40}], 3),
+    ([{"dishId": "d", "quantity": 14}, {"name": "Personal", "quantity": 30}], 1),  # custom lines are no food
+    ([{"name": "Smörgåstårta", "quantity": 15}], 2),  # only custom lines: all of them
+])
+def test_estimate_trays(lines, trays):
+    assert c.estimate_trays(lines) == trays
+
+
+def test_not_cleaned_adds_trays_times_the_price_per_tray(env):
     priced = body_of(create(env, equipmentReturn="not_cleaned"))["request"]
-    # 4700 kr dishes - 5 % (dishes only) + 395 kr delivery + 300 kr cleaning
-    assert priced["equipmentReturn"] == "not_cleaned" and priced["cleaningFee"] == 30000
-    assert priced["discount"] == 23500 and priced["total"] == 486000 + 30000
-    assert priced["vat"] == 55286  # 5160 kr x 12/112, rounded half up
+    # 4700 kr dishes - 5 % (dishes only) + 395 kr delivery + 3 bleck (35 portions / 14) x 99 kr
+    assert priced["equipmentReturn"] == "not_cleaned" and priced["cleaningTrays"] == 3
+    assert priced["cleaningFeePerTray"] == 9900 and priced["cleaningFee"] == 29700
+    assert priced["total"] == 486000 + 29700
+    assert priced["vat"] == c.vat_of(486000 + 29700)
     cleaned = body_of(create(env, equipmentReturn="cleaned", phone="0701234568", email="b@example.se"))["request"]
     assert cleaned["cleaningFee"] == 0 and cleaned["total"] == 486000
     # an older site without the field: cleaned, no fee
@@ -885,60 +956,78 @@ def test_vat_on_the_cleaning_fee():
     assert c.totals(lines, 0, 0)["cleaningFee"] == 0
 
 
-def test_offer_carries_the_choice_and_its_own_fee(env):
-    set_cleaning_fee(env, 300)
+def test_offer_cleaning_trays(env):
     rid = body_of(create(env, equipmentReturn="not_cleaned"))["requestId"]
     rows_event = {"routeKey": "GET /locations/{locationId}/catering/requests", "pathParameters": {"locationId": LOC_A}}
     row = body_of(env.m["requests"].handler(with_tenant_claims(rows_event), None))["requests"][0]
     assert row["equipmentReturn"] == "not_cleaned"
-    # no fee in the body: the location's fee in force when the owner sends
+    assert body_of(staff(env, "GET", request_id=rid))["cleaningTraysEstimate"] == 3
+    # no trays in the body: the estimate (35 portions -> 3) x the price in force when the owner sends
     sent = body_of(staff(env, "POST", "/offer/version", body=OFFER, request_id=rid))
-    assert sent["offer"]["totals"]["cleaningFee"] == 30000 and sent["offer"]["equipmentReturn"] == "not_cleaned"
-    # the owner sets a fee for this offer, or switches to cleaned (no fee whatever the body says)
-    v2 = body_of(staff(env, "POST", "/offer/version", body={**OFFER, "cleaningFee": 250}, request_id=rid))
-    assert v2["offer"]["totals"]["cleaningFee"] == 25000
-    v3 = body_of(staff(env, "POST", "/offer/version", body={**OFFER, "equipmentReturn": "cleaned", "cleaningFee": 250},
+    assert sent["offer"]["totals"]["cleaningFee"] == 29700 and sent["offer"]["equipmentReturn"] == "not_cleaned"
+    assert sent["offer"]["cleaningTrays"] == 3 and sent["offer"]["cleaningFeePerTray"] == 9900
+    # the owner sets the count, waives it (0), or switches to cleaned (trays kept, no fee)
+    v2 = body_of(staff(env, "POST", "/offer/version", body={**OFFER, "cleaningTrays": 5}, request_id=rid))
+    assert v2["offer"]["totals"]["cleaningFee"] == 49500
+    v3 = body_of(staff(env, "POST", "/offer/version", body={**OFFER, "cleaningTrays": 0}, request_id=rid))
+    assert v3["offer"]["totals"]["cleaningFee"] == 0
+    v4 = body_of(staff(env, "POST", "/offer/version", body={**OFFER, "equipmentReturn": "cleaned", "cleaningTrays": 4},
                        request_id=rid))
-    assert v3["offer"]["totals"]["cleaningFee"] == 0 and v3["equipmentReturn"] == "cleaned"
+    assert v4["offer"]["totals"]["cleaningFee"] == 0 and v4["equipmentReturn"] == "cleaned"
+    assert v4["offer"]["cleaningTrays"] == 4
+    for bad in (-1, 201, 2.5, "3"):
+        response = staff(env, "PUT", "/offer", body={**OFFER, "cleaningTrays": bad}, request_id=rid)
+        assert response["statusCode"] == 400 and body_of(response)["field"] == "cleaningTrays"
+    both = staff(env, "PUT", "/offer", body={**OFFER, "cleaningTrays": 1, "cleaningFee": 100}, request_id=rid)
+    assert body_of(both) == err("send cleaningTrays or cleaningFee, not both")
     assert staff(env, "PUT", "/offer", body={**OFFER, "equipmentReturn": "x"}, request_id=rid)["statusCode"] == 400
     view = body_of(staff(env, "GET", request_id=rid))
-    assert [(o["equipmentReturn"], o["totals"]["cleaningFee"]) for o in view["offers"]] == \
-        [("not_cleaned", 30000), ("not_cleaned", 25000), ("cleaned", 0)]
+    assert [(o["equipmentReturn"], o["totals"]["cleaningFee"], o.get("cleaningTrays")) for o in view["offers"]] == \
+        [("not_cleaned", 29700, 3), ("not_cleaned", 49500, 5), ("not_cleaned", 0, 0), ("cleaned", 0, 4)]
+
+
+def test_an_older_admin_sends_a_fixed_cleaning_fee(env):
+    rid = body_of(create(env, equipmentReturn="not_cleaned"))["requestId"]
+    v1 = body_of(staff(env, "POST", "/offer/version", body={**OFFER, "cleaningFee": 250}, request_id=rid))
+    assert v1["offer"]["totals"]["cleaningFee"] == 25000 and "cleaningTrays" not in v1["offer"]
+    document = c.load_offer(rid, 1)["document"]
+    assert document["cleaningFee"] == 25000 and "cleaningTrays" not in document
+    view = body_of(staff(env, "GET", request_id=rid))
+    assert view["settings"]["cleaningFee"] == 0  # the legacy fee still reaches older admins
 
 
 def test_signed_offer_keeps_its_price_after_a_fee_change(env):
-    set_cleaning_fee(env, 300)
     rid, token = signed(env, equipmentReturn="not_cleaned")
     item = c.load(LOC_A, rid)
     signed_total = int(item["offer"]["totals"]["total"])
     offer = c.load_offer(rid, 1)
-    assert offer["document"]["cleaningFee"] == 30000 and offer["document"]["equipmentReturn"] == "not_cleaned"
+    assert offer["document"]["cleaningFee"] == 29700 and offer["document"]["equipmentReturn"] == "not_cleaned"
+    assert offer["document"]["cleaningTrays"] == 3 and offer["document"]["cleaningFeePerTray"] == 9900
     assert c.document_hash(offer["document"]) == item["signature"]["documentHash"]
 
-    set_cleaning_fee(env, 500)
+    set_cleaning_fee(env, 150)
     view = body_of(guest(env, "GET", "", rid, token))
-    assert view["offer"]["totals"]["cleaningFee"] == 30000 and view["offer"]["totals"]["total"] == signed_total
+    assert view["offer"]["cleaningFee"] == 29700 and view["offer"]["total"] == signed_total
+    assert view["offer"]["cleaningTrays"] == 3 and view["offer"]["cleaningFeePerTray"] == 9900
     assert view["offer"]["equipmentReturn"] == "not_cleaned"
     guest(env, "POST", "/checkout", rid, token)
     params = next(x for x in env.stripe.calls if x["path"] == "/v1/checkout/sessions")["params"]
     names = [(li["price_data"]["product_data"]["name"], li["price_data"]["unit_amount"]) for li in params["line_items"]]
-    assert names[-1] == ("Rengöring av utrustning", 30000)
-    charged = sum(li["price_data"]["unit_amount"] * li["quantity"] for li in params["line_items"]) \
-        - int(item["offer"]["totals"]["discount"])
+    assert names[-1] == ("Rengöringsavgift", 29700)
+    charged = sum(li["price_data"]["unit_amount"] * li["quantity"] for li in params["line_items"])
     assert charged == signed_total
     # a new request or an unsigned offer sent now gets the new fee
     assert body_of(create(env, equipmentReturn="not_cleaned", phone="0701234568",
-                          email="b@example.se"))["request"]["cleaningFee"] == 50000
+                          email="b@example.se"))["request"]["cleaningFee"] == 3 * 15000
 
 
 def test_company_invoice_has_the_cleaning_line(env):
-    set_cleaning_fee(env, 300)
     rid, _ = signed(env, equipmentReturn="not_cleaned", **COMPANY)
     item = c.load(LOC_A, rid)
     env.m["lifecycle"].handler({"Records": [stream_record(item, old={**item, "status": "offer_sent"})]},
                                SimpleNamespace(invoked_function_arn="arn:fn"))
     items = [x["params"] for x in env.stripe.calls if x["path"] == "/v1/invoiceitems"]
-    assert {"description": "Rengöring av utrustning", "unit_amount": 30000} in \
+    assert {"description": "Rengöringsavgift", "unit_amount": 29700} in \
         [{k: i[k] for k in ("description", "unit_amount")} for i in items]
     assert sum(i["unit_amount"] * i["quantity"] for i in items) == int(item["offer"]["totals"]["total"])
 
@@ -949,6 +1038,16 @@ def test_offers_sent_before_the_choice_hash_as_before():
            "totals": {"subtotal": 100, "discount": 0, "deliveryFee": 0, "total": 100, "vat": 11}}
     document = c.offer_document(item, old, {}, {}, {})
     assert "cleaningFee" not in document and "equipmentReturn" not in document
+    assert "priceView" not in document and "signOrder" not in document and "cleaningTrays" not in document
+    # the stored document of an old version hashes exactly as it was signed
+    stored = {"type": "catering-offer", "requestId": "r", "version": 1,
+              "seller": {"name": None, "orgNumber": None, "location": None},
+              "customer": {"type": "private", "name": None, "companyName": None, "orgNumber": None, "email": None},
+              "delivery": {"date": None, "time": None, "fulfilment": None, "address": None},
+              "lines": [{"name": "A", "unitPrice": 100, "quantity": 1}],
+              "totals": {"subtotal": 100, "discount": 0, "deliveryFee": 0, "total": 100, "vat": 11},
+              "currency": "sek", "validUntil": "2026-10-10", "paymentTermsDays": 0, "terms": "", "message": ""}
+    assert c.document_hash(document) == c.document_hash(stored)
 
 
 # --- how the guest paid ---------------------------------------------------------------------------

@@ -1040,7 +1040,7 @@ The URL signs only `PutObject` against `MENU_IMAGES_BUCKET_NAME`, expires after 
 
 ### 21a. `user-backdrop`
 **Trigger:** API Gateway - `GET /me/backdrops`, `POST /me/backdrops/upload`, `POST /me/backdrops/{id}/complete`, `PUT /me/backdrops/selected`, `DELETE /me/backdrops/{id}`, `GET /me/avatar`, `POST /me/avatar/upload`, `POST /me/avatar/complete`, `DELETE /me/avatar` - Auth: `JWT` (owners and staff)
-**Purpose:** The signed-in user's personal background image library in Booqy Admin (the selected one is shown blurred behind the glass UI on every device), at most 20 images. Tenant and sub come from the token only.
+**Purpose:** The signed-in user's personal background image library in Booqy Admin (the selected one is shown sharp behind the liquid glass UI on every device), at most 20 images. Tenant and sub come from the token only.
 
 | Route | Request | Success |
 |---|---|---|

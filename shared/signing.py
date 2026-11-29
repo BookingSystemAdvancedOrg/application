@@ -17,7 +17,9 @@ The provider is the `provider` field of the signing-provider secret
 
 A signing order is a plain dict the caller stores on the request
 (`signing.order`) and passes back in; the functions return what changed
-in it. Parties sign in order: the restaurant, then the customer.
+in it. Parties sign in the order of `parties`: the customer, then the
+restaurant for customer-first versions (shared/catering_signing.py); the
+restaurant, then the customer for versions locked before that.
 
     create_order(request, offer, pdf_bytes, parties, callback_url) -> order
         parties: [{"role": "restaurant" | "customer", "name", "email", "company"?, "returnUrl"?}]

@@ -7,8 +7,14 @@ TRIGGER:
 
 PURPOSE:
     Renders one offer version as a PDF (WeasyPrint, PDF/A-3b) in Swedish:
-    seller and customer, delivery, every line with its VAT rate, totals with
-    the VAT breakdown, validity, terms, and that both parties sign it. Writes
+    seller and customer, delivery, the lines, totals with the VAT, the
+    dates, terms, and that both parties sign it. The customer signs this
+    PDF, so a v2 document (priceView "totals", every version locked since
+    catering v2) never prints a per-dish price: dishes with portions, the
+    fee lines, "Pris exkl. moms", "Moms" and "Totalt inkl. moms", and the
+    three dates in a "Datum" block (Leverans, Sista dag att signera,
+    Fakturan ska vara betald senast / Betalning). Older documents render
+    as they were signed (unit prices, "Giltig till och med"). Writes
     it to <tenantId>/offers/<requestId>/v<NNNN>.pdf, tagged retention=offer
     (the bucket's lifecycle expires unsigned offers after 13 months; a signed
     one is copied to signed/ with its lock by catering-customer).
@@ -56,6 +62,20 @@ def _e(value):
     return html.escape(str(value or ""))
 
 
+_SHORT_MONTHS = ("jan", "feb", "mar", "apr", "maj", "jun", "jul", "aug", "sep", "okt", "nov", "dec")
+_WEEKDAYS = ("mån", "tis", "ons", "tors", "fre", "lör", "sön")
+
+
+def short_day(value, weekday=False):
+    """2026-12-20 -> 20 dec 2026 (weekday: fre 20 dec 2026)."""
+    try:
+        d = date.fromisoformat(str(value))
+    except ValueError:
+        return html.escape(str(value or ""))
+    text = f"{d.day} {_SHORT_MONTHS[d.month - 1]} {d.year}"
+    return f"{_WEEKDAYS[d.weekday()]} {text}" if weekday else text
+
+
 CSS = """
 @page { size: A4; margin: 22mm 18mm 20mm; @bottom-right { content: "Sida " counter(page) " av " counter(pages);
   font-size: 8pt; color: #6b625c; } }
@@ -74,10 +94,15 @@ td { padding: 1.6mm 0; border-bottom: 0.3pt solid #e4ddd6; vertical-align: top; 
 .box { border: 0.6pt solid #b9aea6; padding: 3mm 4mm; margin-top: 4mm; }
 .sign { display: flex; gap: 10mm; margin-top: 10mm; }
 .sign div { flex: 1; border-top: 0.6pt solid #1d1a18; padding-top: 2mm; font-size: 8.5pt; }
+.dates { display: flex; gap: 6mm; margin-top: 2mm; }
+.dates div { flex: 1; border: 0.6pt solid #b9aea6; padding: 2.5mm 3mm; }
+.dates strong { display: block; font-size: 8pt; text-transform: uppercase; letter-spacing: 0.04em; color: #6b625c; }
 """
 
 
 def render_html(doc, restaurant):
+    if doc.get("priceView") == "totals":
+        return render_v2(doc, restaurant)
     seller, customer, delivery = doc.get("seller") or {}, doc.get("customer") or {}, doc.get("delivery") or {}
     totals = doc.get("totals") or {}
     rate = doc.get("vatRate")
@@ -149,6 +174,110 @@ def render_html(doc, restaurant):
 Restaurangen signerar först. Ändras offerten efter att den skickats skapas en ny version och tidigare
 signaturer gäller inte.</p>
 <div class="sign"><div>Restaurangen<br>{_e(seller.get('name'))}</div><div>Kunden<br>{who}</div></div>
+<p class="muted" style="margin-top:8mm">Förfrågan {_e(doc.get('requestId'))}</p>
+</body></html>"""
+
+
+def _parties(doc, restaurant):
+    seller, customer = doc.get("seller") or {}, doc.get("customer") or {}
+    who = _e(customer.get("companyName") or customer.get("name"))
+    if customer.get("companyName"):
+        who += f"<br>Org.nr {_e(customer.get('orgNumber'))}<br>Kontakt: {_e(customer.get('name'))}"
+    signatory = doc.get("signatory")
+    if signatory:
+        who += f"<br>Signerar: {_e(signatory.get('name'))}, {_e(signatory.get('role'))}"
+    return seller, customer, who
+
+
+def render_v2(doc, restaurant):
+    """Catering v2: totals only (D4), the three dates (D2), who signs first (D3)."""
+    seller, customer, who = _parties(doc, restaurant)
+    delivery, totals = doc.get("delivery") or {}, doc.get("totals") or {}
+    rate = doc.get("vatRate")
+    company = customer.get("type") == "company"
+    address = delivery.get("address") or {}
+    # "Leverans" is only the date and time (Datum); the place and the fee have their own names (D2).
+    if delivery.get("fulfilment") == "delivery":
+        place_heading = "Leveransadress"
+        place = f"{_e(address.get('street'))}, {_e(address.get('postalCode'))} {_e(address.get('city'))}"
+    else:
+        place_heading, place = "Hämtas hos", _e(restaurant.get("address") or seller.get("location"))
+    unit = {"package": " gäster", "custom": ""}
+    rows = "".join(
+        f"<tr><td>{_e(line['name'])}</td><td class='num'>"
+        f"{int(line['quantity'])}{unit.get(line.get('kind'), ' portioner')}</td></tr>"
+        for line in doc.get("lines") or [])
+    fees = ""
+    if int(totals.get("deliveryFee") or 0):
+        fees += f"<tr><td>Leveransavgift</td><td class='num'>{money(totals['deliveryFee'])}</td></tr>"
+    cleaning = int(doc.get("cleaningFee") or 0)
+    if cleaning:
+        label = "Rengöringsavgift"
+        if doc.get("cleaningTrays") is not None:
+            label = (f"Rengöringsavgift om utrustningen lämnas tillbaka orengjord: {int(doc['cleaningTrays'])} bleck "
+                     f"x {money(doc.get('cleaningFeePerTray') or 0)}")
+        fees += f"<tr><td>{_e(label)}</td><td class='num'>{money(cleaning)}</td></tr>"
+    total, vat = int(totals.get("total") or 0), int(totals.get("vat") or 0)
+    discount = (f"<p class='muted'>Mängdrabatt {int(doc['discountPercent'])} % på maten ingår.</p>"
+                if int(doc.get("discountPercent") or 0) else "")
+    equipment = ""
+    if doc.get("equipmentReturn") == "cleaned":
+        equipment = "Disk och utrustning lämnas tillbaka rengjord."
+    elif doc.get("equipmentReturn") == "not_cleaned":
+        equipment = "Disk och utrustning lämnas tillbaka utan rengöring."
+    service = ""
+    if doc.get("serviceIncluded") is not None:
+        service = "Servering ingår." if doc["serviceIncluded"] else "Mat utan servering."
+    third = (f"<div><strong>Fakturan ska vara betald senast</strong>{short_day(doc.get('invoiceDueDate'))}</div>"
+             if company and doc.get("invoiceDueDate") else
+             "<div><strong>Betalning</strong>Online när båda har signerat</div>")
+    dates = (f"<div class='dates'><div><strong>Leverans</strong>{short_day(delivery.get('date'), weekday=True)} "
+             f"kl {_e(delivery.get('time'))}</div>"
+             f"<div><strong>Sista dag att signera</strong>{short_day(doc.get('signingDeadline') or doc.get('validUntil'))}"
+             f"</div>{third}</div>")
+    payment = ("Betalas mot faktura." if company else "Betalas online med kort, Swish eller Klarna när båda har signerat.")
+    customer_first = doc.get("signOrder") == "customer_first"
+    if customer_first:
+        order_text = "Kunden signerar först. Sedan signerar restaurangen. Avtalet är bindande när båda har signerat."
+        blocks = f"<div>Kunden<br>{who}</div><div>Restaurangen<br>{_e(seller.get('name'))}</div>"
+    else:
+        order_text = ("Restaurangen signerar först. Sedan signerar kunden. Avtalet är bindande när båda har "
+                      "signerat.")
+        blocks = f"<div>Restaurangen<br>{_e(seller.get('name'))}</div><div>Kunden<br>{who}</div>"
+    message = f"<div class='box'>{_e(doc.get('message'))}</div>" if doc.get("message") else ""
+    terms = (f"<h2>Villkor</h2><p>{_e(doc.get('terms')).replace(chr(10), '<br>')}</p>" if doc.get("terms") else "")
+    vat_label = f"Moms {rate} %" if rate is not None else "Moms"
+    return f"""<!doctype html><html lang="sv"><head><meta charset="utf-8">
+<title>Offert catering v{int(doc['version'])}</title><style>{CSS}</style></head><body>
+<h1>Offert catering</h1>
+<p class="muted">Version {int(doc['version'])}</p>
+<div class="parties">
+  <div><strong>Säljare</strong><br>{_e(seller.get('name'))}<br>Org.nr {_e(seller.get('orgNumber'))}<br>
+    {_e(seller.get('location'))}<br>{_e(restaurant.get('address'))}<br>{_e(restaurant.get('phone'))}
+    {('<br>' + _e(restaurant.get('email'))) if restaurant.get('email') else ''}</div>
+  <div><strong>Kund</strong><br>{who}<br>{_e(customer.get('email'))}</div>
+</div>
+<h2>Datum</h2>
+{dates}
+<h2>{place_heading}</h2>
+<p>{place}</p>
+<p>{f"Antal gäster: {int(doc['guests'])}." if doc.get('guests') else ''} {service} {equipment}</p>
+<h2>Innehåll</h2>
+<table><thead><tr><th>Rätt</th><th class="num">Antal</th></tr></thead>
+<tbody>{rows}</tbody></table>
+<h2>Pris</h2>
+<table><thead><tr><th></th><th class="num">Belopp</th></tr></thead>
+<tbody>{fees}
+<tr><td>Pris exkl. moms</td><td class="num">{money(total - vat)}</td></tr>
+<tr><td>{vat_label}</td><td class="num">{money(vat)}</td></tr>
+<tr class="total"><td>Totalt inkl. moms</td><td class="num">{money(total)}</td></tr>
+</tbody></table>
+{discount}
+<p class="muted">Alla belopp i svenska kronor. {payment}</p>
+{message}{terms}
+<h2>Godkännande</h2>
+<p>{order_text} Ändras offerten efter att den skickats skapas en ny version och tidigare signaturer gäller inte.</p>
+<div class="sign">{blocks}</div>
 <p class="muted" style="margin-top:8mm">Förfrågan {_e(doc.get('requestId'))}</p>
 </body></html>"""
 

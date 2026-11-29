@@ -1751,14 +1751,14 @@
     "avboka catering",
     "faktura betald"
    ],
-   "answer": "Ägaren svarar på en förfrågan med en offert och signerar den med BankID innan den skickas till kunden.",
+   "answer": "Ägaren svarar på en förfrågan med en offert. Kunden signerar först, sedan signerar ägaren med BankID. Då är avtalet bindande.",
    "steps": [
     "Öppna Catering och tryck på förfrågan.",
-    "Justera raderna, rabatt, leverans och moms. Lägg till från cateringmenyn vid behov.",
-    "Välj Giltig till och med och skriv ett meddelande till kunden.",
-    "Tryck Nästa: signera (eller Spara utkast).",
-    "Signera med BankID. Kunden får inget innan ni har signerat.",
-    "Tryck Skicka till kunden. En ny version måste signeras igen innan den kan skickas.",
+    "Justera raderna, rabatt, leverans, antal bleck och moms. Lägg till från cateringmenyn vid behov.",
+    "Kolla Datum: Leverans, Sista dag att signera och (företag) Fakturan ska vara betald senast.",
+    "Tryck Skicka offerten (eller Spara utkast). Kunden får den direkt och signerar först.",
+    "När kunden har signerat får ni sms och mejl. Öppna förfrågan och tryck Signera med BankID. Då är avtalet bindande.",
+    "Står det Nästa: signera i stället: signera med BankID först och tryck sedan Skicka till kunden.",
     "Vill du säga nej: tryck Neka förfrågan."
    ],
    "actions": [
@@ -4954,14 +4954,14 @@
    "feature": "catering"
   },
   {
-   "id": "features-cateringkalkyl-CateringkalkylPage:rengoringsavgift-ej-rengjord-utrustning-kr-inkl-moms:field",
+   "id": "features-cateringkalkyl-CateringkalkylPage:pris-per-bleck-kr:field",
    "kind": "element",
    "route": "/cateringkalkyl",
-   "title": "Rengöringsavgift, ej rengjord utrustning (kr inkl. moms)",
+   "title": "Pris per bleck (kr)",
    "where": "Cateringinställningar",
-   "text": "",
+   "text": "Rengöringsavgift per bleck när kunden lämnar tillbaka utrustningen orengjord.",
    "highlight": [
-    "text:Rengöringsavgift, ej rengjord utrustning (kr inkl. moms)"
+    "text:Pris per bleck (kr)"
    ],
    "audience": "owner",
    "feature": "catering"
@@ -4980,27 +4980,27 @@
    "feature": "catering"
   },
   {
-   "id": "features-cateringkalkyl-CateringkalkylPage:offert-galler-dagar:field",
+   "id": "features-cateringkalkyl-CateringkalkylPage:sista-dag-att-signera-dagar-efter-att-offerten-skickas:field",
    "kind": "element",
    "route": "/cateringkalkyl",
-   "title": "Offert gäller (dagar)",
+   "title": "Sista dag att signera, dagar efter att offerten skickas",
    "where": "Cateringinställningar",
-   "text": "",
+   "text": "Förval. Blir aldrig senare än 2 dagar före leverans.",
    "highlight": [
-    "text:Offert gäller (dagar)"
+    "text:Sista dag att signera, dagar efter att offerten skickas"
    ],
    "audience": "owner",
    "feature": "catering"
   },
   {
-   "id": "features-cateringkalkyl-CateringkalkylPage:betalningsvillkor-foretag-dagar:field",
+   "id": "features-cateringkalkyl-CateringkalkylPage:fakturan-ska-vara-betald-dagar-efter-leverans:field",
    "kind": "element",
    "route": "/cateringkalkyl",
-   "title": "Betalningsvillkor företag (dagar)",
+   "title": "Fakturan ska vara betald, dagar efter leverans",
    "where": "Cateringinställningar",
-   "text": "",
+   "text": "Förval för företag. 30 dagar är vanligast.",
    "highlight": [
-    "text:Betalningsvillkor företag (dagar)"
+    "text:Fakturan ska vara betald, dagar efter leverans"
    ],
    "audience": "owner",
    "feature": "catering"

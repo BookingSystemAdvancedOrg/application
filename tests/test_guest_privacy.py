@@ -263,3 +263,23 @@ def test_erase_keeps_a_code_used_at_checkout(env, guest):
                                  ExpressionAttributeNames={"#s": "status"}, ExpressionAttributeValues={":r": "redeemed"})
     assert call(env, "POST", "/privacy/guests/erase", {"email": "anna@example.se"})[1]["marketingRowsDeleted"] == 2
     assert [i["SK"] for i in env["marketing"].scan()["Items"]] == ["CODE#ABCD-EFGH"]
+
+
+def test_catering_export_has_no_per_dish_prices(env, guest):
+    """D4: the restaurant hands the export to the guest, so it carries totals only."""
+    line = {"name": "Oxfilé", "unitPrice": 18500, "quantity": 30, "dishId": "d1"}
+    guest["catering"].update_item(
+        Key={"PK": f"LOCATION#{LOC_A}", "SK": "REQUEST#q1"},
+        UpdateExpression="SET #r = :r, offer = :o, draft = :d",
+        ExpressionAttributeNames={"#r": "request"},
+        ExpressionAttributeValues={
+            ":r": {"lines": [line], "subtotal": 555000, "discount": 0, "total": 555000, "vat": 59464},
+            ":o": {"lines": [line], "totals": {"subtotal": 555000, "discount": 27750, "total": 527250, "vat": 56491,
+                                               "discountPercent": 5}},
+            ":d": {"lines": [line]}})
+    (req,) = call(env, "GET", "/privacy/guests", query={"email": "anna@example.se"})[1]["cateringRequests"]
+    text = json.dumps(req)
+    for key in ("unitPrice", "pricePerPortion", "pricePerGuest", "subtotal", '"discount"'):
+        assert key not in text, key
+    assert "draft" not in req and req["offer"]["lines"] == [{"name": "Oxfilé", "quantity": 30, "dishId": "d1"}]
+    assert req["offer"]["totals"] == {"total": 527250, "vat": 56491, "discountPercent": 5}

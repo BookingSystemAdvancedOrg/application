@@ -422,3 +422,100 @@ def test_prod_lock_runs_to_the_end_of_the_seventh_year(monkeypatch):
     assert sign.retain_until(signed_at) == datetime(2033, 12, 31, 23, 59, 59, tzinfo=timezone.utc)
     monkeypatch.setenv("DOCUMENT_LOCK_YEAR_END", "false")
     assert sign.retain_until(signed_at) == datetime(2033, 1, 5, 9, 0, tzinfo=timezone.utc)
+
+
+# --- customer first (D3) ------------------------------------------------------------------------
+
+@pytest.fixture
+def scrive_cf(scrive, monkeypatch):
+    from shared import catering_signing as sign
+    monkeypatch.setattr(sign, "NEW_SIGN_ORDER", c.CUSTOMER_FIRST)
+    return scrive
+
+
+# The recorded document lists two signing parties: sign_order 1 is the customer for customer-first versions.
+CF_CUSTOMER, CF_RESTAURANT = RESTAURANT_PARTY, CUSTOMER_PARTY
+
+
+def test_customer_first_signs_customer_one_restaurant_two(scrive_cf, monkeypatch):
+    closes = []
+    real = signing_scrive._days_to_sign
+    monkeypatch.setattr(signing_scrive, "_days_to_sign", lambda value, today=None: closes.append(value) or real(value))
+    rid, token = sent_offer(scrive_cf, sign=False)
+    item = c.load(LOC_A, rid)
+    assert item["signing"]["order"]["partyIds"] == {"customer": CF_CUSTOMER, "restaurant": CF_RESTAURANT}
+    _, first, second = scrive_cf.scrive.updates[0]["parties"]
+    assert first["sign_order"] == 1 and {f["type"]: f["value"] for f in first["fields"]}["name"] == "Anna Svensson"
+    assert second["sign_order"] == 2 and {f["type"]: f["value"] for f in second["fields"]}["company"] == "Roma AB"
+    # the document stays open until the restaurant's deadline, not only the customer's
+    assert closes == [item["countersignBy"]] and item["countersignBy"] == "2026-10-19"
+    assert body_of(staff(scrive_cf, "POST", "/restaurant-sign", request_id=rid)) == err("awaiting_customer")
+    start = body_of(guest(scrive_cf, "POST", "/sign", rid, token))
+    assert start["kind"] == "redirect" and f"/{CF_CUSTOMER}/" in start["url"]
+    scrive_cf.scrive.sign(CF_CUSTOMER, "Anna Svensson")
+    assert body_of(guest(scrive_cf, "POST", "/sign/status", rid, token))["status"] == "complete"
+    item = c.load(LOC_A, rid)
+    assert item["status"] == "customer_signed"
+    assert item["signing"]["signatures"]["customer"]["evidenceKey"] == \
+        f"{TENANT_A}/offers/{rid}/v0001-customer-scrive.json"
+    start = body_of(staff(scrive_cf, "POST", "/restaurant-sign", request_id=rid))
+    assert f"/{CF_RESTAURANT}/" in start["url"]
+    scrive_cf.scrive.sign(CF_RESTAURANT, "Maria Rossi")
+    scrive_cf.scrive.close(sealed=True)
+    done = body_of(staff(scrive_cf, "POST", "/restaurant-sign/status", request_id=rid))
+    assert done["state"] == "signed" and done["request"]["status"] == "signed"
+    item = c.load(LOC_A, rid)
+    prefix = f"{TENANT_A}/signed/{rid}/v0001/"
+    listed = {o["Key"] for o in _s3().list_objects_v2(Bucket=BUCKET, Prefix=prefix)["Contents"]}
+    assert listed == {prefix + n for n in ("offer.pdf", "scrive-sealed.pdf", "restaurant-scrive.json",
+                                           "customer-scrive.json", "manifest.json")}
+    assert item["signature"]["name"] == "Anna Svensson" and item["sealedPdfKey"] == prefix + "scrive-sealed.pdf"
+
+
+def test_customer_first_webhook_records_in_signing_order(scrive_cf):
+    rid, _ = sent_offer(scrive_cf, sign=False)
+    order = c.load(LOC_A, rid)["signing"]["order"]
+    scrive_cf.scrive.sign(CF_CUSTOMER, "Anna Svensson")
+    scrive_cf.scrive.sign(CF_RESTAURANT, "Maria Rossi")
+    scrive_cf.scrive.close(sealed=True)
+    assert body_of(webhook(scrive_cf, rid, order["callbackToken"], callback_body(scrive_cf.scrive.document))) == \
+        {"result": "handled", "recorded": ["customer", "restaurant"]}
+    assert c.load(LOC_A, rid)["status"] == "signed"
+
+
+def test_customer_first_simple_acceptance_moves_the_restaurant_to_its_own_document(scrive_cf, monkeypatch):
+    from test_catering_signing import allow_acceptance
+    allow_acceptance(scrive_cf)
+    fake = scrive_cf.scrive
+    real_call = FakeScrive.__call__
+
+    def call(self, request, timeout=None):  # Scrive keeps the parties the update listed
+        response = real_call(self, request, timeout)
+        if request.full_url.endswith("/start"):
+            signers = len(self.updates[-1]["parties"]) - 1
+            kept = [p for p in self.document["parties"] if p.get("is_author")] + \
+                [p for p in self.document["parties"] if not p.get("is_author")][:signers]
+            self.document["parties"] = kept
+            return FakeScrive._json(self.document)
+        return response
+    monkeypatch.setattr(signing_scrive.urllib.request, "urlopen", lambda request, timeout=None: call(fake, request))
+    rid, token = sent_offer(scrive_cf, sign=False)
+    first = c.load(LOC_A, rid)["signing"]["order"]["documentId"]
+    view = body_of(guest(scrive_cf, "POST", "/accept", rid, token, {"name": "Anna Svensson", "acceptTerms": True}))
+    assert view["status"] == "customer_signed"
+    item = c.load(LOC_A, rid)
+    order = item["signing"]["order"]
+    assert order["documentId"] != first and f"documents/{first}/cancel" in fake.paths("cancel")
+    assert [p["role"] for p in order["parties"]] == ["restaurant"] and list(order["partyIds"]) == ["restaurant"]
+    update = fake.updates[-1]
+    assert len(update["parties"]) == 2 and update["parties"][1]["sign_order"] == 1
+    assert update["api_callback_url"].endswith(f"?l={LOC_A}&r={rid}&t={order['callbackToken']}")
+    assert hashlib.sha256(fake.uploads[-1][fake.uploads[-1].index(b"%PDF"):fake.uploads[-1].rindex(b"\r\n--")]
+                          ).hexdigest() == item["signing"]["pdfSha256"]  # the same PDF
+    staff(scrive_cf, "POST", "/restaurant-sign", request_id=rid)
+    fake.sign(order["partyIds"]["restaurant"], "Maria Rossi")
+    fake.close(sealed=True)
+    assert body_of(staff(scrive_cf, "POST", "/restaurant-sign/status", request_id=rid))["state"] == "signed"
+    item = c.load(LOC_A, rid)
+    assert item["status"] == "signed" and item["signature"]["method"] == "simple_acceptance"
+    assert item["sealedPdfKey"].endswith("/scrive-sealed.pdf")

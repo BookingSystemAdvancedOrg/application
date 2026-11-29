@@ -13,8 +13,9 @@ TRIGGER:
         else the location's address) can be located for road distances
         (true / false; null when delivery is off or the map service is down).
     GET    /locations/{locationId}/catering/menu                         -- Auth: NONE
-        The guest's catering menu (guest fields only): active dishes and
-        active packages whose dishes are all active. 404 while catering is off.
+        The guest's catering menu (guest fields only, no prices: the guest
+        sees the quote's totals only): active dishes and active packages
+        whose dishes are all active. 404 while catering is off.
     GET    /locations/{locationId}/catering/menu/dishes                  -- Auth: JWT (owner)
     POST   /locations/{locationId}/catering/menu/dishes                  -- Auth: JWT (owner)
     PUT    /locations/{locationId}/catering/menu/dishes/{dishId}         -- Auth: JWT (owner)
@@ -122,7 +123,8 @@ def _menu(event, method, path):
         ctx = tenant.for_public(location_id, feature="catering")
         if not c.settings_of(ctx.location)["enabled"]:
             return http.error(404, "not found")  # catering switched off: nothing to show the guest
-        return http.respond(200, c.list_catering_menu(location_id, active_only=True))
+        # D4: what a guest may order, without prices (the quote gives the totals)
+        return http.respond(200, c.guest_menu(c.list_catering_menu(location_id, active_only=True)))
     collection = next(k for k, v in _KINDS.items() if path in (k, v[0]))
     item_path, prefix, id_field, list_key, limit = _KINDS[collection]
     ctx = tenant.for_jwt(event, location_id=location_id, feature="catering", owner_only=True)

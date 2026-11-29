@@ -4,10 +4,11 @@ TRIGGER:
     API Gateway -- Auth: JWT (owner; staff may read)
     GET  /locations/{locationId}/catering/requests/{requestId}
     PUT  /locations/{locationId}/catering/requests/{requestId}/offer        save a draft
-    POST /locations/{locationId}/catering/requests/{requestId}/offer/version  lock version N (not sent yet)
+    POST /locations/{locationId}/catering/requests/{requestId}/offer/version  lock version N
+                                                                     (customer first: = send to the customer)
     POST /locations/{locationId}/catering/requests/{requestId}/restaurant-sign         owner signs version N
     POST /locations/{locationId}/catering/requests/{requestId}/restaurant-sign/status  poll / after the return
-    POST /locations/{locationId}/catering/requests/{requestId}/offer/send   {"version"} send signed version N
+    POST /locations/{locationId}/catering/requests/{requestId}/offer/send   {"version"} legacy: send signed version N
     POST /locations/{locationId}/catering/requests/{requestId}/decline      {"reason"}
     POST /locations/{locationId}/catering/requests/{requestId}/cancel       {"reason"}
     POST /locations/{locationId}/catering/requests/{requestId}/refund       {"amount"?, "reason"?, "notifyGuest"?}
@@ -20,23 +21,37 @@ PURPOSE:
     The restaurant's side of a catering request (shared/catering.py):
 
     - The owner adjusts the offer freely (lines, prices, discount, delivery
-      fee, equipment return and cleaning fee, message, valid-until) and
-      locks it as a version: every version is a new, immutable OFFER#vN in
-      the history; the guest can only sign the latest. Locking renders the
-      offer PDF (catering-document), cancels the previous version's signing
-      order and opens a new one (shared/signing.py). Three steps, always in
-      this order: 1. lock (offer/version), 2. the restaurant signs it
-      (restaurant-sign, BankID or the provider's page), 3. send: only a
-      version the restaurant has signed reaches the guest (offer/send, 409
-      restaurant_signature_required otherwise); then the guest is told and
-      may sign (shared/catering_signing.py). Every new version needs a new
-      restaurant signature.
-      The version keeps its own copy of the
-      return choice and the fee, so changing the location's cleaning fee
-      never touches an offer already sent or signed.
+      fee, equipment return and cleaning trays, message, Leverans, the
+      three dates) and locks it as a version: every version is a new,
+      immutable OFFER#vN in the history; the guest can only sign the
+      latest. Locking renders the offer PDF (catering-document), cancels
+      the previous version's signing order and opens a new one
+      (shared/signing.py). The signing order is chosen at lock
+      (shared/catering_signing.py NEW_SIGN_ORDER) and kept per version:
+        customer first (D3): 1. lock = "Skicka offerten": the guest is told
+          at once and signs first; 2. the restaurant signs (restaurant-sign,
+          409 awaiting_customer before the customer, countersign_expired
+          after countersignBy) and the contract is binding. A new version
+          voids a customer signature that is not binding yet.
+        legacy: 1. lock, 2. the restaurant signs, 3. send (offer/send, 409
+          restaurant_signature_required for an unsigned version); then the
+          guest signs. offer/send is idempotent for customer-first versions.
+      The three dates (shared/catering.py): Leverans (deliveryDate +
+      deliveryTime, the guest's, the owner may move it: capacity moves with
+      it), Sista dag att signera (validUntil, default_valid_until) and, for
+      companies, Fakturan ska vara betald senast (invoiceDueDate, default
+      Leverans + paymentTermsDays; refused at binding when it has passed:
+      409 invoice_due_passed).
+      Cleaning (D1): cleaningTrays (bleck, prefilled estimate_trays) x the
+      location's cleaningFeePerTray when the equipment comes back not
+      cleaned; an older admin's fixed cleaningFee (kr) is still accepted.
+      The version keeps its own copy of the return choice, the trays and
+      the fee, so changing the location's fee never touches an offer
+      already sent or signed.
       Sending holds the portions on the day (capacity) - the difference
-      when a new version replaces an older one.
-    - Decline (before signing) releases the capacity and tells the guest.
+      when a new version replaces an older one, both days when Leverans moves.
+    - Decline (before the contract is binding, also customer_signed)
+      releases the capacity and tells the guest.
     - Cancel (after signing, illness / force majeure) refunds a paid private
       order, voids an open company invoice (a paid one is refunded if it
       was paid through Stripe; Bankgiro payments are refunded by hand) and
@@ -102,21 +117,12 @@ _ROUTES = {
     ("GET", "/locations/{locationId}/catering/invoices"): "invoices",
     ("POST", "/locations/{locationId}/catering/invoices/{invoiceId}/mark-paid"): "mark_paid",
 }
-_EDITABLE = (c.REQUESTED, c.CHANGE_REQUESTED, c.OFFER_SENT)
+_EDITABLE = (c.REQUESTED, c.CHANGE_REQUESTED, c.OFFER_SENT, c.CUSTOMER_SIGNED)
 _CANCELLABLE = (c.SIGNED, c.CONFIRMED, c.DELIVERED)
-_OFFER_FIELDS = {"lines", "discountPercent", "deliveryFee", "equipmentReturn", "cleaningFee", "message",
-                 "validUntil", "serviceIncluded"}
+_OFFER_FIELDS = {"lines", "discountPercent", "deliveryFee", "equipmentReturn", "cleaningFee", "cleaningTrays",
+                 "message", "validUntil", "invoiceDueDate", "serviceIncluded", "deliveryDate", "deliveryTime"}
 _LINE_REFS = ("menuItemId", "dishId", "packageId")
-
-
-
-def default_valid_until(today, days, delivery_date):
-    """The restaurant's validity days, but never past the delivery day (a
-    request a few days out would otherwise be refused without a date)."""
-    valid = (today + timedelta(days=days)).isoformat()
-    if delivery_date and today.isoformat() <= delivery_date < valid:
-        return delivery_date
-    return valid
+default_valid_until = c.default_valid_until  # shared with tests and mirrored in admin
 
 
 def _unit_price(value):
@@ -136,6 +142,55 @@ def _load(event, location_id, ctx):
     if item.get("tenantId") != ctx.tenant_id:
         raise c.NotFound
     return item
+
+
+def _today(location, now):
+    return now.astimezone(ZoneInfo(location.get("timezone") or "Europe/Stockholm")).date()
+
+
+def _leverans(data, item, location, now):
+    """Leverans on the offer (S9): the guest's date and time unless the owner
+    moves them; then not in the past, within a year, not a closed day and,
+    today, at least an hour ahead. The owner is not bound by the lead time."""
+    day = data.get("deliveryDate") or item.get("deliveryDate")
+    time_ = data.get("deliveryTime") or item.get("deliveryTime")
+    today = _today(location, now)
+    if data.get("deliveryDate") is not None:
+        try:
+            wanted = date.fromisoformat(str(data["deliveryDate"]))
+        except (TypeError, ValueError):
+            raise ValueError("deliveryDate must be YYYY-MM-DD") from None
+        if wanted < today:
+            raise ValueError("deliveryDate must not be in the past")
+        if wanted > today + timedelta(days=365):
+            raise ValueError("deliveryDate must be within a year")
+        if wanted.isoformat() != item.get("deliveryDate") and c.closed_day(location, wanted.isoformat()):
+            raise c.InvalidState("catering_closed_day", field="deliveryDate")
+        day = wanted.isoformat()
+    if data.get("deliveryTime") is not None and (not isinstance(data["deliveryTime"], str)
+                                                 or not c._TIME.fullmatch(data["deliveryTime"])):
+        raise ValueError("deliveryTime must be HH:MM")
+    if (data.get("deliveryDate") is not None or data.get("deliveryTime") is not None) and day and time_:
+        try:
+            c.check_time(location, day, time_, now)
+        except c.Unavailable:
+            raise c.FieldError("deliveryTime must be at least an hour from now", "deliveryTime") from None
+    return day, time_
+
+
+def _cleaning(data, lines, equipment, settings):
+    """(fee öre, trays | None, price per tray öre | None). D1: trays x the
+    location's price per tray; an older admin's fixed cleaningFee (kr) only
+    without cleaningTrays."""
+    if data.get("cleaningTrays") is not None and data.get("cleaningFee") is not None:
+        raise ValueError("send cleaningTrays or cleaningFee, not both")
+    if data.get("cleaningFee") is not None:  # legacy admin: a fixed fee, no trays stored
+        return (0 if equipment == c.CLEANED else c.kronor_to_ore(data["cleaningFee"], "cleaningFee")), None, None
+    if data.get("cleaningTrays") is not None:
+        trays = c.whole(data["cleaningTrays"], 0, c.MAX_TRAYS, "cleaningTrays")
+    else:
+        trays = c.estimate_trays(lines)
+    return c.cleaning_fee(settings, equipment, trays), trays, int(settings["cleaningFeePerTray"]) * 100
 
 
 def _offer_from(data, item, settings, location, now):
@@ -161,20 +216,15 @@ def _offer_from(data, item, settings, location, now):
     discount = c.whole(data.get("discountPercent", 0), 0, 50, "discountPercent")
     fee = c.kronor_to_ore(data.get("deliveryFee", 0), "deliveryFee")
     equipment = c.equipment_return(data.get("equipmentReturn", item.get("equipmentReturn")))
-    if equipment == c.CLEANED:
-        cleaning = 0
-    elif data.get("cleaningFee") is None:
-        cleaning = c.cleaning_fee(settings, equipment)  # the fee in force when the owner sends
-    else:
-        cleaning = c.kronor_to_ore(data["cleaningFee"], "cleaningFee")
+    cleaning, trays, per_tray = _cleaning(data, lines, equipment, settings)
     if cleaning > prices.MAX_ITEM_PRICE_ORE:
         raise ValueError(prices.TOO_HIGH)
     service = data.get("serviceIncluded", item.get("serviceIncluded", settings["defaultServiceIncluded"]))
     if not isinstance(service, bool):
         raise ValueError("serviceIncluded must be true or false")
-    tz = ZoneInfo(location.get("timezone") or "Europe/Stockholm")
-    today = now.astimezone(tz).date()
-    rate = c.vat_rate_for(service, date.fromisoformat(item["deliveryDate"]) if item.get("deliveryDate") else today)
+    today = _today(location, now)
+    delivery_date, delivery_time = _leverans(data, item, location, now)
+    rate = c.vat_rate_for(service, date.fromisoformat(delivery_date) if delivery_date else today)
     for line in lines:
         line["vatRate"] = rate
     totals = c.totals(lines, discount, fee, cleaning, rate)
@@ -182,32 +232,63 @@ def _offer_from(data, item, settings, location, now):
         raise ValueError("offer total must be more than 0 kr")
     if totals["total"] > c.MAX_TOTAL_ORE:
         raise ValueError(f"offer total may be at most {c.MAX_TOTAL_ORE // 100} kr")
-    valid = data.get("validUntil") or default_valid_until(today, settings["offerValidDays"], item.get("deliveryDate"))
-    _check_valid_until(valid, item, location, now)
-    return {
+    valid = data.get("validUntil") or default_valid_until(today, settings["offerValidDays"], delivery_date)
+    # Restaurant-first versions (phase A, older admins) may still end on the delivery day.
+    c.check_valid_until(valid, delivery_date, today, legacy=not sign.new_versions_customer_first())
+    offer = {
         "lines": lines,
         "totals": totals,
         "equipmentReturn": equipment,
         "serviceIncluded": service,
         "portions": sum(line["quantity"] for line in lines if any(line.get(r) for r in _LINE_REFS)),
         "message": c.text(data.get("message"), "message", max_length=c.MESSAGE_MAX) or "",
-        "validUntil": valid,
+        "validUntil": str(valid),
+        "deliveryDate": delivery_date,
+        "deliveryTime": delivery_time,
     }
+    if trays is not None:
+        offer.update(cleaningTrays=trays, cleaningFeePerTray=per_tray)
+    offer.update(_invoice_due(data.get("invoiceDueDate"), item, settings, delivery_date, today, str(valid)))
+    return {k: v for k, v in offer.items() if v is not None}
 
 
-def _check_valid_until(valid, item, location, now):
-    """validUntil is a day from today up to the delivery day; also checked
-    when a saved draft is sent later, so a stale draft is never sent
-    already expired."""
-    today = now.astimezone(ZoneInfo(location.get("timezone") or "Europe/Stockholm")).date()
-    try:
-        valid_day = date.fromisoformat(valid)
-    except (TypeError, ValueError):
-        raise ValueError("validUntil must be YYYY-MM-DD") from None
-    if valid_day < today:
-        raise ValueError("validUntil must not be in the past")
-    if item.get("deliveryDate") and valid > item["deliveryDate"]:
-        raise ValueError("validUntil must not be after the delivery date")
+def _invoice_due(value, item, settings, delivery_date, today, valid_until):
+    """Fakturan ska vara betald senast: companies only (D2.3, S4); after the
+    last day the contract can become binding (countersignBy customer first,
+    validUntil legacy), so a signed offer can always be countersigned."""
+    if item.get("customerType") != c.COMPANY:
+        if value is not None:
+            raise ValueError("invoiceDueDate is only for company customers")
+        return {}
+    last = c.last_signing_day(valid_until, delivery_date, today, sign.new_versions_customer_first())
+    due = value or c.default_invoice_due(delivery_date, settings["paymentTermsDays"], today, after=last)
+    c.check_invoice_due(due, delivery_date, today, after=last)
+    return {"invoiceDueDate": str(due)}
+
+
+def _complete_draft(draft, item, settings, location, now):
+    """A saved draft at lock: drafts from before Leverans, the trays and the
+    invoice date get the defaults; every date is checked again, so a stale
+    draft is never sent already expired."""
+    today = _today(location, now)
+    offer = dict(draft)
+    offer.setdefault("deliveryDate", item.get("deliveryDate"))
+    offer.setdefault("deliveryTime", item.get("deliveryTime"))
+    c.check_valid_until(offer.get("validUntil"), offer.get("deliveryDate"), today,
+                        legacy=not sign.new_versions_customer_first())
+    offer.update(_invoice_due(offer.get("invoiceDueDate") if item.get("customerType") == c.COMPANY else None,
+                              item, settings, offer.get("deliveryDate"), today, offer["validUntil"]))
+    return {k: v for k, v in offer.items() if v is not None}
+
+
+def _check_valid_until(valid, item, location, now, *, legacy=False):
+    c.check_valid_until(valid, item.get("deliveryDate"), _today(location, now), legacy=legacy)
+
+
+def _staff(item):
+    """The staff view plus nextSignOrder: the order the NEXT locked version gets
+    (sign.NEW_SIGN_ORDER), so the admin shows the right steps before any version exists."""
+    return {**c.staff_view(item), "nextSignOrder": sign.NEW_SIGN_ORDER}
 
 
 def _view(event):
@@ -220,17 +301,25 @@ def _view_of(item, ctx):
     for v in range(1, int(item.get("currentOfferVersion") or 0) + 1):
         try:
             offer = c.load_offer(item["requestId"], v)
-            offers.append({k: offer.get(k) for k in ("version", "lines", "totals", "equipmentReturn", "validUntil",
-                                                      "message", "documentHash", "createdAt", "createdBy")})
+            row = {k: offer.get(k) for k in ("version", "lines", "totals", "equipmentReturn", "validUntil",
+                                              "message", "documentHash", "createdAt", "createdBy")}
+            # catering v2, only on versions that have them
+            row.update({k: offer[k] for k in ("cleaningTrays", "cleaningFeePerTray", "invoiceDueDate", "deliveryDate",
+                                              "deliveryTime", "signOrder") if offer.get(k) is not None})
+            offers.append(row)
         except c.NotFound:
             pass
     settings = c.settings_of(ctx.location)
     left = c.capacity_left(item["locationId"], settings, item["deliveryDate"]) if item.get("deliveryDate") else None
     signed = next((o_ for o_ in offers if int(o_["version"]) == int(item.get("signedOfferVersion") or 0)), None)
     total = int(((signed or {}).get("totals") or {}).get("total") or 0)
-    return http.respond(200, {**c.staff_view(item), "offers": offers,
+    estimate_lines = (item.get("draft") or {}).get("lines") or (item.get("request") or {}).get("lines") or []
+    return http.respond(200, {**_staff(item), "offers": offers,
                               "history": c.history(item["requestId"]),
-                              "capacityLeft": left, "settings": c.public_settings(settings),
+                              "cleaningTraysEstimate": c.estimate_trays(estimate_lines),
+                              "capacityLeft": left,
+                              # cleaningFee: the legacy fixed fee, for admins from before the trays
+                              "settings": {**c.public_settings(settings), "cleaningFee": settings["cleaningFee"]},
                               # what an owner refund can still give back (öre)
                               "refundable": cr.refundable(item, total) if signed else 0})
 
@@ -246,7 +335,7 @@ def _draft(event):
     c.transact([c.head_update(item, sets=["draft = :d", "updatedAt = :now",
                                           "reviewedAt = if_not_exists(reviewedAt, :now)"],
                               values={":d": draft, ":now": c.iso(now)})])
-    return http.respond(200, c.staff_view(c.load(location_id, item["requestId"])))
+    return http.respond(200, _staff(c.load(location_id, item["requestId"])))
 
 
 def _send(event):
@@ -255,6 +344,8 @@ def _send(event):
     location_id, ctx = _ctx(event, owner=True)
     item = _load(event, location_id, ctx)
     data = http.body(event, required=False)
+    if sign.customer_first(item) and item["status"] in (c.OFFER_SENT, c.CUSTOMER_SIGNED):
+        return http.respond(200, _staff(item))  # sent when it was locked
     if set(data) - {"version"} or not isinstance(data.get("version"), int) or isinstance(data["version"], bool):
         # An offer body here is an older admin trying to send an unsigned version in one go.
         raise c.InvalidState(sign.RESTAURANT_SIGNATURE_REQUIRED)
@@ -266,83 +357,122 @@ def _send(event):
     if not sign.restaurant_signed(item):
         raise c.InvalidState(sign.RESTAURANT_SIGNATURE_REQUIRED)
     if c.offer_at_customer(item):
-        return http.respond(200, c.staff_view(item))
+        return http.respond(200, _staff(item))
     now = c.now_utc()
-    _check_valid_until(item.get("validUntil"), item, ctx.location, now)
+    _check_valid_until(item.get("validUntil"), item, ctx.location, now, legacy=True)
     c.transact([
         c.head_update(item, sets=["sentToCustomerAt = :now", "notice = :n", "updatedAt = :now"],
                       values={":now": c.iso(now), ":n": c.notice(c.N_OFFER_SENT, now, version=version)}),
         c.audit_put(item["requestId"], "offer_sent_to_customer", ctx.sub, now, version=version),
     ])
     logger.info(json.dumps({"catering": "offer_sent_to_customer", "requestId": item["requestId"], "version": version}))
-    return http.respond(200, c.staff_view(c.load(location_id, item["requestId"])))
+    return http.respond(200, _staff(c.load(location_id, item["requestId"])))
 
 
 def _version(event):
-    """POST .../offer/version: step 1, locks the offer as version N. The
-    guest does not get it until the restaurant has signed and sent it."""
+    """POST .../offer/version: locks the offer as version N. Customer first:
+    that is "Skicka offerten", the guest is told and signs first. Legacy:
+    the guest does not get it until the restaurant has signed and sent it."""
     location_id, ctx = _ctx(event, owner=True)
     item = _load(event, location_id, ctx)
     if item["status"] not in _EDITABLE:
         raise c.InvalidState("not_editable")
     now = c.now_utc()
+    today = _today(ctx.location, now)
     settings = c.settings_of(ctx.location)
     body = http.body(event, required=False)
     if body:
         offer = _offer_from(body, item, settings, ctx.location, now)
     elif item.get("draft"):
-        offer = item["draft"]
-        _check_valid_until(offer.get("validUntil"), item, ctx.location, now)
+        offer = _complete_draft(item["draft"], item, settings, ctx.location, now)
     else:
         raise ValueError("send an offer (lines, ...) or save a draft first")
+    customer_first = sign.new_versions_customer_first()
     version = int(item.get("currentOfferVersion") or 0) + 1
-    offer = {**offer, "version": version, "terms": settings["terms"]}
+    offer = {**offer, "version": version, "terms": settings["terms"],
+             "signOrder": c.CUSTOMER_FIRST if customer_first else c.RESTAURANT_FIRST}
+    day, time_ = offer.get("deliveryDate") or item.get("deliveryDate"), offer.get("deliveryTime") or item.get("deliveryTime")
+    countersign = c.countersign_by(offer["validUntil"], day, today) if customer_first else None
     document = c.offer_document(item, offer, ctx.tenant, ctx.location, settings)
     doc_hash = c.document_hash(document)
     pdf = _render_pdf(ctx, item, version, document)
-    order = signing.create_order(item, {**offer, "summary": _summary(ctx, item, offer)}, pdf["bytes"], [
-        {"role": sign.RESTAURANT, "name": ctx.tenant.get("legalName") or ctx.tenant.get("name"),
-         "email": settings.get("notifyEmail") or ctx.location.get("email"),
-         "returnUrl": sign.restaurant_return_url(item)},
-        {"role": sign.CUSTOMER, "name": (item.get("signatory") or {}).get("name") or item.get("customerName"),
-         "email": item.get("customerEmail"), "company": item.get("companyName"),
-         "returnUrl": sign.customer_return_url(ctx.tenant_id, ctx.tenant, item)},
-    ], _callback_url(item))
+    restaurant = {"role": sign.RESTAURANT, "name": ctx.tenant.get("legalName") or ctx.tenant.get("name"),
+                  "email": settings.get("notifyEmail") or ctx.location.get("email"),
+                  "returnUrl": sign.restaurant_return_url(item)}
+    customer = {"role": sign.CUSTOMER, "name": (item.get("signatory") or {}).get("name") or item.get("customerName"),
+                "email": item.get("customerEmail"), "company": item.get("companyName"),
+                "returnUrl": sign.customer_return_url(ctx.tenant_id, ctx.tenant, item)}
+    # The provider's document stays open until the last party's deadline (Scrive days_to_sign).
+    order = signing.create_order(
+        item, {**offer, "summary": _summary(ctx, {**item, "deliveryDate": day, "deliveryTime": time_}, offer),
+               "signingCloses": countersign or offer["validUntil"]}, pdf["bytes"],
+        [customer, restaurant] if customer_first else [restaurant, customer], sign.callback_url(item))
     signing_record = {"offerVersion": version, "pdfKey": pdf["key"], "pdfVersionId": pdf["versionId"],
-                      "pdfSha256": pdf["sha256"], "order": order, "signatures": {}, "sendRequired": True}
+                      "pdfSha256": pdf["sha256"], "order": order, "signatures": {},
+                      # the location's calendar for the signing deadlines (the webhook has no location)
+                      "timezone": ctx.location.get("timezone") or "Europe/Stockholm",
+                      **({"signOrder": c.CUSTOMER_FIRST} if customer_first else {"sendRequired": True})}
     held = int(item.get("capacityHeld") or 0)
-    delta = int(offer["portions"]) - held
+    portions = int(offer["portions"])
+    if day != item.get("deliveryDate") and held:
+        capacity = [c.capacity_change(location_id, settings, item["deliveryDate"], -held),
+                    c.capacity_change(location_id, settings, day, portions)]
+    else:
+        capacity = [c.capacity_change(location_id, settings, day, portions - held)]
     offer_item = {**c.offer_key(item["requestId"], version), **offer, "documentHash": doc_hash,
                   "document": document, "pdfKey": pdf["key"], "pdfVersionId": pdf["versionId"],
                   "pdfSha256": pdf["sha256"],
                   "createdAt": c.iso(now), "createdBy": ctx.sub}
     summary = {k: offer[k] for k in ("version", "lines", "totals", "validUntil", "message", "portions")}
+    summary.update({k: offer[k] for k in ("cleaningTrays", "cleaningFeePerTray", "invoiceDueDate") if k in offer})
     summary["documentHash"] = doc_hash
     summary["pdfSha256"] = pdf["sha256"]
     equipment = offer.get("equipmentReturn") or c.equipment_return(item.get("equipmentReturn"))
     summary["equipmentReturn"] = equipment
-    # The guest hears about it (notice catering_offer_sent) once the restaurant has signed and sent it.
+    sets = ["currentOfferVersion = :v", "offer = :o", "validUntil = :valid", "capacityHeld = :held",
+            "updatedAt = :now", "offerSentAt = :now", "equipmentReturn = :eq", "signing = :sg",
+            "reviewedAt = if_not_exists(reviewedAt, :now)", "deliveryDate = :day", "deliveryTime = :time"]
+    values = {":v": version, ":o": summary, ":valid": offer["validUntil"], ":held": portions,
+              ":eq": equipment, ":sg": signing_record, ":now": c.iso(now), ":day": day, ":time": time_}
+    removes = ["draft", "changeMessage", "expiresAt", "restaurantSignedAt", "customerSignedAt", "payBy"]
+    if offer.get("invoiceDueDate"):
+        sets.append("invoiceDueDate = :due")
+        values[":due"] = offer["invoiceDueDate"]
+    else:
+        removes.append("invoiceDueDate")
+    if customer_first:
+        # Lock = send: the guest hears about it now (notice catering_offer_sent) and signs first.
+        sets += ["sentToCustomerAt = :now", "notice = :n", "countersignBy = :cb"]
+        values.update({":n": c.notice(c.N_OFFER_SENT, now, version=version), ":cb": countersign})
+    else:
+        # The guest hears about it once the restaurant has signed and sent it.
+        removes += ["sentToCustomerAt", "countersignBy"]
+    audits = [c.audit_put(item["requestId"], "offer_version", ctx.sub, now, version=version,
+                          total=offer["totals"]["total"], documentHash=doc_hash, pdfSha256=pdf["sha256"],
+                          signOrder=offer["signOrder"])]
+    if item["status"] == c.CUSTOMER_SIGNED:
+        audits.append(c.audit_put(item["requestId"], "customer_signature_voided", ctx.sub, now,
+                                  version=int(item.get("currentOfferVersion") or 0)))
+    if (day, time_) != (item.get("deliveryDate"), item.get("deliveryTime")):
+        audits.append(c.audit_put(item["requestId"], "delivery_changed", ctx.sub, now,
+                                  **{"from": f"{item.get('deliveryDate')} {item.get('deliveryTime')}",
+                                     "to": f"{day} {time_}"}))
+    if customer_first:
+        audits.append(c.audit_put(item["requestId"], "offer_sent_to_customer", ctx.sub, now, version=version))
     try:
         c.transact([
             {"Put": {"TableName": c.history_table(), "Item": c.serialize(offer_item),
                      "ConditionExpression": "attribute_not_exists(SK)"}},
-            c.head_update(item, to_status=c.OFFER_SENT, sets=[
-                "currentOfferVersion = :v", "offer = :o", "validUntil = :valid", "capacityHeld = :held",
-                "updatedAt = :now", "offerSentAt = :now", "equipmentReturn = :eq", "signing = :sg",
-                "reviewedAt = if_not_exists(reviewedAt, :now)"],
-                removes=["draft", "changeMessage", "expiresAt", "restaurantSignedAt", "sentToCustomerAt"],
-                values={":v": version, ":o": summary, ":valid": offer["validUntil"], ":held": int(offer["portions"]),
-                        ":eq": equipment, ":sg": signing_record, ":now": c.iso(now)}),
-            c.capacity_change(location_id, settings, item["deliveryDate"], delta),
-            c.audit_put(item["requestId"], "offer_version", ctx.sub, now, version=version,
-                        total=offer["totals"]["total"], documentHash=doc_hash, pdfSha256=pdf["sha256"]),
+            c.head_update(item, to_status=c.OFFER_SENT, sets=sets, removes=removes, values=values),
+            *capacity, *audits,
         ])
     except Exception:
         signing.cancel(order)
         raise
     signing.cancel((item.get("signing") or {}).get("order"))  # only now: the new version replaced the open order
-    logger.info(json.dumps({"catering": "offer_version", "requestId": item["requestId"], "version": version}))
-    return http.respond(200, c.staff_view(c.load(location_id, item["requestId"])))
+    logger.info(json.dumps({"catering": "offer_version", "requestId": item["requestId"], "version": version,
+                            "signOrder": offer["signOrder"]}))
+    return http.respond(200, _staff(c.load(location_id, item["requestId"])))
 
 
 def _render_pdf(ctx, item, version, document):
@@ -369,20 +499,27 @@ def _summary(ctx, item, offer):
     return (f"# Offert catering\n\nSäljare: {seller}\n\nKund: {buyer}\n\n"
             f"Leverans: {item.get('deliveryDate')} kl {item.get('deliveryTime')}\n\n"
             + (f"Gäster: {int(item['guests'])}\n\n" if item.get("guests") else "")
-            + f"Totalt: {c.money(offer['totals']['total'])} inkl. moms\n\nOffertversion: {int(offer['version'])}")
-
-
-def _callback_url(item):
-    base = os.environ.get("SIGNING_WEBHOOK_URL")
-    return f"{base}?l={item['locationId']}&r={item['requestId']}" if base else None
+            + f"Totalt: {c.money(offer['totals']['total'])} inkl. moms\n\n"
+            + f"Sista dag att signera: {offer.get('validUntil')}\n\n"
+            + (f"Fakturan ska vara betald senast: {offer['invoiceDueDate']}\n\n" if offer.get("invoiceDueDate") else "")
+            + f"Offertversion: {int(offer['version'])}")
 
 
 def _restaurant_sign(event):
     location_id, ctx = _ctx(event, owner=True)
     item = _load(event, location_id, ctx)
     http.body(event, allowed=set(), required=False)
-    tz = ZoneInfo(ctx.location.get("timezone") or "Europe/Stockholm")
-    if item.get("validUntil") and date.fromisoformat(item["validUntil"]) < c.now_utc().astimezone(tz).date():
+    today = _today(ctx.location, c.now_utc())
+    if sign.customer_first(item):
+        # The customer signs first; then the restaurant until countersignBy.
+        if item["status"] == c.OFFER_SENT:
+            raise sign.NotReady("awaiting_customer")
+        deadline = item.get("countersignBy") or item.get("validUntil")
+        if deadline and date.fromisoformat(deadline) < today:
+            raise c.InvalidState("countersign_expired")
+        if not c.invoice_due_ok(item, today):
+            raise c.InvalidState("invoice_due_passed")
+    elif item.get("validUntil") and date.fromisoformat(item["validUntil"]) < today:
         raise c.InvalidState("offer_expired")
     return http.respond(200, sign.begin(item, sign.RESTAURANT, http.source_ip(event),
                                         sign.restaurant_return_url(item)))
@@ -394,7 +531,7 @@ def _restaurant_sign_status(event):
     http.body(event, allowed=set(), required=False)
     result = sign.poll(item, sign.RESTAURANT, http.source_ip(event))
     if result["state"] == "signed":
-        return http.respond(200, {"state": "signed", "request": c.staff_view(c.load(location_id, item["requestId"]))})
+        return http.respond(200, {"state": "signed", "request": _staff(c.load(location_id, item["requestId"]))})
     return http.respond(200, result)
 
 
@@ -420,7 +557,7 @@ def _decline(event):
                           -int(item.get("capacityHeld") or 0)),
         c.audit_put(item["requestId"], "declined", ctx.sub, now, reason=reason),
     ])
-    return http.respond(200, c.staff_view(c.load(location_id, item["requestId"])))
+    return http.respond(200, _staff(c.load(location_id, item["requestId"])))
 
 
 def _cancel(event):
@@ -461,7 +598,7 @@ def _cancel(event):
                           -int(item.get("capacityHeld") or 0)),
         c.audit_put(item["requestId"], "cancelled", ctx.sub, now, reason=reason, refund=refund_note),
     ])
-    return http.respond(200, c.staff_view(c.load(location_id, item["requestId"])))
+    return http.respond(200, _staff(c.load(location_id, item["requestId"])))
 
 
 def _refund_rest(item, account, ctx, now):
@@ -500,7 +637,7 @@ def _delivered(event):
                       values={":t": True, ":now": c.iso(now)}),
         c.audit_put(item["requestId"], "delivered", ctx.sub, now, status=target),
     ])
-    return http.respond(200, c.staff_view(c.load(location_id, item["requestId"])))
+    return http.respond(200, _staff(c.load(location_id, item["requestId"])))
 
 
 def _document(event):
@@ -553,7 +690,7 @@ def handler(event, context):
     except c.NotFound:
         return http.error(404, "not found")
     except c.InvalidState as exc:
-        return http.error(409, exc.code)
+        return c.state_error(409, exc)
     except refunds.Conflict as exc:
         return http.error(409, exc.code)
     except sign.NotReady as exc:
@@ -571,7 +708,7 @@ def handler(event, context):
     except stripe.StripeUnavailable:
         return http.error(503, "payment_unavailable")
     except ValueError as exc:
-        return http.error(400, str(exc))
+        return c.bad_request(exc)
     except (BotoCoreError, ClientError):
         logger.exception("catering service unavailable")
         return http.error(503, "catering service unavailable")

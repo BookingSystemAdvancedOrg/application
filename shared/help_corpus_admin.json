@@ -812,7 +812,8 @@
    "steps": [
     "Öppna Bokningar.",
     "Tryck Ny bokning och välj Telefon eller Drop-in.",
-    "Fyll i Datum och Antal personer. Tryck sedan på ett ledigt bord på bordskartan och välj en tid.",
+    "Fyll i Datum och Antal personer. Tryck sedan på ett ledigt bord på bordskartan. Telefon: välj en tid. Drop-in: det finns bara en tid, den närmaste halvtimmen minst 30 minuter fram (klockan 12:38 blir det 13:30), så du väljer ingen tid.",
+    "Bord som är för små för sällskapet eller fullbokade går inte att trycka på. Kartan går att byta mellan 2D och 3D uppe till höger.",
     "Fyll i Namn och telefon. E-post och anteckning är valfria.",
     "Tryck Boka bordet.",
     "Kräver bordet kortgaranti får gästen en kortlänk i sms. Bokningen visar Väntar på kort tills kortet är sparat, sedan går bekräftelsen ut."
@@ -6368,6 +6369,20 @@
    "text": "",
    "highlight": [
     "text:Datum"
+   ],
+   "audience": "all",
+   "feature": "reservations",
+   "area": "bokningar"
+  },
+  {
+   "id": "features-layout-editor-FloorBooking:tid:field",
+   "kind": "element",
+   "route": "/bokningar/ny",
+   "title": "Tid",
+   "where": "Bokningar",
+   "text": "",
+   "highlight": [
+    "text:Tid"
    ],
    "audience": "all",
    "feature": "reservations",

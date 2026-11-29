@@ -437,11 +437,13 @@ def transact(items):
 # --- holds ---------------------------------------------------------------------------
 
 def hold_items(location_id, date_str, start, end, table_ids, reservation_id, ends_at, *,
-               now=None, hold_expires=None):
+               now=None, hold_expires=None, seated_from=None):
     """Claim each table's slot row. A row left by a table hold whose time ran
     out (holdExpiresAt passed) may be taken over - availability already
     shows those tables free. ``hold_expires`` marks this claim as such a
-    hold (epoch seconds on the row)."""
+    hold (epoch seconds on the row). ``seated_from`` (local minute of day, a
+    drop-in) is the minute the guest actually sat down, before the slot
+    start: availability treats the table as taken from then on."""
     ttl = int(ends_at.timestamp())
     now_epoch = int((now or now_utc()).timestamp())
     return [
@@ -453,6 +455,7 @@ def hold_items(location_id, date_str, start, end, table_ids, reservation_id, end
                     "reservationId": reservation_id,
                     "ttl": ttl,
                     "holdExpiresAt": int(hold_expires.timestamp()) if hold_expires else None,
+                    **({"seatedFrom": int(seated_from)} if seated_from is not None else {}),
                 }),
                 "ConditionExpression": "attribute_not_exists(PK) OR holdExpiresAt <= :now",
                 "ExpressionAttributeValues": serialize({":now": now_epoch}),

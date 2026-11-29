@@ -130,7 +130,7 @@ _BOOKED = (r.RESERVED, r.ARRIVED)
 _CANCELLED = (r.CANCELLED_BY_GUEST, r.CANCELLED_BY_RESTAURANT, r.CANCELLED_CHARGED, r.CANCELLED_CHARGE_FAILED)
 _PAGE = """<!doctype html><html lang="sv"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1"><title>{title}</title>
-<meta name="robots" content="noindex"></head>
+<meta name="robots" content="noindex"><style>*,*::before,*::after{{cursor:default!important}}</style></head>
 <body style="margin:0;padding:0 16px;background:#f4f2ee;font-family:-apple-system,Segoe UI,Helvetica,Arial,sans-serif;color:#1a1a1a">
 <main style="box-sizing:border-box;max-width:460px;margin:12vh auto;padding:32px 28px;background:#fdfaf6;border-radius:10px;line-height:1.5;overflow-wrap:anywhere">
 <h1 style="font-size:20px;margin:0 0 8px">{title}</h1>{body}</main></body></html>"""

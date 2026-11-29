@@ -41,8 +41,8 @@ Three dates, never mixed up (labels in every surface):
     Fakturan ska vara betald senast  invoiceDueDate: companies only, the invoice due date
 
 The guest never sees per-dish prices (guest_quote, guest_offer,
-guest_menu): dishes with portions, fee lines and three totals only, once
-GUEST_TOTALS_ONLY flips in phase D (until then the old site-kit's fields stay).
+guest_menu): dishes with portions, fee lines and three totals only
+(GUEST_TOTALS_ONLY, on since phase D).
 """
 
 import base64
@@ -97,17 +97,14 @@ CUSTOMER_FIRST = "customer_first"
 RESTAURANT_FIRST = "restaurant_first"
 
 # D4 for what guests read as JSON (GET .../catering/menu, POST .../quote, the
-# POST .../requests answer, the guest view of .../customer). Phase A ships
-# False: the old live guest site (site-kit 0.7.x) still reads the per-dish
-# prices (menu pricePerPortion / pricePerGuest, line unitPrice, subtotal,
-# discount, offer.totals) and would show "NaN kr" without them, so they stay
-# next to the new fields (split, percent, cleaningTrays, cleaningFeePerTray,
-# totalExVat). Phase D flips it to True in one commit together with
-# catering_signing.NEW_SIGN_ORDER = CUSTOMER_FIRST, once site-kit 0.8.0,
-# customer-front-end and the admin are live in prod
-# (CATERING-SIGNING-HANDOFF.md). Server-rendered surfaces (Stripe lines,
-# e-mails, the PDF) and the guest-privacy export are totals only either way.
-GUEST_TOTALS_ONLY = False
+# POST .../requests answer, the guest view of .../customer): True since phase D
+# (2026-11-29, together with catering_signing.NEW_SIGN_ORDER = CUSTOMER_FIRST):
+# no per-dish prices (menu pricePerPortion / pricePerGuest, line unitPrice),
+# no subtotal, discount or offer.totals. False would bring back the fields the
+# old site-kit 0.7.x read (kept only as the rollback switch). Server-rendered
+# surfaces (Stripe lines, e-mails, the PDF) and the guest-privacy export are
+# totals only either way.
+GUEST_TOTALS_ONLY = True
 
 TRAY_PORTIONS = 14  # portions in one GN pan (bleck), for the tray estimate (mirrored in admin)
 MAX_TRAYS = 200
@@ -643,7 +640,7 @@ _PRICE_KEYS = ("pricePerPortion", "pricePerGuest")
 def guest_menu(menu):
     """The public catering menu (GET .../catering/menu): what a guest may
     order, without prices (D4: the guest sees totals only, priced by the
-    server's quote). Until GUEST_TOTALS_ONLY the prices stay (old site-kit)."""
+    server's quote). With GUEST_TOTALS_ONLY off the prices stay (old site-kit)."""
     if not GUEST_TOTALS_ONLY:
         return {"dishes": [dict(d) for d in menu["dishes"]], "packages": [dict(p) for p in menu["packages"]]}
     return {"dishes": [{k: v for k, v in d.items() if k not in _PRICE_KEYS} for d in menu["dishes"]],
@@ -1439,7 +1436,7 @@ _GUEST_QUOTE = ("guests", "portions", "split", "tierName", "discountPercent", "d
                 "distanceKm", "equipmentReturn", "cleaningTrays", "cleaningFeePerTray", "cleaningFee", "vat",
                 "vatRate", "total", "serviceIncluded", "earliestDate")
 _GUEST_LINE = ("kind", "dishId", "packageId", "menuItemId", "name", "quantity", "percent")
-# D4: never in anything a guest can read once GUEST_TOTALS_ONLY (guard tests walk every guest
+# D4: never in anything a guest can read while GUEST_TOTALS_ONLY (guard tests walk every guest
 # response for these); the guest-privacy export strips them (and "discount") always.
 PRICE_FIELDS = ("unitPrice", "pricePerPortion", "pricePerGuest", "subtotal")
 # What the old site-kit (0.7.x) reads while GUEST_TOTALS_ONLY is False, with the values dev served.
@@ -1464,7 +1461,7 @@ def guest_quote(priced):
     """The guest's projection of a price snapshot (quote, request): dishes
     with portions (and percent), fees as their own amounts and three totals
     (totalExVat, vat, total). No unit prices, no subtotal, no discount amount
-    (until GUEST_TOTALS_ONLY: the old site-kit's unitPrice, subtotal, discount)."""
+    (with GUEST_TOTALS_ONLY off: the old site-kit's unitPrice, subtotal, discount)."""
     priced = priced or {}
     keys = _GUEST_QUOTE if GUEST_TOTALS_ONLY else (*_GUEST_QUOTE, *_LEGACY_QUOTE)
     out = {k: priced[k] for k in keys if k in priced}
@@ -1476,8 +1473,8 @@ def guest_quote(priced):
 
 
 def guest_offer(item, offer):
-    """The guest's projection of an offer version (D4). Until
-    GUEST_TOTALS_ONLY also the old site-kit's line unitPrice and totals
+    """The guest's projection of an offer version (D4). With
+    GUEST_TOTALS_ONLY off also the old site-kit's line unitPrice and totals
     (the stored offer totals, as dev served them)."""
     t = offer.get("totals") or {}
     out = {

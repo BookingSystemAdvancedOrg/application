@@ -56,13 +56,12 @@ logger = logging.getLogger()
 RESTAURANT = "restaurant"
 CUSTOMER = "customer"
 CUSTOMER_FIRST = c.CUSTOMER_FIRST
-# The order new versions are locked in. Phase A ships "restaurant_first" (old
-# admins and sites keep working); phase D flips it to "customer_first" once
-# the new admin and site-kit are live. Versions keep the order they were locked in.
-# Flip only after the IAM change (CATERING-SIGNING-HANDOFF.md): customer first,
-# catering-customer writes offers/ and catering-offer writes signed/.
-# The same commit sets catering.GUEST_TOTALS_ONLY = True (D4 for guest JSON).
-NEW_SIGN_ORDER = c.RESTAURANT_FIRST
+# The order new versions are locked in: customer first since phase D (2026-11-29,
+# together with catering.GUEST_TOTALS_ONLY = True), after site-kit 0.8.0, the new
+# admin and the IAM change (catering-customer writes offers/, catering-offer
+# writes signed/) went live. Versions keep the order they were locked in, so
+# legacy (restaurant first) offers in flight finish restaurant first.
+NEW_SIGN_ORDER = CUSTOMER_FIRST
 customer_first = c.customer_first
 
 
@@ -245,6 +244,13 @@ def begin(item, role, ip, return_url=None):
 
 def poll(item, role, ip):
     """-> {"state": "pending", "hint", "qrData"} | {"state": "failed", "hint"} | {"state": "signed"}"""
+    s = item.get("signing") or {}
+    if (s.get("signatures") or {}).get(role) \
+            and int(s.get("offerVersion") or 0) == int(item.get("currentOfferVersion") or 0):
+        # Already signed on this version, whatever the status now (customer
+        # first, the restaurant's signature moves it to signed): a late poll
+        # after the provider's callback is still a success.
+        return {"state": "signed"}
     s = _current(item)
     if (s.get("signatures") or {}).get(role):
         return {"state": "signed"}

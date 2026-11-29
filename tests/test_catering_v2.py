@@ -21,7 +21,8 @@ from test_catering import (BUCKET, COMPANY, DAY, LOC_A, LOCATION_TABLE, NOW, OFF
 
 @pytest.fixture
 def cf(env, monkeypatch):  # noqa: F811
-    """New versions are locked customer first (phase D)."""
+    """New versions are locked customer first (phase D, pinned here so the
+    tests do not depend on the shipped constant)."""
     monkeypatch.setattr(sign, "NEW_SIGN_ORDER", c.CUSTOMER_FIRST)
     return env
 
@@ -241,7 +242,7 @@ def quote(env, **body):  # noqa: F811
 
 @pytest.fixture
 def totals_only(monkeypatch):
-    """Phase D: guests read totals only (shared/catering.py GUEST_TOTALS_ONLY)."""
+    """Guests read totals only (shared/catering.py GUEST_TOTALS_ONLY, on since phase D)."""
     monkeypatch.setattr(c, "GUEST_TOTALS_ONLY", True)
 
 
@@ -279,11 +280,20 @@ def test_guest_responses_have_no_unit_prices(cf, totals_only):
     assert staff_view["offers"][0]["lines"][0]["unitPrice"] == 14000 and staff_view["request"]["subtotal"]
 
 
-def test_until_the_flip_guests_keep_what_the_old_site_kit_reads(env):  # noqa: F811
-    """Phase A to C (GUEST_TOTALS_ONLY False): site-kit 0.7.x reads the menu
-    prices, line unitPrice, subtotal, discount and offer.totals; they stay,
-    with dev's values, next to the new fields."""
-    assert c.GUEST_TOTALS_ONLY is False  # flips in phase D with NEW_SIGN_ORDER
+def test_phase_d_is_on_customer_first_and_totals_only():
+    """Phase D (2026-11-29): new versions are locked customer first and guests
+    read totals only, flipped together in one commit."""
+    assert sign.NEW_SIGN_ORDER == c.CUSTOMER_FIRST and sign.new_versions_customer_first()
+    assert c.GUEST_TOTALS_ONLY is True
+
+
+def test_rollback_switch_gives_back_what_the_old_site_kit_reads(env, monkeypatch):  # noqa: F811
+    """The phase A values (GUEST_TOTALS_ONLY False, restaurant first) are the
+    rollback switch: site-kit 0.7.x reads the menu prices, line unitPrice,
+    subtotal, discount and offer.totals; they come back, with dev's values,
+    next to the new fields."""
+    monkeypatch.setattr(c, "GUEST_TOTALS_ONLY", False)
+    monkeypatch.setattr(sign, "NEW_SIGN_ORDER", c.RESTAURANT_FIRST)
     q = body_of(quote(env, equipmentReturn="not_cleaned"))
     assert q["lines"] == [{"kind": "menu", "menuItemId": "lax", "name": "Laxtallrik", "quantity": 20,
                            "unitPrice": 14500}]
@@ -699,6 +709,18 @@ def test_customer_first_invoice_date_must_be_after_countersign_by(cf):
     customer_signs(cf, rid, token)
     cf.monkeypatch.setattr(c, "now_utc", lambda: datetime(2026, 10, 19, 12, tzinfo=timezone.utc))
     assert restaurant_countersigns(cf, rid)["status"] == "signed"
+
+
+def test_customer_first_late_restaurant_poll_after_countersign_is_signed(cf):
+    """Back from the provider's page: the admin polls once more after the
+    callback already made the request signed; that is a success, not 409."""
+    rid, token = locked(cf)
+    customer_signs(cf, rid, token)
+    restaurant_countersigns(cf, rid)
+    again = staff(cf, "POST", "/restaurant-sign/status", request_id=rid)
+    assert again["statusCode"] == 200, again["body"]
+    body = body_of(again)
+    assert body["state"] == "signed" and body["request"]["status"] == "signed"
 
 
 def test_customer_first_customer_sign_refuses_a_passed_invoice_date(cf):

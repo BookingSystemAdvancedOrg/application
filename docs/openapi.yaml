@@ -6801,7 +6801,7 @@ paths:
         - Catering
       summary: The guest's catering menu
       operationId: getCateringMenu
-      description: 'Active dishes and active packages whose dishes are all active, sorted by sort then name, without prices (the guest sees only the totals of a quote). Until the phase D flip (shared/catering.py GUEST_TOTALS_ONLY, together with NEW_SIGN_ORDER) pricePerPortion and pricePerGuest stay for the old site-kit 0.7.x. 404 while catering is switched off.'
+      description: 'Active dishes and active packages whose dishes are all active, sorted by sort then name, without prices (the guest sees only the totals of a quote). 404 while catering is switched off.'
       security: []
       x-required-groups: []
       responses:
@@ -7185,7 +7185,7 @@ paths:
         - Catering
       summary: Price a catering choice
       operationId: quoteCatering
-      description: 'The server is the only source of prices: packages x guests, dishes x portions (or, with split, the guest''s percent of the guests, largest remainder so the portions add up to the guests), the tier discount by guests, the delivery band from the road distance (Amazon Location), the cleaning fee (estimated GN pans x cleaningFeePerTray when not_cleaned) and the VAT per line, plus the earliest date the guest count allows. The answer is the guest projection: dishes with portions (and percent), fees as their own amounts and three totals (totalExVat, vat, total); never a unit price, subtotal or discount amount. Until the phase D flip (shared/catering.py GUEST_TOTALS_ONLY, together with NEW_SIGN_ORDER) lines[].unitPrice, subtotal and discount stay for the old site-kit 0.7.x. An estimate until the offer is signed. Limited per IP (429).'
+      description: 'The server is the only source of prices: packages x guests, dishes x portions (or, with split, the guest''s percent of the guests, largest remainder so the portions add up to the guests), the tier discount by guests, the delivery band from the road distance (Amazon Location), the cleaning fee (estimated GN pans x cleaningFeePerTray when not_cleaned) and the VAT per line, plus the earliest date the guest count allows. The answer is the guest projection: dishes with portions (and percent), fees as their own amounts and three totals (totalExVat, vat, total); never a unit price, subtotal or discount amount. An estimate until the offer is signed. Limited per IP (429).'
       security: []
       x-required-groups: []
       requestBody:
@@ -9493,7 +9493,7 @@ components:
         city: {type: string, maxLength: 60}
     CateringQuote:
       type: object
-      description: 'The guest projection of a price (D4): amounts in öre, incl. VAT; no unit price, subtotal, discount amount or rule references. Fees are their own amounts. The restaurant''s stored snapshot (CateringRequest.request) keeps the unit prices, subtotal, discount, vatBreakdown and ruleRefs. Until the phase D flip (shared/catering.py GUEST_TOTALS_ONLY, together with NEW_SIGN_ORDER) lines[].unitPrice, subtotal and discount are also in the guest projection (old site-kit 0.7.x); never vatBreakdown or ruleRefs.'
+      description: 'The guest projection of a price (D4): amounts in öre, incl. VAT; no unit price, subtotal, discount amount or rule references. Fees are their own amounts. The restaurant''s stored snapshot (CateringRequest.request) keeps the unit prices, subtotal, discount, vatBreakdown and ruleRefs.'
       required: [lines, guests, portions, split, deliveryFee, cleaningFee, totalExVat, vat, vatRate, total, deliveryFeeManual]
       properties:
         lines:
@@ -9602,7 +9602,7 @@ components:
     CateringGuestView:
       type: object
       additionalProperties: true
-      description: 'The guest''s fields (status may be customer_signed: the guest signed, the restaurant signs next), request (CateringQuote, the guest projection), the current offer {version, lines [{name, quantity, kind}], deliveryFee, discountPercent, equipmentReturn, cleaningTrays?, cleaningFeePerTray?, cleaningFee, totalExVat, vat, vatRate, total, validUntil, invoiceDueDate? (company), deliveryDate, deliveryTime, message, terms, documentHash, sentAt}, canSign, canAccept, canPay, customerSigned, signOrder (customer_first; absent = legacy), invoiceDueDate (company), payBy (private, once binding), paymentTermsDays (company, older sites), documents [offer, signed], signedBy, signedMethod, paidWith (PaidWith). Never a unitPrice, pricePerPortion, pricePerGuest or subtotal. Until the phase D flip (shared/catering.py GUEST_TOTALS_ONLY, together with NEW_SIGN_ORDER) the old site-kit 0.7.x still gets request.lines[].unitPrice, request.subtotal, request.discount, offer.lines[].unitPrice and offer.totals (the stored totals: subtotal, discountPercent, discount, deliveryFee, cleaningFee, total, vat, vatRate, vatBreakdown).'
+      description: 'The guest''s fields (status may be customer_signed: the guest signed, the restaurant signs next), request (CateringQuote, the guest projection), the current offer {version, lines [{name, quantity, kind}], deliveryFee, discountPercent, equipmentReturn, cleaningTrays?, cleaningFeePerTray?, cleaningFee, totalExVat, vat, vatRate, total, validUntil, invoiceDueDate? (company), deliveryDate, deliveryTime, message, terms, documentHash, sentAt}, canSign, canAccept, canPay, customerSigned, signOrder (customer_first; absent = legacy), invoiceDueDate (company), payBy (private, once binding), paymentTermsDays (company, older sites), documents [offer, signed], signedBy, signedMethod, paidWith (PaidWith). Never a unitPrice, pricePerPortion, pricePerGuest, subtotal or offer.totals.'
     CateringDishInput:
       type: object
       additionalProperties: false
@@ -9662,7 +9662,7 @@ components:
             packageId: {type: string}
     CateringMenu:
       type: object
-      description: 'Guest fields only (no version, sort or sourceMenuItemId) and no prices: the guest sees only the totals of a quote (D4). Until the phase D flip (shared/catering.py GUEST_TOTALS_ONLY, together with NEW_SIGN_ORDER) pricePerPortion and pricePerGuest stay for the old site-kit 0.7.x.'
+      description: 'Guest fields only (no version, sort or sourceMenuItemId) and no prices: the guest sees only the totals of a quote (D4).'
       required: [dishes, packages]
       properties:
         dishes:

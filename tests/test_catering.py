@@ -169,6 +169,11 @@ def env(monkeypatch):
         monkeypatch.setenv(key, value)
     monkeypatch.delenv("REQUEST_GUARD_TABLE_NAME", raising=False)
     monkeypatch.delenv("BOT_CHECK_ENFORCED", raising=False)
+    # These tests drive the legacy order (restaurant first), which versions locked
+    # before the phase D flip still finish in. Customer first (the shipped
+    # NEW_SIGN_ORDER) is pinned by test_catering_v2.py's cf fixture.
+    from shared import catering_signing
+    monkeypatch.setattr(catering_signing, "NEW_SIGN_ORDER", c.RESTAURANT_FIRST)
     with mock_aws():
         shared_dynamo._resource = None
         shared_dynamo._client = None
@@ -382,7 +387,7 @@ def test_request_is_priced_on_the_server(env, monkeypatch, totals_only):
     if totals_only:
         assert "subtotal" not in priced and "discount" not in priced
         assert all("unitPrice" not in line for line in priced["lines"])
-    else:  # the old site-kit's fields until the flip
+    else:  # the rollback switch: the old site-kit's fields
         assert priced["subtotal"] == 470000 and priced["discount"] == 23500
         assert [line["unitPrice"] for line in priced["lines"]] == [14500, 12000]
     item = c.load(LOC_A, body["requestId"])
@@ -534,7 +539,7 @@ def test_guest_view_needs_the_token(env, monkeypatch, totals_only):
     assert body["offer"]["total"] > 0 and "customerPhone" not in body
     if totals_only:
         assert "totals" not in body["offer"] and "subtotal" not in body["request"]
-    else:  # the old site-kit reads offer.totals and the unit prices until the flip
+    else:  # the rollback switch: the old site-kit reads offer.totals and the unit prices
         stored = c.load_offer(rid, 1)
         assert body["offer"]["totals"] == json.loads(json.dumps(stored["totals"], default=int))
         assert [line["unitPrice"] for line in body["offer"]["lines"]] == [14000, 12000, 45000]

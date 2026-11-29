@@ -1433,6 +1433,21 @@ def offer_at_customer(item):
     return bool(item.get("sentToCustomerAt")) or not (item.get("signing") or {}).get("sendRequired")
 
 
+def guest_saw_offer(item):
+    """An earlier version reached the guest: guestOfferSent (set on every
+    send, kept through revisions and change requests) or the current
+    version is at the guest right now."""
+    return bool(item.get("guestOfferSent")) or offer_at_customer(item)
+
+
+def offer_sent_notice(item, now, version, **extra):
+    """catering_offer_sent for version; revised only when an earlier version
+    actually reached the guest (not by version number: restaurant first can
+    lock several versions before sending one)."""
+    return notice(N_OFFER_SENT, now, version=version, **({"revised": True} if guest_saw_offer(item) else {}),
+                  **extra)
+
+
 _GUEST_QUOTE = ("guests", "portions", "split", "tierName", "discountPercent", "deliveryFee", "deliveryFeeManual",
                 "distanceKm", "equipmentReturn", "cleaningTrays", "cleaningFeePerTray", "cleaningFee", "vat",
                 "vatRate", "total", "serviceIncluded", "earliestDate")
@@ -1550,7 +1565,9 @@ def guest_view(item, offer=None, location=None, settings=None):
 
 def staff_view(item):
     # staleSigningOrder: provider state with the callback token, like signing
-    view = {k: v for k, v in item.items() if k not in ("PK", "SK", "signing", "notice", "staleSigningOrder")}
+    # guestOfferSent: internal, picks the guest's "revised offer" wording
+    view = {k: v for k, v in item.items() if k not in ("PK", "SK", "signing", "notice", "staleSigningOrder",
+                                                       "guestOfferSent")}
     view.pop("signature", None)
     sig = item.get("signature") or {}
     if sig:

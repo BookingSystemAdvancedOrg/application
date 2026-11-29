@@ -62,6 +62,15 @@ PURPOSE:
     email failures are logged, never retried - a guest never gets the same
     email twice because of a failing SMS.
 
+    Catering: the owner steps go first. With REQUEST_GUARD_TABLE_NAME every
+    step has its own sent marker (<record marker>#<step>), so a retryable
+    failure on any step retries the record and the retry sends only the
+    steps that did not go out. Without the guard only a failure before
+    anything went out is retried. CATERING_OWNER_NOT_NOTIFIED (alarm) is
+    logged once per record when the owner had to be told and no owner
+    channel worked (no contact at all, or every owner step failed and the
+    record is not retried); a missing SMS number alone is no alert.
+
     The manage link is rebuilt from the booking (shared/manage_link.py) on
     the tenant's site (shared/site.py): its own domain once attached, else
     its slug address (<slug>.booqy.se); in dev without either on
@@ -610,8 +619,39 @@ def _owner_contacts(tenant_row, location):
     settings = catering.settings_of(location)
     email = settings.get("notifyEmail") or location.get("email") or tenant_row.get("replyToEmail") \
         or tenant_row.get("contactEmail")
-    phone = settings.get("notifyPhone") or location.get("phoneNumber")
-    return email, phone if sms_allowed(phone) else None
+    # The first number that can get an SMS: a foreign or landline notifyPhone
+    # falls through to the location's number instead of dropping the SMS.
+    phone = next((p for p in (settings.get("notifyPhone"), location.get("phoneNumber"))
+                  if sms_allowed(p) and sms.textable(p)), None)
+    return email, phone
+
+
+def _owner_not_notified(kind, new, tenant_id, reason):
+    """The alert term: the owner had to be told and no owner channel worked."""
+    logger.error(json.dumps({"alert": "CATERING_OWNER_NOT_NOTIFIED", "notice": kind,
+                             "requestId": new.get("requestId"), "tenantId": tenant_id, "reason": reason}))
+
+
+def _claim_step(record_marker, name):
+    """Per-step sent marker under the record's: the key when claimed (send
+    it), False when this step went out on an earlier try, None when there is
+    no guard (then a step after the first is never retried)."""
+    if not record_marker:
+        return None
+    key = f"{record_marker}#{name}"
+    try:
+        dynamo.table(os.environ["REQUEST_GUARD_TABLE_NAME"]).put_item(
+            Item={"PK": key, "ttl": int((_now() + _SENT_MARKER_TTL).timestamp())},
+            ConditionExpression="attribute_not_exists(PK)",
+        )
+        return key
+    except ClientError as exc:
+        if exc.response.get("Error", {}).get("Code") == "ConditionalCheckFailedException":
+            return False
+    except BotoCoreError:
+        pass
+    logger.error(json.dumps({"sentMarker": "step_unavailable", "step": name}))
+    return None
 
 
 def _catering(record):
@@ -641,6 +681,23 @@ def _catering(record):
     owner_email, owner_phone = _owner_contacts(tenant_row, location)
     phone = new.get("customerPhone") if sms_allowed(new.get("customerPhone")) else None
     steps = []
+    # Owner steps first: the owner has to act on these notices, so a transient
+    # failure there retries the whole record while nothing has gone out yet.
+    if owner_mail and owner_email:
+        steps.append(("owner_email", lambda: _send_email(
+            owner_email, *catering_messages.owner_email(kind, new, tenant_row, location, admin_link),
+            source=source, reply_to=[new["customerEmail"]] if new.get("customerEmail") else [], tenant_id=tenant_id,
+            location_id=location_id)))
+    elif owner_mail:
+        logger.warning(json.dumps({"ownerChannel": "owner_email", "reason": "no_contact",
+                                   "requestId": new.get("requestId"), "tenantId": tenant_id}))
+    if owner_sms and owner_phone:
+        steps.append(("owner_sms", lambda: _send_sms(
+            owner_phone, catering_messages.owner_sms(kind, new, tenant_row, location, admin_link), tenant_row, location_id, kind="catering")))
+    elif owner_sms:
+        # A landline or no phone: normal for e-mail-only owners, not an alert.
+        logger.info(json.dumps({"ownerChannel": "owner_sms", "reason": "no_contact",
+                                "requestId": new.get("requestId"), "tenantId": tenant_id}))
     if guest_mail and new.get("customerEmail"):
         steps.append(("guest_email", lambda: _send_email(
             new["customerEmail"], *catering_messages.guest_email(kind, new, tenant_row, location, guest_link),
@@ -648,29 +705,36 @@ def _catering(record):
     if guest_sms and phone:
         steps.append(("guest_sms", lambda: _send_sms(
             phone, catering_messages.guest_sms(kind, new, tenant_row, location, guest_link), tenant_row, location_id, kind="catering")))
-    if owner_mail and owner_email:
-        steps.append(("owner_email", lambda: _send_email(
-            owner_email, *catering_messages.owner_email(kind, new, tenant_row, location, admin_link),
-            source=source, reply_to=[new["customerEmail"]] if new.get("customerEmail") else [], tenant_id=tenant_id,
-            location_id=location_id)))
-    if owner_sms and owner_phone:
-        steps.append(("owner_sms", lambda: _send_sms(
-            owner_phone, catering_messages.owner_sms(kind, new, tenant_row, location, admin_link), tenant_row, location_id, kind="catering")))
-    sent = []
+    # Each step has its own sent marker (with the guard table), so a retryable
+    # failure after another step went out retries the record and the retry
+    # skips what was already sent: neither side's message is lost or doubled.
+    record_marker = _marker_key(_table_name_of(record.get("eventSourceARN")), record) \
+        if os.environ.get("REQUEST_GUARD_TABLE_NAME") else None
+    sent, done_before, unguarded = [], [], False
     for name, send in steps:
+        step = _claim_step(record_marker, name)
+        if step is False:
+            done_before.append(name)
+            continue
         try:
             send()
             sent.append(name)
+            unguarded = unguarded or step is None
         except (BotoCoreError, ClientError) as exc:
-            if not sent and _retryable(exc):
+            _release(step)
+            if _retryable(exc) and not unguarded and (step or not (sent or done_before)):
                 raise Retry from exc
             logger.error(json.dumps({"failed": name, "requestId": new.get("requestId"), "error": str(exc)}))
         except Exception:  # noqa: BLE001 - never resend what already went out
-            if not sent:
+            _release(step)
+            if not (sent or done_before):
                 raise
             logger.exception("%s failed for catering %s", name, new.get("requestId"))
+    if (owner_mail or owner_sms) and not any(n.startswith("owner_") for n in sent + done_before):
+        _owner_not_notified(kind, new, tenant_id, "send_failed" if any(
+            n.startswith("owner_") for n, _ in steps) else "no_contact")
     logger.info(json.dumps({"notice": kind, "requestId": new.get("requestId"), "tenantId": tenant_id,
-                            "sent": sent}))
+                            "sent": sent, **({"sentBefore": done_before} if done_before else {})}))
     return "sent"
 
 
@@ -818,8 +882,9 @@ def handler(event, context):
         try:
             send(record)
         except Exception as exc:  # noqa: BLE001 - Retry or a bug: nothing went out for this record
-            # Every path that raises does so before anything was sent, so the
-            # marker is given back and the redelivery can send it.
+            # Every path that raises does so before anything was sent (catering:
+            # or after steps that hold their own markers), so the marker is
+            # given back and the redelivery sends what did not go out.
             _release(marker)
             if isinstance(exc, Retry):
                 logger.warning(json.dumps({"retry": sequence}))

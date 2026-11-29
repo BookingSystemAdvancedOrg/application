@@ -361,8 +361,9 @@ def _send(event):
     now = c.now_utc()
     _check_valid_until(item.get("validUntil"), item, ctx.location, now, legacy=True)
     c.transact([
-        c.head_update(item, sets=["sentToCustomerAt = :now", "notice = :n", "updatedAt = :now"],
-                      values={":now": c.iso(now), ":n": c.notice(c.N_OFFER_SENT, now, version=version)}),
+        c.head_update(item, sets=["sentToCustomerAt = :now", "notice = :n", "updatedAt = :now",
+                                  "guestOfferSent = :gs"],
+                      values={":now": c.iso(now), ":n": c.offer_sent_notice(item, now, version), ":gs": True}),
         c.audit_put(item["requestId"], "offer_sent_to_customer", ctx.sub, now, version=version),
     ])
     logger.info(json.dumps({"catering": "offer_sent_to_customer", "requestId": item["requestId"], "version": version}))
@@ -442,11 +443,16 @@ def _version(event):
         removes.append("invoiceDueDate")
     if customer_first:
         # Lock = send: the guest hears about it now (notice catering_offer_sent) and signs first.
-        sets += ["sentToCustomerAt = :now", "notice = :n", "countersignBy = :cb"]
-        values.update({":n": c.notice(c.N_OFFER_SENT, now, version=version), ":cb": countersign})
+        sets += ["sentToCustomerAt = :now", "notice = :n", "countersignBy = :cb", "guestOfferSent = :gs"]
+        # resign: this version voids the guest's signature on the previous one.
+        resign = {"resign": True} if item["status"] == c.CUSTOMER_SIGNED else {}
+        values.update({":n": c.offer_sent_notice(item, now, version, **resign), ":cb": countersign, ":gs": True})
     else:
         # The guest hears about it once the restaurant has signed and sent it.
         removes += ["sentToCustomerAt", "countersignBy"]
+        if c.offer_at_customer(item):  # remember it: sentToCustomerAt goes now
+            sets.append("guestOfferSent = :gs")
+            values[":gs"] = True
     audits = [c.audit_put(item["requestId"], "offer_version", ctx.sub, now, version=version,
                           total=offer["totals"]["total"], documentHash=doc_hash, pdfSha256=pdf["sha256"],
                           signOrder=offer["signOrder"])]

@@ -144,10 +144,24 @@ def _guard(event, item, kind):
                          (f"catering-{kind}-ip", http.source_ip(event), *SIGN_IP_LIMIT)], c.now_utc())
 
 
+def _same_version(item, data):
+    """offerVersion is the version the guest's page shows: signing or
+    accepting a newer one they have not seen is refused. Optional, so older
+    cached site bundles that do not send it keep working."""
+    v = (data or {}).get("offerVersion")
+    if v is None:
+        return
+    if isinstance(v, bool) or not isinstance(v, int):
+        raise ValueError("offerVersion must be an integer")
+    if v != int(item.get("currentOfferVersion") or 0):
+        raise c.InvalidState("offer_changed")
+
+
 def _sign(event):
     ctx, item = _context(event)
-    http.body(event, allowed=set(), required=False)
+    data = http.body(event, allowed={"offerVersion"}, required=False) or {}
     _open_for_guest(item, "not_signable")
+    _same_version(item, data)
     _offer_still_valid(item, ctx.location, c.now_utc())
     _binding_checks(item, ctx.location, c.now_utc())
     _guard(event, item, "sign")
@@ -180,10 +194,11 @@ def _sign_status(event):
 
 def _accept(event):
     ctx, item = _context(event)
-    data = http.body(event, allowed={"name", "role", "confirmAuthority", "acceptTerms"})
+    data = http.body(event, allowed={"name", "role", "confirmAuthority", "acceptTerms", "offerVersion"})
     if not c.settings_of(ctx.location)["allowSimpleAcceptance"]:
         raise c.InvalidState("acceptance_not_allowed")
     _open_for_guest(item, "not_signable")
+    _same_version(item, data)
     if data.get("acceptTerms") is not True:
         raise ValueError("acceptTerms must be true")
     signer = {"name": c.text(data.get("name"), "name", required=True, max_length=120)}
@@ -267,8 +282,9 @@ def _change(event):
     signing.cancel((item.get("signing") or {}).get("order"))
     c.transact([
         c.head_update(item, to_status=c.CHANGE_REQUESTED, sets=[
-            "changeMessage = :m", "notice = :n", "updatedAt = :now"], removes=["signing", "restaurantSignedAt", "sentToCustomerAt"],
-            values={":m": message, ":n": c.notice(c.N_CHANGE_REQUESTED, now), ":now": c.iso(now)}),
+            "changeMessage = :m", "notice = :n", "updatedAt = :now", "guestOfferSent = :gs"],
+            removes=["signing", "restaurantSignedAt", "sentToCustomerAt"],
+            values={":m": message, ":n": c.notice(c.N_CHANGE_REQUESTED, now), ":now": c.iso(now), ":gs": True}),
         c.audit_put(item["requestId"], "change_requested", "guest", now, message=message),
     ])
     return http.respond(200, _view_of(ctx, c.load(item["locationId"], item["requestId"])))

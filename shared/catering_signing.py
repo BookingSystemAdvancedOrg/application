@@ -245,6 +245,13 @@ def begin(item, role, ip, return_url=None):
 
 def poll(item, role, ip):
     """-> {"state": "pending", "hint", "qrData"} | {"state": "failed", "hint"} | {"state": "signed"}"""
+    s = item.get("signing") or {}
+    if (s.get("signatures") or {}).get(role) \
+            and int(s.get("offerVersion") or 0) == int(item.get("currentOfferVersion") or 0):
+        # Already signed on this version, whatever the status now (customer
+        # first, the restaurant's signature moves it to signed): a late poll
+        # after the provider's callback is still a success.
+        return {"state": "signed"}
     s = _current(item)
     if (s.get("signatures") or {}).get(role):
         return {"state": "signed"}

@@ -701,6 +701,18 @@ def test_customer_first_invoice_date_must_be_after_countersign_by(cf):
     assert restaurant_countersigns(cf, rid)["status"] == "signed"
 
 
+def test_customer_first_late_restaurant_poll_after_countersign_is_signed(cf):
+    """Back from the provider's page: the admin polls once more after the
+    callback already made the request signed; that is a success, not 409."""
+    rid, token = locked(cf)
+    customer_signs(cf, rid, token)
+    restaurant_countersigns(cf, rid)
+    again = staff(cf, "POST", "/restaurant-sign/status", request_id=rid)
+    assert again["statusCode"] == 200, again["body"]
+    body = body_of(again)
+    assert body["state"] == "signed" and body["request"]["status"] == "signed"
+
+
 def test_customer_first_customer_sign_refuses_a_passed_invoice_date(cf):
     rid, token = locked(cf, **COMPANY)
     cf.res.Table("test-catering-requests").update_item(

@@ -144,24 +144,51 @@ def _set_terms(env, days):
     c.reset_cache()
 
 
-def _invoice_days(env, rid):
+def _invoice_params(env, rid):
     item = c.load(LOC_A, rid)
     env.m["lifecycle"].handler({"Records": [stream_record(item, old={**item, "status": "offer_sent"})]},
                                SimpleNamespace(invoked_function_arn="arn:fn"))
-    return next(x for x in env.stripe.calls if x["path"] == "/v1/invoices")["params"]["days_until_due"]
+    return next(x for x in env.stripe.calls if x["path"] == "/v1/invoices")["params"]
 
 
-def test_invoice_follows_the_signed_terms_not_todays_settings(env):
+def _end_of_day(day):
+    from datetime import date as date_, datetime as datetime_, time as time_
+    from zoneinfo import ZoneInfo
+    return int(datetime_.combine(date_.fromisoformat(day), time_(23, 59, 59),
+                                 tzinfo=ZoneInfo("Europe/Stockholm")).timestamp())
+
+
+def test_invoice_follows_the_signed_due_date_not_todays_settings(env):
     _set_terms(env, 10)
     rid, _ = signed(env, **COMPANY)
+    assert c.load_offer(rid, 1)["invoiceDueDate"] == "2026-10-30"  # Leverans 2026-10-20 + 10 days
     _set_terms(env, 45)
-    assert _invoice_days(env, rid) == 10
+    params = _invoice_params(env, rid)
+    assert params["due_date"] == _end_of_day("2026-10-30") and "days_until_due" not in params
 
 
-def test_zero_payment_terms_is_not_thirty_days(env):
+def test_zero_payment_terms_is_due_on_the_delivery_day(env):
     _set_terms(env, 0)
     rid, _ = signed(env, **COMPANY)
-    assert _invoice_days(env, rid) == 1
+    assert _invoice_params(env, rid)["due_date"] == _end_of_day("2026-10-20")
+
+
+def test_an_offer_without_a_due_date_falls_back_to_its_terms(env):
+    _set_terms(env, 0)
+    rid, _ = signed(env, **COMPANY)
+    env.res.Table("test-catering-history").update_item(Key=c.offer_key(rid, 1), UpdateExpression="REMOVE invoiceDueDate")
+    params = _invoice_params(env, rid)
+    assert params["days_until_due"] == 1 and "due_date" not in params  # 0 days: Stripe's minimum
+
+
+def test_a_due_date_less_than_a_day_ahead_is_due_in_one_day():
+    from shared import catering_stripe as cs
+    from datetime import datetime as datetime_, timezone as tz
+    now = datetime_(2026, 10, 20, 8, 0, tzinfo=tz.utc)
+    assert cs._due({"invoiceDueDate": "2026-10-20"}, {}, {"timezone": "Europe/Stockholm"}, now) == \
+        {"days_until_due": 1}
+    assert cs._due({"invoiceDueDate": "2026-10-22"}, {}, None, now) == {"due_date": _end_of_day("2026-10-22")}
+    assert cs._due({}, {"paymentTermsDays": 15}, None, now) == {"days_until_due": 15}
 
 
 def test_company_offer_with_zero_terms_says_invoice(env):

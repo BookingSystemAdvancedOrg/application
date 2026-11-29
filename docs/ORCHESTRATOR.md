@@ -271,7 +271,7 @@ A) BankID signing: compare two options for both-party signing and recommend one.
    Option 2: Scrive e-signing on a pay-as-you-go model.
    My starting hypothesis, which you must verify or refute:
    - Direct BankID signs a text/data payload; it does not give a sealed contract document. We would have to build PDF generation, sealing, evidence package, long-term validation data storage (signatures, OCSP), signing order, reminders, expiry, audit trail, mTLS/RP certificate rotation and a bank agreement. A lot of legal-grade plumbing for a restaurant's low catering volume.
-   - Scrive provides the document, signing order (restaurant first, then customer), BankID auth/signing for both, sealed PDF with evidence, webhooks and API, with no bank contract or certificate management. Pay-as-you-go suits low/uncertain volume.
+   - Scrive provides the document, signing order (restaurant first, then customer; changed 2026-11-29 to customer first, then restaurant: catering v2 D3, docs/orchestrator/CATERING-SIGNING-HANDOFF.md), BankID auth/signing for both, sealed PDF with evidence, webhooks and API, with no bank contract or certificate management. Pay-as-you-go suits low/uncertain volume.
    - Direct SEB is likely cheaper per signature only at high volume.
    - Default recommendation: Scrive behind a `SigningProvider` interface (create document, send to parties, webhook handling, fetch sealed PDF + evidence, status) so SEB direct can be swapped in later. One interface, one implementation; do not over-engineer.
    Check current pricing, API docs, sandbox/test environment and onboarding requirements for both. Present a short comparison table (cost model, build effort, legal evidence, lock-in, onboarding time) and a recommendation.

@@ -9,13 +9,19 @@ TRIGGER:
 PURPOSE:
     POST quote: the calculator's live price. The server is the only source
     of prices (shared/catering.py price_request): packages x guests, dishes
-    x portions, the tier discount by guests, the delivery band from the road
-    distance (shared/geo.py, Amazon Location), the cleaning fee and the VAT
-    per line, plus the earliest date the guest count allows. The site shows
-    it as an estimate; it binds only once the offer is signed.
+    x portions (or, with "split", the guest's percent of the guests:
+    split_portions), the tier discount by guests, the delivery band from
+    the road distance (shared/geo.py, Amazon Location), the cleaning fee
+    (estimated trays x the price per tray) and the VAT per line, plus the
+    earliest date the guest count allows. The site shows it as an estimate;
+    it binds only once the offer is signed. The answer is the guest
+    projection (guest_quote, D4): dishes and portions, fee lines and three
+    totals, never a per-dish price.
 
     POST requests: a guest sends a catering request from the calculator -
-    guests, packages and dishes, date (and time), pickup or delivery, private
+    guests, packages and dishes (optionally a percent split, D5), Leverans
+    (date and time, both required; a time today is at least an hour ahead),
+    pickup or delivery, private
     person or company (with the signatory: name, role, authority), contact
     details, and how equipment comes back (cleaned, or not cleaned with the
     location's cleaning fee). It is priced again exactly like the quote -
@@ -33,7 +39,11 @@ PURPOSE:
     Abuse protection: attempts per IP and per phone/e-mail
     (shared/request_guard.py) and the bot check (shared/bot_check.py); quotes per IP.
 
-    GET: the location's requests, newest first (?status= filters).
+    The stored snapshot keeps the unit prices (staff only); the 201 answer
+    is the guest projection.
+
+    GET: the location's requests, newest first (?status= filters, e.g.
+    requested,change_requested,customer_signed).
 
 ENV_VARS:
     ENVIRONMENT, TENANT_TABLE_NAME, LOCATION_TABLE_NAME, LOCATION_ID_INDEX_NAME,
@@ -65,7 +75,7 @@ _PATH = "/locations/{locationId}/catering/requests"
 _QUOTE = "/locations/{locationId}/catering/quote"
 # deliveryZone: sent by sites from before the road distance; ignored.
 _SELECTION = {"guests", "packages", "dishes", "items", "fulfilment", "deliveryAddress", "equipmentReturn",
-              "deliveryDate", "deliveryZone"}
+              "deliveryDate", "deliveryZone", "split"}
 _FIELDS = _SELECTION | {"customerType", "name", "email", "phone", "companyName", "orgNumber",
                         "invoiceReference", "deliveryTime", "notes", "language", "acceptTerms", "turnstileToken",
                         "attribution", "marketingOptIn", "marketingConsent", "signatoryName", "signatoryRole",
@@ -133,7 +143,7 @@ def _selection(data, settings, *, address_required):
     """What the quote and the request share: guests, the choice, how it
     reaches the guest. -> (guests, selection, fulfilment, address, equipment)"""
     guests = c.validate_guests(settings, data.get("guests"))
-    selection = c.validate_selection(data, guests)
+    selection = c.validate_selection(data, guests, data.get("split", False))
     fulfilment = data.get("fulfilment")
     if fulfilment not in (c.PICKUP, c.DELIVERY):
         raise ValueError("fulfilment must be pickup or delivery")
@@ -173,7 +183,8 @@ def _quote(event):
 
     priced = c.price_request(location_id, settings, c.list_tiers(location_id), ctx.location, selection, guests,
                              fulfilment, address, equipment, day, now, before_lookup)
-    return http.respond(200, {**priced, "earliestDate": c.earliest_date(settings, ctx.location, guests, now)})
+    return http.respond(200, c.guest_quote({**priced,
+                                            "earliestDate": c.earliest_date(settings, ctx.location, guests, now)}))
 
 
 def _create(event):
@@ -196,6 +207,7 @@ def _create(event):
     now = c.now_utc()
     day = data.get("deliveryDate")
     wanted_day = c.check_date(settings, ctx.location, day, now, guests)
+    c.check_time(ctx.location, wanted_day, fields["deliveryTime"], now)
 
     ip = http.source_ip(event)
     request_guard.check([("catering-ip", ip, *IP_LIMIT)], now)
@@ -227,6 +239,7 @@ def _create(event):
             "serviceIncluded": priced["serviceIncluded"],
             "deliveryDate": day,
             "request": priced,
+            **({"split": True} if priced.get("split") else {}),
             "termsAcceptedAt": c.iso(now),
             "expiresAt": c.iso(now + timedelta(hours=settings["requestExpiryHours"])),
             "createdAt": c.iso(now),
@@ -253,7 +266,7 @@ def _create(event):
                              phone=fields.get("customerPhone"), location_id=location_id, source="catering",
                              ref=request_id)
     return http.respond(201, {"requestId": request_id, "locationId": location_id, "token": token,
-                              "status": c.REQUESTED, "request": priced})
+                              "status": c.REQUESTED, "request": c.guest_quote(priced)})
 
 
 def _marketing(ctx, item, opt_in):
@@ -291,10 +304,12 @@ def _list(event):
     summary = ("requestId", "status", "customerType", "customerName", "companyName", "deliveryDate",
                "deliveryTime", "fulfilment", "createdAt", "updatedAt", "currentOfferVersion", "paid",
                "validUntil", "invoiceStatus", "equipmentReturn", "guests", "reviewedAt", "restaurantSignedAt",
-               "sentToCustomerAt")
+               "sentToCustomerAt", "customerSignedAt", "invoiceDueDate", "countersignBy")
     out = []
     for item in items:
         row = {k: item.get(k) for k in summary if item.get(k) is not None}
+        if c.customer_first(item):
+            row["signOrder"] = c.CUSTOMER_FIRST
         if c.offer_at_customer(item):  # older versions went out on the restaurant's signature
             row["sentToCustomerAt"] = item.get("sentToCustomerAt") or item["restaurantSignedAt"]
         else:
@@ -327,11 +342,11 @@ def handler(event, context):
     except bot_check.Unavailable:
         return http.error(503, "verification_unavailable")
     except c.Unavailable as exc:
-        return http.error(409, exc.code)
+        return c.state_error(409, exc)
     except c.InvalidState as exc:
-        return http.error(409, exc.code)
+        return c.state_error(409, exc)
     except ValueError as exc:
-        return http.error(400, str(exc))
+        return c.bad_request(exc)
     except (BotoCoreError, ClientError, c.LinkKeyUnavailable):
         logger.exception("catering service unavailable")
         return http.error(503, "catering service unavailable")

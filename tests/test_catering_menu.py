@@ -86,7 +86,9 @@ def test_packages_reference_dishes(env):
     assert call(env, "DELETE", "/packages/{packageId}", params={"packageId": package["packageId"]})["statusCode"] == 204
 
 
-def test_public_menu_shows_only_what_a_guest_may_order(env):
+@pytest.mark.parametrize("totals_only", [False, True])
+def test_public_menu_shows_only_what_a_guest_may_order(env, monkeypatch, totals_only):
+    monkeypatch.setattr(c, "GUEST_TOTALS_ONLY", totals_only)
     on, off = dish(env, sort=2), dish(env, name="Gammal", active=False)
     late = dish(env, name="Ägg", sort=1)
     call(env, "POST", "/packages", {"name": "Bra", "pricePerGuest": 200, "dishIds": [on["dishId"]]})
@@ -95,8 +97,15 @@ def test_public_menu_shows_only_what_a_guest_may_order(env):
     public = body_of(call(env, "GET", "", public=True))
     assert [d["dishId"] for d in public["dishes"]] == [late["dishId"], on["dishId"]]
     assert [p["name"] for p in public["packages"]] == ["Bra"]
-    assert set(public["dishes"][0]) == {"dishId", "name", "description", "pricePerPortion", "allergens", "dietary"}
-    assert set(public["packages"][0]) == {"packageId", "name", "description", "pricePerGuest", "dishIds"}
+    # D4: no prices for the guest (the quote gives the totals); until the flip the old site-kit's prices stay
+    prices = set() if totals_only else {"pricePerPortion"}
+    assert set(public["dishes"][0]) == {"dishId", "name", "description", "allergens", "dietary", *prices}
+    assert set(public["packages"][0]) == {"packageId", "name", "description", "dishIds",
+                                          *({"pricePerGuest"} if prices else ())}
+    if not totals_only:  # as dev served it
+        assert public == c.list_catering_menu(LOC_A, active_only=True)
+    staff_dishes = body_of(call(env, "GET", "/dishes"))["dishes"]
+    assert all("pricePerPortion" in d for d in staff_dishes)
     assert len(body_of(call(env, "GET", "/packages"))["packages"]) == 3
 
 

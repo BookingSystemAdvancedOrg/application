@@ -96,8 +96,8 @@ _GUEST_ROWS = (("booking", "RESERVATION_TABLE_NAME", "RESERVATION#", "bookings")
                ("order", "ORDER_TABLE_NAME", "ORDER#", "orders"),
                ("catering", "CATERING_TABLE_NAME", "REQUEST#", "cateringRequests"),
                ("card", "ORDER_TABLE_NAME", "CARD#", "cardPayments"))
-_CATERING_IN_PROGRESS = (catering.REQUESTED, catering.OFFER_SENT, catering.CHANGE_REQUESTED, catering.SIGNED,
-                         catering.CONFIRMED)
+_CATERING_IN_PROGRESS = (catering.REQUESTED, catering.OFFER_SENT, catering.CUSTOMER_SIGNED,
+                         catering.CHANGE_REQUESTED, catering.SIGNED, catering.CONFIRMED)
 _ORDER_IN_PROGRESS = (orders.PENDING_PAYMENT, *orders.OPEN_STATUSES)
 
 
@@ -226,11 +226,27 @@ def _export_view(item):
 _GUEST_EVENT_FIELDS = ("action", "at", "ip", "method", "version", "pdfSha256")
 
 
+_CATERING_PRICE_FIELDS = (*catering.PRICE_FIELDS, "discount")  # D4: the guest sees totals only
+_CATERING_INTERNAL = ("draft",)  # the restaurant's unsent working copy is not the guest's data
+
+
+def _no_prices(value):
+    """The export goes to the guest: no per-dish price, subtotal or discount amount anywhere (D4)."""
+    if isinstance(value, dict):
+        return {k: _no_prices(v) for k, v in value.items() if k not in _CATERING_PRICE_FIELDS}
+    if isinstance(value, list):
+        return [_no_prices(v) for v in value]
+    return value
+
+
 def _catering_export(item):
     """A catering request as staff see it (signature: name, masked personal
-    number, signedAt; no provider state or evidence keys) plus the guest's own
-    events from the history (signing with IP and method)."""
-    view = _export_view(catering.staff_view(item))
+    number, signedAt; no provider state or evidence keys), without per-dish
+    prices (D4: the restaurant hands the export to the guest) and without the
+    unsent draft, plus the guest's own events from the history (signing with
+    IP and method)."""
+    view = _no_prices({k: v for k, v in _export_view(catering.staff_view(item)).items()
+                       if k not in _CATERING_INTERNAL})
     request_id = item.get("requestId")
     if request_id and os.environ.get("CATERING_REQUEST_HISTORY_TABLE_NAME"):
         view["events"] = [{k: _plain(e[k]) for k in _GUEST_EVENT_FIELDS if e.get(k) is not None}

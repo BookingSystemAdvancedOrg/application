@@ -3,8 +3,11 @@ docs/orchestrator/CATERING-SIGNING-HANDOFF.md, "If the choice is Scrive").
 
 One Scrive document per offer version. The offer PDF is uploaded as is
 (its SHA-256 is what both parties sign), with three parties: the API user
-(the author, a viewer that never signs), the restaurant (sign_order 1) and
-the customer (sign_order 2). Both sign with Swedish BankID (se_bankid) on
+(the author, a viewer that never signs) and the two signing parties in the
+order shared/signing.py lists them: customer-first versions the customer
+(sign_order 1) and then the restaurant (sign_order 2), legacy versions the
+other way round. The document stays open until the last party's deadline
+(offer["signingCloses"]: countersignBy for customer first, else validUntil). Both sign with Swedish BankID (se_bankid) on
 Scrive's own signing page: delivery_method "api" gives each signatory a
 private link (api_delivery_url), which start() reads again from Scrive
 every time and never stores. Scrive sends no e-mails of its own; Booqy
@@ -198,7 +201,7 @@ def create_order(config, order, offer, pdf_bytes, parties):
     try:
         signatories = [_signatory(p, n, _sign_method(config)) for n, p in enumerate(parties, start=1)]
         update = {"title": title, "lang": "sv", "timezone": "Europe/Stockholm",
-                  "days_to_sign": _days_to_sign(offer.get("validUntil")),
+                  "days_to_sign": _days_to_sign(offer.get("signingCloses") or offer.get("validUntil")),
                   "days_to_remind": None, "api_callback_url": order.get("callbackUrl"),
                   "display_options": {"show_reject_option": False, "allow_reject_reason": False,
                                       "show_pdf_download": True},

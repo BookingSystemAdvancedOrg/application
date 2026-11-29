@@ -48,18 +48,34 @@ def set_settings(env, **changes):  # noqa: F811
     tenant.reset_caches()
 
 
-def test_quote_packages_times_guests_tier_band_and_vat(menu):
+@pytest.mark.parametrize("totals_only", [False, True])
+def test_quote_packages_times_guests_tier_band_and_vat(menu, monkeypatch, totals_only):
+    monkeypatch.setattr(c, "GUEST_TOTALS_ONLY", totals_only)
     body = body_of(quote(menu, dishes=[{"dishId": DISH_ID, "quantity": 10}]))
     # 40 x 245.50 + 10 x 85 = 10 670 kr; 40 guests -> Nivå 1 (5 %) = 533.50 kr; 10 km -> first band 395 kr
-    assert [(l["kind"], l["quantity"], l["unitPrice"], l["vatRate"]) for l in body["lines"]] == \
-        [("package", 40, 24550, 12), ("dish", 10, 8500, 12)]
-    assert body["subtotal"] == 1067000 and body["discount"] == 53350 and body["deliveryFee"] == 39500
+    assert [(l["kind"], l["quantity"]) for l in body["lines"]] == [("package", 40), ("dish", 10)]
+    assert all("vatRate" not in l for l in body["lines"]) and "ruleRefs" not in body
+    if totals_only:  # D4: the guest sees dishes and portions, the fees and three totals, never a unit price
+        assert all("unitPrice" not in l for l in body["lines"])
+        assert "subtotal" not in body and "discount" not in body
+    else:  # until the flip: what the old site-kit reads, the values dev served
+        assert [l["unitPrice"] for l in body["lines"]] == [24550, 8500]
+        assert body["subtotal"] == 1067000 and body["discount"] == 53350
+    assert body["discountPercent"] == 5 and body["deliveryFee"] == 39500 and body["tierName"] == "Nivå 1"
     assert body["total"] == 1067000 - 53350 + 39500 and body["vatRate"] == 12
-    assert body["vatBreakdown"] == [{"rate": 12, "gross": body["total"], "net": body["total"] - body["vat"],
-                                     "vat": body["vat"]}]
+    assert body["vat"] == c.vat_of(body["total"]) and body["totalExVat"] == body["total"] - body["vat"]
     assert body["distanceKm"] == 10.0 and body["deliveryFeeManual"] is False
-    assert body["ruleRefs"]["deliveryBand"] == {"upToKm": 25, "price": 395} and body["ruleRefs"]["tierId"] == "1" * 32
-    assert body["earliestDate"] == "2026-10-06" and body["guests"] == 40
+    assert body["earliestDate"] == "2026-10-06" and body["guests"] == 40 and body["split"] is False
+    # staff side: the stored snapshot keeps the rules and prices
+    rid = body_of(create(menu, items=None, packages=[{"packageId": PACKAGE_ID}],
+                         dishes=[{"dishId": DISH_ID, "quantity": 10}], guests=40))["requestId"]
+    stored = c.load(LOC_A, rid)["request"]
+    assert [(l["unitPrice"], l["vatRate"]) for l in stored["lines"]] == [(24550, 12), (8500, 12)]
+    assert stored["subtotal"] == 1067000 and stored["discount"] == 53350
+    assert stored["vatBreakdown"] == [{"rate": 12, "gross": stored["total"], "net": stored["total"] - stored["vat"],
+                                       "vat": stored["vat"]}]
+    assert stored["ruleRefs"]["deliveryBand"] == {"upToKm": 25, "price": 395}
+    assert stored["ruleRefs"]["tierId"] == "1" * 32
 
 
 def test_quote_beyond_the_first_band_and_outside_the_area(menu):
@@ -89,7 +105,7 @@ def test_request_with_manual_fee_is_still_accepted(menu):
 def test_food_without_service_takes_the_reduced_rate(menu):
     set_settings(menu, defaultServiceIncluded=False)
     body = body_of(quote(menu, deliveryDate="2026-10-20"))
-    assert body["vatRate"] == 6 and body["lines"][0]["vatRate"] == 6 and body["ruleRefs"]["vat"] == "food"
+    assert body["vatRate"] == 6 and body["serviceIncluded"] is False
     assert body["vat"] == c.vat_of(body["total"], 6)
     assert body_of(quote(menu, deliveryDate="2028-01-10"))["vatRate"] == 12
     assert c.vat_rate_for(True, __import__("datetime").date(2026, 10, 20)) == 12
@@ -215,7 +231,7 @@ def test_legacy_menu_item_follows_its_schedule(env):  # noqa: F811
 def test_tier_follows_what_is_ordered_not_only_the_guest_count(menu):
     # 100 guests but 20 portions: no tier (tiers start at 30)
     body = body_of(quote(menu, guests=100, packages=None, dishes=[{"dishId": DISH_ID, "quantity": 20}]))
-    assert body["discount"] == 0 and body["ruleRefs"]["tierGuests"] == 20
+    assert body["discountPercent"] == 0 and body["total"] == 20 * 8500 + 39500
     too_many = quote(menu, guests=40, packages=[{"packageId": PACKAGE_ID, "quantity": 41}])
     assert body_of(too_many) == err("Buffé Roma is for at most 40 guests")
 

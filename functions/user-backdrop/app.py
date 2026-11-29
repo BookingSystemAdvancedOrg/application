@@ -14,7 +14,7 @@ TRIGGER:
 
 PURPOSE:
     The signed-in user's personal background image library in Booqy Admin
-    (the selected image is shown blurred behind the glass UI on every
+    (the selected image is shown sharp behind the liquid glass UI on every
     device), at most MAX_ITEMS images per user.
 
     Upload: the browser asks for a presigned POST (exact key

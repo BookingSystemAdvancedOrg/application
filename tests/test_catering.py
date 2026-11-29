@@ -808,7 +808,7 @@ def test_owner_gets_sms_and_email_and_guest_a_confirmation(env, notify):
     rid = body_of(create(env))["requestId"]
     item = c.load(LOC_A, rid)
     assert module.handler({"Records": [stream_record(item, old={})]}, None) == {"batchItemFailures": []}
-    guest_mail, owner_mail = ses.calls
+    owner_mail, guest_mail = ses.calls  # owner first: a transient owner failure retries the record
     assert guest_mail["Destination"] == {"ToAddresses": ["anna@example.se"]}
     assert f"/catering/{LOC_A}/{rid}?restaurang=roma#t=" in guest_mail["Message"]["Body"]["Text"]["Data"]
     assert owner_mail["Destination"] == {"ToAddresses": ["agare@roma.se"]}

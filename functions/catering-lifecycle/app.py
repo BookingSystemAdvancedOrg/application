@@ -45,6 +45,9 @@ PURPOSE:
         countersign-reminder-<id>  customer_signed + ownerReminderHours (not
                              after countersignBy): the restaurant has not
                              signed -> owner e-mail + SMS
+        countersign-lastday-<id>  customer_signed: 10:00 local time on
+                             countersignBy, the restaurant has still not
+                             signed -> owner e-mail + SMS (lastDay)
         day-before-<id>      confirmed: 10:00 local time the day before the
                              delivery, if dayBeforeReminder -> guest e-mail
       A reminder time already passed is skipped. Leaving the state deletes it.
@@ -78,9 +81,10 @@ logger.setLevel(logging.INFO)
 _clients = {}
 EXPIRABLE = {"request": (c.REQUESTED,), "offer": (c.OFFER_SENT, c.CUSTOMER_SIGNED, c.CHANGE_REQUESTED, c.SIGNED)}
 REMINDERS = {"owner": "owner-reminder", "sign": "sign-reminder", "day": "day-before",
-             "countersign": "countersign-reminder"}
+             "countersign": "countersign-reminder", "countersign_last": "countersign-lastday"}
 _NOTICE = {"owner": c.N_OWNER_REMINDER, "sign": c.N_SIGN_REMINDER, "day": c.N_DAY_BEFORE,
-           "countersign": c.N_COUNTERSIGN_REMINDER}
+           "countersign": c.N_COUNTERSIGN_REMINDER, "countersign_last": c.N_COUNTERSIGN_REMINDER}
+_NOTICE_EXTRA = {"countersign_last": {"lastDay": True}}
 _LEAVES_OFFER = (c.CONFIRMED, c.DECLINED, c.REJECTED, c.CANCELLED, c.EXPIRED)
 
 
@@ -255,14 +259,16 @@ def _remind(payload):
     applies = {"owner": item["status"] == c.REQUESTED,
                "sign": item["status"] == c.OFFER_SENT and c.offer_at_customer(item) and not customer_signed,
                "day": item["status"] == c.CONFIRMED,
-               "countersign": item["status"] == c.CUSTOMER_SIGNED}[kind]
+               "countersign": item["status"] == c.CUSTOMER_SIGNED,
+               "countersign_last": item["status"] == c.CUSTOMER_SIGNED}[kind]
     if not applies:
         return "moved_on"
     now = c.now_utc()
     try:
         c.transact([
             c.head_update(item, sets=["notice = :n", "updatedAt = :now"],
-                          values={":n": c.notice(_NOTICE[kind], now), ":now": c.iso(now)}),
+                          values={":n": c.notice(_NOTICE[kind], now, **_NOTICE_EXTRA.get(kind, {})),
+                                  ":now": c.iso(now)}),
             c.audit_put(item["requestId"], f"reminder_{kind}", "system", now),
         ])
     except c.InvalidState:
@@ -303,11 +309,16 @@ def _reminders(new, old, function_arn):
         hours = c.settings_of(location)["ownerReminderHours"]
         at = c.parse_iso(new["customerSignedAt"]) + timedelta(hours=hours)
         deadline = new.get("countersignBy") or new.get("validUntil")
-        if hours and (not deadline or at < _end_of_day(deadline, location.get("timezone"))):
+        last_day = _local(date.fromisoformat(deadline), 10, location.get("timezone")) if deadline else None
+        # The last-day reminder covers a regular one that would fire on or after it.
+        if hours and (not last_day or at < last_day):
             if _remind_at("countersign", new, at, function_arn):
                 done.append("countersign")
+        if last_day and _remind_at("countersign_last", new, last_day, function_arn):
+            done.append("countersign_last")
     if before == c.CUSTOMER_SIGNED and status != c.CUSTOMER_SIGNED:
         _delete(f"{REMINDERS['countersign']}-{request_id}")
+        _delete(f"{REMINDERS['countersign_last']}-{request_id}")
     if status == c.CONFIRMED and before != c.CONFIRMED and new.get("deliveryDate"):
         _, location = _context(new)
         if c.settings_of(location)["dayBeforeReminder"]:

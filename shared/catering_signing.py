@@ -349,8 +349,8 @@ def record(item, role, signer, evidence, ip, order, provider_seal=True):
         if role == RESTAURANT:
             sets.append("restaurantSignedAt = :now")
             if not cf and not s.get("sendRequired"):  # locked before the send step: goes out on the signature
-                sets.append("notice = :n")
-                values[":n"] = c.notice(c.N_OFFER_SENT, now, version=version)
+                sets += ["notice = :n", "guestOfferSent = :gs"]
+                values.update({":n": c.offer_sent_notice(item, now, version), ":gs": True})
             action = "signed_restaurant"
         else:
             # Customer first: the customer has signed; the restaurant signs next.

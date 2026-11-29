@@ -496,11 +496,18 @@ when staff move a booking to another time. At 13:32 the first bookable
 start is 14:30. Exceptions, all staff-only and all still on the
 half-hour grid:
 
-- a walk-in (the guest is there) may take a slot inside the lead time or
-  one that is already running - when it is created and when it is moved
-  (`?walkIn=true` on GET availability lists those times). A walk-in is
-  always booked for today in the location's timezone and is never moved
-  to another day;
+- a walk-in (the guest is there) is created for the one drop-in slot only:
+  the first half-hour start at least 30 minutes from now (00:38 -> 01:30),
+  on tables free from now until that slot ends. `?walkIn=true` on GET
+  availability returns exactly that slot (none when that start is closed
+  or past last seating - it never jumps to a later opening) and POST
+  manual with `source: walk_in` accepts only it (`409 table_taken`
+  otherwise); both use `walk_in_context` in shared/availability.py.
+  `?walkIn=running` is the older list (running and imminent slots) for the
+  waitlist table picker and for moving a seated walk-in. A
+  walk-in is always booked for today in the location's timezone and is
+  never moved to another day; moving an existing walk-in may still take a
+  running or imminent time;
 - editing a booking that keeps its own date and time (new tables, more
   guests) works right up to and during the visit, even when that time
   predates the grid (a booking made under an older schedule).

@@ -154,14 +154,19 @@ def _requested_date(event):
 
 
 def _walk_in(event):
-    """?walkIn=true - the staff walk-in list: also the running slot and the
-    ones inside the lead time (free tables only - nothing about guests)."""
+    """?walkIn=true - the staff drop-in view: one slot, the first half hour at
+    least 30 minutes from now (free tables only - nothing about guests).
+    ?walkIn=running keeps the older staff list for the waitlist and for moving
+    a seated walk-in: it also has the running slot and the ones inside the
+    lead time. Returns False, "dropIn" or "running"."""
     value = (event.get("queryStringParameters") or {}).get("walkIn")
     if value is None:
         return False
+    if value == "running":
+        return "running"
     if value not in ("true", "1"):
-        raise ValueError("walkIn must be true")
-    return True
+        raise ValueError("walkIn must be true or running")
+    return "dropIn"
 
 
 def _party_size(event):
@@ -185,7 +190,7 @@ def _request_details(event):
     if walk_in and party_size is not None:
         raise ValueError("walkIn and partySize can't be combined")
     if walk_in:
-        details["walkIn"] = True
+        details["walkIn"] = walk_in
     if party_size is not None:
         details["partySize"] = party_size
     return details
@@ -213,7 +218,13 @@ def _handle_availability(details):
         )
 
     now = _utc_now()
-    if details.get("walkIn"):
+    if details.get("walkIn") == "dropIn":
+        # The drop-in view: one slot (the first half hour at least 30 minutes
+        # from now) with the tables free from now until its end.
+        walk_in = engine.walk_in_context(
+            details["locationId"], details["date"], now, location=location)
+        return _availability_from_occupancy(walk_in)
+    if details.get("walkIn") == "running":
         slots = engine.candidate_slots(details, location, now, include_started=True)
     else:
         slots = _candidate_slots(details, location, now)

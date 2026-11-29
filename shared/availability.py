@@ -1234,6 +1234,13 @@ def _validate_occupancy(item, location_id, requested_date):
             _parse_utc_timestamp(item.get("createdAt"))
         else:
             raise ValueError
+
+        seated = item.get("seatedFrom")
+        if seated is not None:
+            seated = int(_canonical_number(seated, positive=False, integer=True))
+            if not 0 <= seated < details["startMinute"]:
+                raise ValueError
+            details = {**details, "startMinute": seated}
     except (ArithmeticError, TypeError, ValueError):
         raise _AvailabilityConflict(
             "slot occupancy record is inconsistent"
@@ -1243,6 +1250,13 @@ def _validate_occupancy(item, location_id, requested_date):
 
 def _intervals_overlap(first_start, first_end, second_start, second_end):
     return first_start < second_end and second_start < first_end
+
+
+def _occupied_from(slot):
+    """First minute a table must be free from for this slot: the slot's start,
+    or (the drop-in slot, see walk_in_context) the minute the guest sits
+    down."""
+    return slot.get("occupiedFrom", slot["startMinute"])
 
 
 def _why_unavailable(slot_tables, offered, occupied_how, party_size, rules):
@@ -1317,7 +1331,7 @@ def _public_availability(context, occupancies, *, party_size=None):
                 manual
                 for start_minute, end_minute, manual in intervals
                 if _intervals_overlap(
-                    slot["startMinute"],
+                    _occupied_from(slot),
                     slot["endMinute"],
                     start_minute,
                     end_minute,
@@ -1436,6 +1450,57 @@ def day_context(location_id, requested_date, now, *, include_started=False, keep
     }
 
 
+WALK_IN_TODAY_ERROR = "a walk-in is booked for today"
+
+
+def walk_in_context(location_id, requested_date, now, *, location=None):
+    """The drop-in view of today, or None when the location doesn't exist.
+
+    A drop-in has one slot: the first start on the half-hour grid that is at
+    least LEAD_TIME from now, on today's local date (now 00:38 -> 01:30, now
+    12:30 -> 13:00). If that exact start is not a bookable slot (closed, past
+    last seating, after 23:30, a DST gap) there is no drop-in slot at all: it
+    never jumps ahead to a later opening. The slot carries
+    ``occupiedFrom`` = the local minute now: the guest sits down now, so a
+    table is free only when nothing (booking or hold) overlaps
+    [now, slot end) - free_tables and the public response both honour it, so
+    GET availability?walkIn=true and the staff POST can never disagree.
+    Raises ValueError for another date than today (local), the same
+    AvailabilityConflict / AvailabilityServiceFailure as day_context."""
+    if location is None:
+        location = _read_location(location_id)
+    if location is None:
+        return None
+    now = now.astimezone(timezone.utc)
+    zone = location["timezone"]
+    local_now = now.astimezone(zone)
+    if requested_date != local_now.date().isoformat():
+        raise ValueError(WALK_IN_TODAY_ERROR)
+    target = (now + LEAD_TIME).astimezone(zone)
+    seconds = target.hour * 3600 + target.minute * 60 + target.second + target.microsecond / 1e6
+    step = SLOT_STEP_MINUTES * 60
+    grid_minute = int(-(-seconds // step) * SLOT_STEP_MINUTES)
+    slots = []
+    if target.date() == local_now.date() and grid_minute < 24 * 60:
+        slots = [
+            {**slot, "occupiedFrom": local_now.hour * 60 + local_now.minute}
+            for slot in _candidate_slots({"date": requested_date}, location, now)
+            if slot["startMinute"] == grid_minute
+        ]
+    if slots:
+        slots, active_tables = _layout_slots(location_id, slots, now)
+    else:
+        active_tables = []
+    return {
+        "locationId": location_id,
+        "date": requested_date,
+        "timezone": location["timezoneName"],
+        "slots": slots,
+        "tables": active_tables,
+        **location_rules(location, requested_date),
+    }
+
+
 def read_location(location_id):
     """The validated location (hours, rules, time zone) or None."""
     return _read_location(location_id)
@@ -1492,7 +1557,7 @@ def free_tables(context, occupancies, *, ignore_reservation_id=None):
         free = {}
         for t in slot["tables"]:
             if not any(
-                _intervals_overlap(slot["startMinute"], slot["endMinute"], s, e)
+                _intervals_overlap(_occupied_from(slot), slot["endMinute"], s, e)
                 for s, e in occupied[t["tableId"]]
             ):
                 free[t["tableId"]] = int(t["seats"])

@@ -2626,9 +2626,9 @@ def test_exactly_thirty_minutes_ahead_is_bookable(app_and_tables, monkeypatch):
     assert captured["slots"][0]["startTime"] == "14:00"
 
 
-def test_walk_in_list_includes_running_and_imminent_slots(app_and_tables, monkeypatch):
-    # 13:32 local: walk-ins may take the running 12:00-13:30 starts (11:30
-    # ended at 13:30) and 14:00 too - the guest is already there.
+def test_walk_in_view_is_the_single_first_slot_at_least_thirty_minutes_away(app_and_tables, monkeypatch):
+    # 13:32 local: 14:02 is the earliest, so 14:30 is the only drop-in slot
+    # (nothing running, nothing later).
     app, tables = app_and_tables
     put_stage_two_records(tables)
     monkeypatch.setattr(app, "_utc_now", lambda: datetime(2026, 9, 8, 11, 32, tzinfo=timezone.utc))
@@ -2637,9 +2637,73 @@ def test_walk_in_list_includes_running_and_imminent_slots(app_and_tables, monkey
     response = app.handler(make_event(query={"date": "2026-09-08", "walkIn": "true"}), None)
 
     assert response["statusCode"] == 200
+    assert [s["startTime"] for s in captured["slots"]] == ["14:30"]
+    assert captured["slots"][0]["occupiedFrom"] == 13 * 60 + 32
+
+
+def test_walk_in_view_exact_half_hour_takes_the_next_half_hour(app_and_tables, monkeypatch):
+    # 13:30 local: +30 = 14:00 exactly, which is on the grid.
+    app, tables = app_and_tables
+    put_stage_two_records(tables)
+    monkeypatch.setattr(app, "_utc_now", lambda: datetime(2026, 9, 8, 11, 30, tzinfo=timezone.utc))
+    captured = successful_occupancy_boundary(app, monkeypatch)
+
+    app.handler(make_event(query={"date": "2026-09-08", "walkIn": "true"}), None)
+
+    assert [s["startTime"] for s in captured["slots"]] == ["14:00"]
+
+
+def test_walk_in_view_has_no_slot_when_that_exact_start_is_not_bookable(app_and_tables, monkeypatch):
+    # 23:10 local: 23:40 -> 00:00 next day: not today, no drop-in slot, and no
+    # jump ahead to tomorrow's opening.
+    app, tables = app_and_tables
+    put_stage_two_records(tables)
+    monkeypatch.setattr(app, "_utc_now", lambda: datetime(2026, 9, 8, 21, 10, tzinfo=timezone.utc))
+    captured = successful_occupancy_boundary(app, monkeypatch)
+
+    response = app.handler(make_event(query={"date": "2026-09-08", "walkIn": "true"}), None)
+
+    assert response["statusCode"] == 200
+    assert captured["slots"] == []
+
+
+def test_walk_in_view_has_no_slot_before_opening(app_and_tables, monkeypatch):
+    # 03:00 local, the restaurant opens later: the 03:30 start is not a slot.
+    app, tables = app_and_tables
+    put_stage_two_records(tables)
+    monkeypatch.setattr(app, "_utc_now", lambda: datetime(2026, 9, 8, 1, 0, tzinfo=timezone.utc))
+    captured = successful_occupancy_boundary(app, monkeypatch)
+
+    app.handler(make_event(query={"date": "2026-09-08", "walkIn": "true"}), None)
+
+    assert captured["slots"] == []
+
+
+def test_walk_in_view_is_for_today_only(app_and_tables, monkeypatch):
+    app, tables = app_and_tables
+    put_stage_two_records(tables)
+    monkeypatch.setattr(app, "_utc_now", lambda: datetime(2026, 9, 8, 11, 32, tzinfo=timezone.utc))
+
+    response = app.handler(make_event(query={"date": "2026-09-09", "walkIn": "true"}), None)
+
+    assert_response(response, 400, err("a walk-in is booked for today"))
+
+
+def test_walk_in_running_keeps_the_running_and_imminent_slots(app_and_tables, monkeypatch):
+    # ?walkIn=running is the older list for the waitlist and for moving a
+    # seated walk-in: 13:32 local lists the running 12:00-13:30 starts too.
+    app, tables = app_and_tables
+    put_stage_two_records(tables)
+    monkeypatch.setattr(app, "_utc_now", lambda: datetime(2026, 9, 8, 11, 32, tzinfo=timezone.utc))
+    captured = successful_occupancy_boundary(app, monkeypatch)
+
+    response = app.handler(make_event(query={"date": "2026-09-08", "walkIn": "running"}), None)
+
+    assert response["statusCode"] == 200
     assert [s["startTime"] for s in captured["slots"]][:6] == [
         "12:00", "12:30", "13:00", "13:30", "14:00", "14:30",
     ]
+    assert "occupiedFrom" not in captured["slots"][0]
 
 
 def test_walk_in_flag_must_be_true(app_and_tables):

@@ -1145,8 +1145,19 @@ paths:
         longer). An existing booking keeps its own time. Past dates are
         rejected; a slot must start at least 30 minutes after the request time
         (at 13:32 the first start is 14:30). `walkIn=true` (the staff drop-in
-        list) also returns slots inside those 30 minutes and ones that have
-        started but not ended.
+        view, today only) has at most ONE slot: the first half-hour start at
+        least 30 minutes from now on today's local date (at 00:38 it is
+        01:30, at 12:30 exactly it is 13:00). If that exact start is not a
+        bookable slot (closed, past last seating, after 23:30) `slots` is
+        empty: it never jumps to a later opening. Its `tables` are those free
+        from now until the slot's end (a booking or hold still running now or
+        starting before the slot end makes a table not free). Another date than
+        today returns `400` with `a walk-in is booked for today`. Booking it
+        (`POST .../reservations/manual`, `source: walk_in`) must use that
+        slot's `startTime` and free tables, else `409 table_taken`.
+        `walkIn=running` is the older staff list the waitlist and the editor
+        of a seated walk-in use: also the running slot and the ones inside
+        the lead time, free tables from each slot's start.
 
         `partySize=N` is the online guest view: each slot lists `options`,
         the tables and restaurant-defined table combinations that party may
@@ -1181,10 +1192,10 @@ paths:
         - name: walkIn
           in: query
           required: false
-          description: Staff drop-in list - include running slots and ones starting within 30 minutes.
+          description: Staff drop-in view (today only) - the one first half-hour slot at least 30 minutes from now, with the tables free from now until its end. `running` is the older list (also the running slot) for the waitlist and for moving a seated walk-in.
           schema:
             type: string
-            enum: ['true', '1']
+            enum: ['true', '1', running]
         - name: partySize
           in: query
           required: false
@@ -3850,8 +3861,13 @@ paths:
         hidden caller ID without one). Starts are on the clock's half hours;
         a phone booking starts at least 30 minutes from now. A walk-in
         (`source: walk_in`) is booked for today only (the location's
-        timezone) and may take a slot starting within 30 minutes or one that
-        is already running.
+        timezone; else 400 `a walk-in is booked for today`) and only for the
+        current drop-in slot: the first half-hour start at least 30 minutes
+        from now, as `GET availability?walkIn=true` lists it, on tables free
+        from now until its end. Any other `startTime`, no drop-in slot, or a
+        table no longer free returns `409 table_taken` (refetch the drop-in
+        slot). The booking holds the tables like any other, so online guests
+        cannot book them over it.
 
         Card guarantee by phone (`guarantee`, see ManualReservationRequest):
         with `sms` Booqy texts the card link itself while the staff are on

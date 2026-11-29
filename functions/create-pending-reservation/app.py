@@ -389,12 +389,19 @@ def _checked_slot(ctx, location_id, now, *, staff, source, date_str, start_time,
     # and the transaction below fails instead of double-booking.
     versions = r.read_lock_versions(location_id, date_str, table_ids)
     walk_in = staff and source == "walk_in"
-    context = availability.day_context(location_id, date_str, now, include_started=walk_in)
+    if walk_in:
+        # A drop-in is a guest standing in the restaurant: today only (else
+        # ValueError), and only the one slot GET availability?walkIn=true
+        # offers (shared/availability.py walk_in_context).
+        context = availability.walk_in_context(location_id, date_str, now)
+    else:
+        context = availability.day_context(location_id, date_str, now)
     if context is None:
         raise tenant.TenantError(404, "not found")
-    if walk_in and date_str != now.astimezone(ZoneInfo(context["timezone"])).date().isoformat():
-        # A walk-in is a guest standing in the restaurant: today only.
-        raise ValueError("a walk-in is booked for today")
+    if walk_in and not any(s["startTime"] == start_time for s in context["slots"]):
+        # The drop-in time moved on (or there is none): same answer as a table
+        # someone else took, so the admin refetches the drop-in slot.
+        raise r.Conflict("table_taken")
     if not staff and (context["day"] or {}).get("kind") == "no_online":
         raise ValueError("online booking is closed for this date")
     occupancies = availability.query_occupancies(location_id, date_str) if context["slots"] else []
@@ -677,7 +684,10 @@ def _book(ctx, location_id, now, *, staff, date_str, start_time, table_ids,
         r.transact(
             r.lock_updates(location_id, date_str, versions)
             + r.hold_items(location_id, date_str, slot["startTime"], slot["endTime"],
-                           table_ids, reservation_id, ends_at, now=now)
+                           table_ids, reservation_id, ends_at, now=now,
+                           # A drop-in sits down now, before the slot starts:
+                           # the rows say so, so no other path double-seats it.
+                           seated_from=slot.get("occupiedFrom") if source == "walk_in" else None)
             + [
                 {"Put": {"TableName": r.reservation_table(), "Item": r.serialize(item),
                          "ConditionExpression": "attribute_not_exists(PK)"}},

@@ -280,11 +280,12 @@ def test_guest_responses_have_no_unit_prices(cf, totals_only):
     assert staff_view["offers"][0]["lines"][0]["unitPrice"] == 14000 and staff_view["request"]["subtotal"]
 
 
-def test_phase_d_is_on_customer_first_and_totals_only():
-    """Phase D (2026-11-29): new versions are locked customer first and guests
-    read totals only, flipped together in one commit."""
-    assert sign.NEW_SIGN_ORDER == c.CUSTOMER_FIRST and sign.new_versions_customer_first()
-    assert c.GUEST_TOTALS_ONLY is True
+def test_flags_stay_on_the_old_site_kit_until_live_sites_run_0_8():
+    """Live restaurant sites run site-kit 0.5/0.6 from npm: new versions are
+    locked restaurant first and guests keep the price fields. Both flip
+    together to CUSTOMER_FIRST / True once every live site runs 0.8.x."""
+    assert sign.NEW_SIGN_ORDER == c.RESTAURANT_FIRST and not sign.new_versions_customer_first()
+    assert c.GUEST_TOTALS_ONLY is False
 
 
 def test_rollback_switch_gives_back_what_the_old_site_kit_reads(env, monkeypatch):  # noqa: F811

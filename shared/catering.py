@@ -97,14 +97,15 @@ CUSTOMER_FIRST = "customer_first"
 RESTAURANT_FIRST = "restaurant_first"
 
 # D4 for what guests read as JSON (GET .../catering/menu, POST .../quote, the
-# POST .../requests answer, the guest view of .../customer): True since phase D
-# (2026-11-29, together with catering_signing.NEW_SIGN_ORDER = CUSTOMER_FIRST):
+# POST .../requests answer, the guest view of .../customer): False again
+# (2026-11-29, see catering_signing.NEW_SIGN_ORDER) until live sites run 0.8.x.
+# True means
 # no per-dish prices (menu pricePerPortion / pricePerGuest, line unitPrice),
-# no subtotal, discount or offer.totals. False would bring back the fields the
-# old site-kit 0.7.x read (kept only as the rollback switch). Server-rendered
+# no subtotal, discount or offer.totals. False keeps the fields the old
+# site-kit (0.5 to 0.7) reads. Server-rendered
 # surfaces (Stripe lines, e-mails, the PDF) and the guest-privacy export are
 # totals only either way.
-GUEST_TOTALS_ONLY = True
+GUEST_TOTALS_ONLY = False
 
 TRAY_PORTIONS = 14  # portions in one GN pan (bleck), for the tray estimate (mirrored in admin)
 MAX_TRAYS = 200

@@ -56,13 +56,12 @@ logger = logging.getLogger()
 RESTAURANT = "restaurant"
 CUSTOMER = "customer"
 CUSTOMER_FIRST = c.CUSTOMER_FIRST
-# The order new versions are locked in. Phase A ships "restaurant_first" (old
-# admins and sites keep working); phase D flips it to "customer_first" once
-# the new admin and site-kit are live. Versions keep the order they were locked in.
-# Flip only after the IAM change (CATERING-SIGNING-HANDOFF.md): customer first,
-# catering-customer writes offers/ and catering-offer writes signed/.
-# The same commit sets catering.GUEST_TOTALS_ONLY = True (D4 for guest JSON).
-NEW_SIGN_ORDER = c.RESTAURANT_FIRST
+# The order new versions are locked in: customer first since phase D (2026-11-29,
+# together with catering.GUEST_TOTALS_ONLY = True), after site-kit 0.8.0, the new
+# admin and the IAM change (catering-customer writes offers/, catering-offer
+# writes signed/) went live. Versions keep the order they were locked in, so
+# legacy (restaurant first) offers in flight finish restaurant first.
+NEW_SIGN_ORDER = CUSTOMER_FIRST
 customer_first = c.customer_first
 
 

@@ -97,7 +97,7 @@ def test_public_menu_shows_only_what_a_guest_may_order(env, monkeypatch, totals_
     public = body_of(call(env, "GET", "", public=True))
     assert [d["dishId"] for d in public["dishes"]] == [late["dishId"], on["dishId"]]
     assert [p["name"] for p in public["packages"]] == ["Bra"]
-    # D4: no prices for the guest (the quote gives the totals); until the flip the old site-kit's prices stay
+    # D4: no prices for the guest (the quote gives the totals); with the rollback switch the old site-kit's prices stay
     prices = set() if totals_only else {"pricePerPortion"}
     assert set(public["dishes"][0]) == {"dishId", "name", "description", "allergens", "dietary", *prices}
     assert set(public["packages"][0]) == {"packageId", "name", "description", "dishIds",

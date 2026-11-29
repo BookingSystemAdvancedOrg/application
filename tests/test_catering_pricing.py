@@ -58,7 +58,7 @@ def test_quote_packages_times_guests_tier_band_and_vat(menu, monkeypatch, totals
     if totals_only:  # D4: the guest sees dishes and portions, the fees and three totals, never a unit price
         assert all("unitPrice" not in l for l in body["lines"])
         assert "subtotal" not in body and "discount" not in body
-    else:  # until the flip: what the old site-kit reads, the values dev served
+    else:  # the rollback switch: what the old site-kit reads, the values dev served
         assert [l["unitPrice"] for l in body["lines"]] == [24550, 8500]
         assert body["subtotal"] == 1067000 and body["discount"] == 53350
     assert body["discountPercent"] == 5 and body["deliveryFee"] == 39500 and body["tierName"] == "Nivå 1"

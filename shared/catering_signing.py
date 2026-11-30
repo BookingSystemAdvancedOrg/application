@@ -56,13 +56,11 @@ logger = logging.getLogger()
 RESTAURANT = "restaurant"
 CUSTOMER = "customer"
 CUSTOMER_FIRST = c.CUSTOMER_FIRST
-# The order new versions are locked in. Back to restaurant first (2026-11-29,
-# together with catering.GUEST_TOTALS_ONLY = False): live restaurant sites still
-# run site-kit 0.5/0.6 from npm, which cannot show customer first. Flip both to
-# CUSTOMER_FIRST / True once every live site-* repo runs site-kit 0.8.x.
-# Versions keep the order they were locked in, so offers in flight finish in
-# their own order.
-NEW_SIGN_ORDER = c.RESTAURANT_FIRST
+# The order new versions are locked in: customer first since 2026-11-30
+# (together with catering.GUEST_TOTALS_ONLY = True), once every live site-*
+# repo ran site-kit 0.8.2. Rollback: RESTAURANT_FIRST / False. Versions keep
+# the order they were locked in, so offers in flight finish in their own order.
+NEW_SIGN_ORDER = CUSTOMER_FIRST
 customer_first = c.customer_first
 
 

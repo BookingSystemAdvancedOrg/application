@@ -239,7 +239,8 @@ def _env_for(environment):
         "OIDC_PROVIDER_ARN": "arn:aws:iam::123456789012:oidc-provider/token.actions.githubusercontent.com",
         "API_BASE_URL": f"https://api-{environment}.example/", "MENU_IMAGE_BASE_URL": "https://img.example",
         "PREVIEW_DOMAIN": "booqy.se" if environment == "prod" else "dev.booqy.se",
-        "STRIPE_PUBLISHABLE_KEY": "pk_test_x", "GITHUB_ORG_ID": str(ORG_ID),
+        # Each environment's own mode (live in prod), shared/stripe_mode.py.
+        "STRIPE_PUBLISHABLE_KEY": "pk_live_x" if environment == "prod" else "pk_test_x", "GITHUB_ORG_ID": str(ORG_ID),
         **({} if environment == "prod" else {
             "TEST_GITHUB_ORG": TEST_ORG, "TEST_GITHUB_ORG_ID": str(TEST_ORG_ID), "SITE_TEMPLATE_OWNER": ORG,
             "TEST_SITES_BUCKET": f"dev-restaurant-sites-test-{account}", "TEST_DEPLOY_ROLE_PATH": "/booqy-test-sites/",
@@ -422,17 +423,26 @@ def test_prod_creates_the_repo_and_writes_both_sides_while_dev_only_does_aws(wor
         "PROD_API_BASE_URL": "https://api-prod.example",
         "DEV_AWS_ROLE_ARN": DEV_ROLE, "DEV_SITE_BUCKET": "dev-restaurant-sites-123456789012",
         "DEV_TENANT_ID": "t-dev-roma", "DEV_API_BASE_URL": "https://api-dev.example"}
-    common = {"menuImageBaseUrl": "https://img.example", "stripePublishableKey": "pk_test_x"}
+    common = {"menuImageBaseUrl": "https://img.example"}
     assert gh.booqy_json("site-roma") == {"slug": "roma", "name": "Roma", "environments": {
         "prod": {"tenantId": PLAIN, "apiBaseUrl": "https://api-prod.example", **common,
-                 "previewUrl": "https://roma.booqy.se"},
+                 "stripePublishableKey": "pk_live_x", "previewUrl": "https://roma.booqy.se"},
         "dev": {"tenantId": "t-dev-roma", "apiBaseUrl": "https://api-dev.example", **common,
-                "previewUrl": "https://roma.dev.booqy.se"}}}
+                "stripePublishableKey": "pk_test_x", "previewUrl": "https://roma.dev.booqy.se"}}}
     # One booqy.json commit on dev deploys dev; main is dispatched once.
     assert gh.dispatches == [("site-roma", "main")]
     assert _site(world, PLAIN)["devTenantId"] == "t-dev-roma"
     dev_site = _site(world, "t-dev-roma")
     assert dev_site["status"] == "ready" and dev_site["roleArn"] == DEV_ROLE and dev_site["managedBy"] == "prod"
+
+
+def test_a_publishable_key_of_the_other_mode_is_left_out(world, monkeypatch):
+    fn = world["use"]("prod")._publishable_key
+    for environment, key, out in (("prod", "pk_test_x", ""), ("prod", "pk_live_x", "pk_live_x"),
+                                  ("dev", "pk_live_x", ""), ("dev", "pk_test_x", "pk_test_x"), ("", "pk_live_x", "")):
+        monkeypatch.setenv("ENVIRONMENT", environment)
+        monkeypatch.setenv("STRIPE_PUBLISHABLE_KEY", key)
+        assert fn() == out
 
 
 def test_the_dev_role_trusts_only_the_dev_branch_of_the_repo_prod_named(world):

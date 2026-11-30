@@ -270,3 +270,17 @@ def test_a_dev_test_customers_sandbox_hosts_resolve_like_any_other(site, host):
     response = call(module, {"host": host})
     assert response["statusCode"] == 200
     assert json.loads(response["body"])["tenant"]["slug"] == "roma"
+
+
+@pytest.mark.parametrize("environment,key,served", [
+    ("dev", "pk_test_123", "pk_test_123"), ("dev", "pk_live_123", None),
+    ("prod", "pk_live_123", "pk_live_123"), ("prod", "pk_test_123", None),
+])
+def test_the_sites_only_get_this_environments_stripe_mode(site, monkeypatch, environment, key, served):
+    """Dev sites take sandbox payments only, prod sites live only: a key of
+    the other mode is never served (shared/stripe_mode.py)."""
+    module, _ = site
+    monkeypatch.setenv("ENVIRONMENT", environment)
+    monkeypatch.setenv("STRIPE_PUBLISHABLE_KEY", key)
+    body = json.loads(call(module, {"host": "www.roma.se"})["body"])
+    assert body["stripe"]["publishableKey"] == served

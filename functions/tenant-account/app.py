@@ -79,7 +79,7 @@ from boto3.dynamodb.conditions import Key
 from botocore.exceptions import BotoCoreError, ClientError
 
 from shared import console_invoke, dpa, staff_access, tenant, terms
-from shared import stripe_client
+from shared import stripe_client, stripe_mode
 from shared.dynamo import table
 from shared.responses import json_response
 
@@ -647,7 +647,8 @@ def _stripe_api_key():
         secret = boto3.client("secretsmanager").get_secret_value(
             SecretId=os.environ["STRIPE_SECRET_ARN"]
         )
-        _stripe_key = json.loads(secret["SecretString"])["apiKey"]
+        # Live in prod, sandbox elsewhere (shared/stripe_mode.py).
+        _stripe_key = stripe_mode.check_secret_key(json.loads(secret["SecretString"])["apiKey"])
     return _stripe_key
 
 

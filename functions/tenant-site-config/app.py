@@ -45,7 +45,7 @@ from zoneinfo import ZoneInfo
 from botocore.exceptions import BotoCoreError, ClientError
 
 from shared import booking_rules, catering, consent, contracts, dynamo, guarantee, http, orders, privacy_notice, retention
-from shared import tenant
+from shared import stripe_mode, tenant
 
 _HOST = re.compile(r"(?=.{1,253}\Z)(?!-)[a-z0-9-]{1,63}(?<!-)(\.(?!-)[a-z0-9-]{1,63}(?<!-))*")
 _SLUG = re.compile(r"[a-z0-9](?:[a-z0-9-]{0,62}[a-z0-9])?")
@@ -250,7 +250,7 @@ def _site_config(params):
         },
         "locations": [_public_location(r, row) for r in locations],
         "stripe": {
-            "publishableKey": os.environ.get("STRIPE_PUBLISHABLE_KEY") or None,
+            "publishableKey": stripe_mode.publishable_key(),   # live in prod, test elsewhere
             "accountId": (row.get("stripe") or {}).get("accountId"),
         },
         # The sites' bot check (AWS WAF, shared/bot_check.py): with an

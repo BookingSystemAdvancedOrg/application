@@ -622,12 +622,19 @@ def _variable_names(gh, name, org=None):
     return {v["name"] for v in existing.get("variables", [])}
 
 
+def _publishable_key():
+    """pk_live_ in prod, pk_test_ elsewhere (as application shared/stripe_mode.py;
+    this image has no shared/): a key of the other mode is left out."""
+    key = os.environ.get("STRIPE_PUBLISHABLE_KEY", "")
+    return key if key.startswith("pk_live_" if os.environ.get("ENVIRONMENT") == "prod" else "pk_test_") else ""
+
+
 def _public_values(tenant_id):
     return {
         "tenantId": tenant_id,
         "apiBaseUrl": os.environ["API_BASE_URL"].rstrip("/"),
         "menuImageBaseUrl": os.environ.get("MENU_IMAGE_BASE_URL", "").rstrip("/"),
-        "stripePublishableKey": os.environ.get("STRIPE_PUBLISHABLE_KEY", ""),
+        "stripePublishableKey": _publishable_key(),
     }
 
 

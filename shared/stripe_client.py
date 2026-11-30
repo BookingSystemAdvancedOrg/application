@@ -5,6 +5,8 @@ direct charges), with idempotency keys and a pinned API version.
 ENV_VARS:
     STRIPE_SECRET_ARN   -- Secrets Manager secret {"apiKey": "sk_..."} (platform key)
     STRIPE_API_VERSION  -- Stripe-Version header, e.g. 2026-07-29.dahlia
+    ENVIRONMENT         -- "prod" takes a live key only, anything else a test key
+                           only (shared/stripe_mode.py)
 
 Errors:
     StripeError        -- Stripe answered 4xx: a real decision (card declined,
@@ -25,6 +27,8 @@ import urllib.request
 
 import boto3
 from botocore.exceptions import BotoCoreError, ClientError
+
+from shared import stripe_mode
 
 _API = "https://api.stripe.com"
 _TIMEOUT = 20
@@ -67,6 +71,10 @@ def _api_key():
             raise StripeUnavailable("platform Stripe secret is malformed") from None
         if not isinstance(key, str) or not key.startswith(("sk_", "rk_")):
             raise StripeUnavailable("platform Stripe secret is malformed")
+        try:
+            stripe_mode.check_secret_key(key)   # live in prod, sandbox elsewhere
+        except stripe_mode.WrongStripeMode as exc:
+            raise StripeUnavailable(str(exc)) from None
         _key_cache["key"] = key
     return _key_cache["key"]
 

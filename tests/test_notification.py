@@ -502,14 +502,15 @@ def _saved(s3):
     return [json.loads(s3.get_object(Bucket="dev-outbox", Key=k)["Body"].read()) for k in keys]
 
 
-def test_outbox_saves_emails_instead_of_sending_and_copies_sms(env, monkeypatch):
+def test_outbox_saves_emails_and_sms_instead_of_sending(env, monkeypatch):
+    """Dev: nothing leaves AWS; email and SMS only land in the outbox."""
     module, ses, sns = env
     s3 = _outbox(monkeypatch)
 
     assert run(module, record(booking(), event_name="INSERT")) == {"batchItemFailures": []}
 
     assert ses.calls == []
-    assert len(sns.calls) == 1
+    assert sns.calls == []
     saved = _saved(s3)
     emails = [m for m in saved if m["channel"] == "email"]
     (sms,) = [m for m in saved if m["channel"] == "sms"]
@@ -522,6 +523,28 @@ def test_outbox_saves_emails_instead_of_sending_and_copies_sms(env, monkeypatch)
     [ics] = guest["attachments"]
     assert ics["filename"] == "bokning.ics" and ics["content"].startswith("BEGIN:VCALENDAR\r\n")
     assert all(m["id"] and m["at"].endswith("Z") for m in saved)
+
+
+def test_dev_allowlisted_number_still_gets_the_real_sms_and_a_copy(env, monkeypatch):
+    module, _, sns = env
+    s3 = _outbox(monkeypatch)
+    monkeypatch.setenv("DEV_SMS_ALLOWLIST", " +46700000000 , +46701234567")
+
+    run(module, record(booking(), event_name="INSERT"))
+
+    assert [c["PhoneNumber"] for c in sns.calls] == ["+46701234567"]
+    assert [m["to"] for m in _saved(s3) if m["channel"] == "sms"] == ["+46701234567"]
+
+
+def test_prod_ignores_the_dev_allowlist_and_sends(env, monkeypatch):
+    module, _, sns = env
+    _outbox(monkeypatch)
+    monkeypatch.setenv("ENVIRONMENT", "prod")
+    monkeypatch.setenv("DEV_SMS_ALLOWLIST", "+46700000000")
+
+    run(module, record(booking(), event_name="INSERT"))
+
+    assert [c["PhoneNumber"] for c in sns.calls] == ["+46701234567"]
 
 
 def test_outbox_keys_list_newest_first(env, monkeypatch):

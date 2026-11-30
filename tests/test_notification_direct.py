@@ -33,9 +33,18 @@ def test_reply_to_tenant_or_none(env):
     assert [c["ReplyToAddresses"] for c in ses.calls] == [["hej@roma.se"], []]
 
 
+def test_sms_in_dev_is_held_in_the_outbox(env, monkeypatch):
+    module, _, sns = env
+    s3 = _outbox(monkeypatch)
+    assert module.handler({"notice": SMS}, None) == {"status": "sent"}
+    assert sns.calls == []
+    assert [m["to"] for m in _saved(s3)] == ["+46701234567"]
+
+
 def test_sms_with_sender_name_and_outbox_copy(env, monkeypatch, caplog):
     module, _, sns = env
     s3 = _outbox(monkeypatch)
+    monkeypatch.setenv("DEV_SMS_ALLOWLIST", "+46701234567")
     caplog.set_level("INFO")
     assert module.handler({"notice": SMS}, None) == {"status": "sent"}
     (sent,) = sns.calls

@@ -127,8 +127,9 @@ ENV_VARS:
 DEV MAIL OUTBOX:
     When MAIL_OUTBOX_BUCKET_NAME is set (infrastructure var.mail_outbox,
     never in prod) every email is saved to that bucket as JSON instead of
-    being sent through SES, and every SMS is also copied there (it is still
-    sent). The operator console lists them ("Mail outbox"). Keys are
+    being sent through SES, and every SMS too: an SMS is only really sent in
+    dev to a number in DEV_SMS_ALLOWLIST (comma-separated E.164, optional;
+    then it is also copied there). The operator console lists them ("Mail outbox"). Keys are
     outbox/<inverted epoch ms>-<id>.json so a listing is newest first.
     ENVIRONMENT=prod ignores the setting.
 
@@ -257,6 +258,13 @@ def _outbox_bucket():
     return os.environ.get("MAIL_OUTBOX_BUCKET_NAME") or None
 
 
+def _dev_sms_allowlist():
+    """Dev numbers that still get real SMS (DEV_SMS_ALLOWLIST, comma-separated
+    E.164). Everything else in dev only lands in the outbox."""
+    raw = os.environ.get("DEV_SMS_ALLOWLIST") or ""
+    return {p.strip() for p in raw.split(",") if p.strip()}
+
+
 def _to_outbox(bucket, entry):
     """Save one message to the dev outbox. A failure is retryable like SES."""
     now = _now()
@@ -349,12 +357,20 @@ def _send_sms(phone, text, tenant_row, location_id=None, kind="booking"):
     # Alphanumeric sender id: 1-11 letters/digits, at least one letter.
     if _SENDER_ID.fullmatch(sender) and re.search(r"[A-Za-z]", sender):
         attributes["AWS.SNS.SMS.SenderID"] = {"DataType": "String", "StringValue": sender.replace(" ", "")}
-    _client("sns").publish(PhoneNumber=phone, Message=text, MessageAttributes=attributes)
+    bucket = _outbox_bucket()
+    held = bool(bucket) and phone not in _dev_sms_allowlist()
+    if not held:
+        _client("sns").publish(PhoneNumber=phone, Message=text, MessageAttributes=attributes)
     # Counted in parts (what the restaurant is invoiced for) and by type, on
     # the Swedish day: the invoice's period runs from the 25th to the 24th.
     finance.count(tenant_row.get("tenantId"), location_id=location_id, day=finance.billing_day(),
                   **finance.sms_counters(sms.parts(text), kind))
-    bucket = _outbox_bucket()
+    if held:
+        # Dev: the SMS lives only in the outbox (dev twins hold copies of real
+        # guests' numbers, and every dev SMS costs money). A failure here is
+        # retryable like a failed publish.
+        _to_outbox(bucket, {"channel": "sms", "to": phone, "from": sender or None, "text": text})
+        return
     if bucket:
         # A copy for the outbox - best effort, the SMS itself already went out.
         try:

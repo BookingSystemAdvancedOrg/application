@@ -225,6 +225,124 @@ paths:
           content:
             application/json:
               schema: *id002
+    delete:
+      tags:
+      - Events and tickets
+      summary: K24 Delete an event (soft delete)
+      description: 'Owner only. The event leaves the admin list, the guest site and the public feed and cannot be
+        bought; its rows stay for bookkeeping, refunds and privacy requests (status `deleted`, `deletedAt`,
+        `deletedBy`). Refused with 409 `has_active_tickets` and `activeTickets` (the count) while paid tickets
+        that are not refunded exist on an occurrence that has not ended, or seats are held by an order being
+        paid: cancel the event (K23) or refund first. A repeat answers 204 again.'
+      operationId: eventsTicketsDeleteLocationsLocationIdEventsEventId
+      security:
+      - bearerAuth: []
+      x-required-groups: *id004
+      parameters:
+      - name: locationId
+        in: path
+        required: true
+        schema: *id001
+      - name: eventId
+        in: path
+        required: true
+        schema: *id001
+      responses:
+        '204':
+          description: Deleted (also on a retry).
+        '400':
+          description: Validation error (unsupported fields, bad values).
+          content:
+            application/json:
+              schema: *id002
+        '401':
+          description: Missing or invalid token.
+          content:
+            application/json:
+              schema: *id002
+        '403':
+          description: no_tenant, tenant_inactive, feature_not_in_plan or owner_only.
+          content:
+            application/json:
+              schema: *id002
+        '404':
+          description: Unknown, already deleted or another tenant's resource (same answer).
+          content:
+            application/json:
+              schema: *id002
+        '409':
+          description: has_active_tickets, with the number of tickets in `activeTickets`
+          content:
+            application/json:
+              schema: *id002
+        '503':
+          description: AWS error.
+          content:
+            application/json:
+              schema: *id002
+  /locations/{locationId}/events/{eventId}/cancel:
+    post:
+      tags:
+      - Events and tickets
+      summary: K23 Cancel the whole event (one mass refund job per occurrence that has not ended)
+      description: 'Owner only, published events. Cancels every occurrence that has not ended and refunds its
+        tickets like K9; the event becomes `cancelled`. `jobId` makes a retry find the jobs it made.'
+      operationId: eventsTicketsPostLocationsLocationIdEventsEventIdCancel
+      security:
+      - bearerAuth: []
+      x-required-groups: *id004
+      parameters:
+      - name: locationId
+        in: path
+        required: true
+        schema: *id001
+      - name: eventId
+        in: path
+        required: true
+        schema: *id001
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/EventsTicketsCancelBody'
+      responses:
+        '202':
+          description: Started (a retry returns the same jobs).
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/EventsTicketsEventCancelStarted'
+        '400':
+          description: Validation error (unsupported fields, bad values).
+          content:
+            application/json:
+              schema: *id002
+        '401':
+          description: Missing or invalid token.
+          content:
+            application/json:
+              schema: *id002
+        '403':
+          description: no_tenant, tenant_inactive, feature_not_in_plan or owner_only.
+          content:
+            application/json:
+              schema: *id002
+        '404':
+          description: Unknown, already deleted or another tenant's resource (same answer).
+          content:
+            application/json:
+              schema: *id002
+        '409':
+          description: invalid_state (a draft) or changed_retry
+          content:
+            application/json:
+              schema: *id002
+        '503':
+          description: AWS error.
+          content:
+            application/json:
+              schema: *id002
   /locations/{locationId}/events/{eventId}/publish:
     post:
       tags:
@@ -1452,6 +1570,16 @@ components:
         toRefund: *id005
       required:
       - jobId
+      - toRefund
+    EventsTicketsEventCancelStarted:
+      type: object
+      properties:
+        jobIds:
+          type: array
+          items: *id001
+        toRefund: *id005
+      required:
+      - jobIds
       - toRefund
     EventsTicketsJob:
       type: object

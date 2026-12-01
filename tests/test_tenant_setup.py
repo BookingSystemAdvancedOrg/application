@@ -232,3 +232,22 @@ def test_printers_and_google_own_skips(env):
     states = {s["id"]: s["state"] for s in body["steps"]}
     assert states["printers"] == "skipped" and states["google"] == "skipped"
     assert body["complete"] is True
+
+
+def test_menu_step_counts_a_lapsed_pause_but_not_a_running_one(env):
+    app, *_ = env
+    finish_everything()
+    tbl = res().Table("test-menu")
+    for lid in (LOC_A, LOC_A2):
+        tbl.put_item(Item={"PK": f"LOCATION#{lid}", "SK": "MENU#1", "active": False,
+                           "inactiveUntil": "2999-01-01T00:00:00Z"})
+    _, body = call(app, "GET /tenant/setup")
+    assert body["complete"] is False
+    tbl.put_item(Item={"PK": f"LOCATION#{LOC_A}", "SK": "MENU#1", "active": False,
+                       "inactiveUntil": "2020-01-01T00:00:00Z"})
+    tbl.put_item(Item={"PK": f"LOCATION#{LOC_A2}", "SK": "MENU#1", "active": False})
+    _, body = call(app, "GET /tenant/setup")
+    assert body["complete"] is False                      # A2 is paused indefinitely
+    tbl.put_item(Item={"PK": f"LOCATION#{LOC_A2}", "SK": "MENU#1", "active": True})
+    _, body = call(app, "GET /tenant/setup")
+    assert body["complete"] is True

@@ -272,6 +272,8 @@ def _management_item(item, location_id, expected_item_id=None):
         raise _MenuConflict("menu item record is inconsistent")
     try:
         menu.validate_schedule(item)
+        if item.get("inactiveUntil") is not None:
+            menu.parse_utc(item["inactiveUntil"])
         options = menu.options_view(item)
     except (KeyError, TypeError, ValueError, AttributeError):
         raise _MenuConflict("menu item record is inconsistent") from None
@@ -281,6 +283,7 @@ def _management_item(item, location_id, expected_item_id=None):
         "imageKey": item.get("imageKey"),
         "alcohol": item.get("alcohol") is True,
         **{field: item.get(field) for field in menu.SCHEDULE_FIELDS},
+        "inactiveUntil": item.get("inactiveUntil"),
         **image_focus.view(item),
         **menu.routing_view(item),
         **options,

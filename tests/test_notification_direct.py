@@ -106,3 +106,46 @@ def test_reservations_guarantee_link_kind_is_sent_and_answers_status(env, monkey
     with pytest.raises(ClientError):                                   # a FunctionError for the caller
         module.handler({"notice": link}, None)
     assert len(sns.calls) == 1
+
+
+def test_dev_allowlisted_email_is_really_sent_and_copied(env, monkeypatch):
+    module, ses, _ = env
+    s3 = _outbox(monkeypatch)
+    monkeypatch.setenv("DEV_MAIL_ALLOWLIST", "other@example.se, @Example.se")
+    assert module.handler({"notice": EMAIL}, None) == {"status": "sent"}
+    (call,) = ses.calls
+    assert call["Destination"]["ToAddresses"] == ["buyer@example.se"]
+    assert [m["to"] for m in _saved(s3)] == ["buyer@example.se"]
+
+
+def test_dev_email_off_the_allowlist_stays_in_the_outbox(env, monkeypatch):
+    module, ses, _ = env
+    s3 = _outbox(monkeypatch)
+    monkeypatch.setenv("DEV_MAIL_ALLOWLIST", "tester@example.se, @other.se")
+    assert module.handler({"notice": EMAIL}, None) == {"status": "sent"}
+    assert ses.calls == [] and len(_saved(s3)) == 1
+
+
+def test_prod_ignores_the_dev_mail_allowlist(env, monkeypatch):
+    module, ses, _ = env
+    s3 = _outbox(monkeypatch)
+    monkeypatch.setenv("ENVIRONMENT", "prod")
+    monkeypatch.setenv("DEV_MAIL_ALLOWLIST", "@example.se")
+    module.handler({"notice": EMAIL}, None)
+    assert len(ses.calls) == 1 and _saved(s3) == []
+
+
+def test_allowlisted_email_with_attachment_goes_through_sesv2(env, monkeypatch):
+    module, ses, _ = env
+    _outbox(monkeypatch)
+    monkeypatch.setenv("DEV_MAIL_ALLOWLIST", "buyer@example.se")
+    sent = []
+
+    class V2:
+        def send_email(self, **kw):
+            sent.append(kw)
+
+    monkeypatch.setitem(module._clients, "sesv2", V2())
+    module._send_email("buyer@example.se", "S", "t", None, source="a@b.se", reply_to=[],
+                       attachments=[("x.ics", "text/calendar", "BEGIN:VCALENDAR\r\n")])
+    assert len(sent) == 1 and ses.calls == []

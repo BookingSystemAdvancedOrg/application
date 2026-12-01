@@ -9,7 +9,7 @@ TRIGGER:
     API Gateway -- Auth: JWT (tenant pool), feature `giftCards`
     GET  /tenant/gift-cards/settings                               E4 owner
     PUT  /tenant/gift-cards/settings                               E5 owner
-    GET  /tenant/gift-cards?status=&cursor=                        E6 owner
+    GET  /tenant/gift-cards?status=&cursor=&q=                      E6 owner
     GET  /tenant/gift-cards/{cardId}                               E7 owner
     POST /tenant/gift-cards/{cardId}/adjust                        E8 owner: extend validity
     POST /tenant/gift-cards/{cardId}/refund                        E9 owner: Stripe refund of the unused part
@@ -308,7 +308,7 @@ def put_settings(event, ctx):
 def list_cards(event, ctx):
     _staff_ok(ctx)
     params = http.query(event)
-    unknown = set(params) - {"status", "cursor"}
+    unknown = set(params) - {"status", "cursor", "q"}
     if unknown:
         raise gc.GiftCardError(400, f"unsupported query parameters: {', '.join(sorted(unknown))}")
     status = params.get("status")
@@ -318,6 +318,9 @@ def list_cards(event, ctx):
     liability = sum(int(c["balanceOre"]) for c in cards if gc.shown_status(c) == "active")
     if status:
         cards = [c for c in cards if gc.shown_status(c) == status]
+    if params.get("q") is not None and params["q"].strip():
+        tail = gc.search_tail(params["q"])
+        cards = [c for c in cards if tail and tail in str(c.get("last4", ""))]  # as you type: 1 to 4 characters anywhere in the last four
     start = 0
     if params.get("cursor"):
         key = gc.decode_cursor(params["cursor"], ctx.tenant_id)

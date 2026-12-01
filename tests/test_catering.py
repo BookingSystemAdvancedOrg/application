@@ -1150,3 +1150,47 @@ def test_catering_checkout_offers_only_card_swish_and_klarna(env, embedded):
     assert "amazon_pay" in call["params"]["excluded_payment_method_types"]
     assert not {"card", "swish", "klarna"} & set(call["params"]["excluded_payment_method_types"])
     assert body["methods"] == ["card", "swish", "klarna"]
+
+
+# --- the guest hears about the offer by e-mail AND SMS (the e-mail may land in spam) -----------------
+
+def test_catering_request_accepts_landline_and_foreign_numbers(env):
+    landline = create(env, phone="08-123 45 67", email="line@example.se")  # e-mail only later, never a lost lead
+    assert landline["statusCode"] in (200, 201)
+    assert create(env, phone="", email="none@example.se")["statusCode"] == 400  # required
+    foreign = create(env, phone="+44 7700 900123", email="uk@example.se")  # e-mail only later, not refused
+    assert foreign["statusCode"] in (200, 201)
+
+
+def test_offer_to_a_landline_or_foreign_number_is_email_only(env, notify):
+    module, ses, sns = notify
+    rid, _ = sent_offer(env)
+    item = c.load(LOC_A, rid)
+    for phone in ("+4681234567", "+442071234567"):  # a Swedish landline (old request) and a UK number
+        ses.calls.clear()
+        sns.calls.clear()
+        other = {**item, "customerPhone": phone, "notice": {**item["notice"], "id": f"n{phone}"}}
+        module.handler({"Records": [stream_record(other, old={**item, "notice": {"id": "old"}})]}, None)
+        assert len(ses.calls) == 1 and sns.calls == []
+
+
+def test_a_second_version_notifies_again_by_email_and_sms(env, notify):
+    module, ses, sns = notify
+    rid, _ = sent_offer(env)
+    item = c.load(LOC_A, rid)
+    module.handler({"Records": [stream_record(item, old={**item, "notice": {"id": "old"}})]}, None)
+    second = {**item, "notice": {**item["notice"], "id": "second", "version": 2, "revised": True}}
+    module.handler({"Records": [stream_record(second, old=item)]}, None)
+    assert len(ses.calls) == 2 and len(sns.calls) == 2
+    assert "uppdaterad" in sns.calls[1]["Message"]
+
+
+def test_staff_sees_which_channels_the_offer_went_out_on(env):
+    rid, _ = sent_offer(env)
+    view = body_of(staff(env, "GET", request_id=rid))
+    assert view["guestChannels"] == ["email", "sms"]
+    sent = next(h for h in view["history"] if h["action"] == "offer_sent_to_customer")
+    assert sent["channels"] == ["email", "sms"]
+    item = c.load(LOC_A, rid)
+    assert c.guest_channels({**item, "customerPhone": "+4681234567"}) == ["email"]
+    assert c.guest_channels({**item, "customerPhone": None}) == ["email"]

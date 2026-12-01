@@ -192,10 +192,24 @@ def new_code() -> str:
 def normalize_code(raw) -> Optional[str]:
     if not isinstance(raw, str) or len(raw) > 40:
         return None
-    chars = [_CROCKFORD.get(c) for c in raw.upper() if c not in " -"]
+    chars = [_CROCKFORD.get(c) for c in raw.upper() if c not in " -*"]
     if len(chars) != 16 or any(c is None for c in chars):
         return None
     return "".join(chars)
+
+
+def search_tail(raw) -> str:
+    """Staff search text -> the last up-to-4 code characters to match against last4.
+
+    Accepts lower case, spaces, dashes, a copied "****" mask and the Crockford look-alikes (I, L, O). A longer
+    text (a whole or partly pasted code) is matched on its last four characters. Anything
+    with an invalid character gives "" (no match)."""
+    if not isinstance(raw, str) or len(raw) > 40:
+        return ""
+    chars = [_CROCKFORD.get(c) for c in raw.upper() if c not in " -*"]
+    if not chars or any(c is None for c in chars):
+        return ""
+    return "".join(chars)[-4:]
 
 
 def display_code(code: str) -> str:

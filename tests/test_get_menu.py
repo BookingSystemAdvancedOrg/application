@@ -91,6 +91,7 @@ def management_item(item):
     return {field: item[field] for field in MANAGEMENT_FIELDS} | {"alcohol": item.get("alcohol") is True} | {
         "availableFrom": item.get("availableFrom"),
         "availableUntil": item.get("availableUntil"),
+        "inactiveUntil": item.get("inactiveUntil"),
         "station": item.get("station"),
         "components": item.get("components") or [],
         "allergens": [],
@@ -1130,3 +1131,52 @@ def test_missing_or_malformed_image_focus_means_the_centre(app_and_table):
     items = response_body(app.handler(make_event(), None))["items"]
     assert len(items) == 2
     assert all("imageFocus" not in item for item in items)
+
+
+def test_public_menu_hides_paused_dishes_and_never_exposes_inactive_until(app_and_table):
+    app, menu_table = app_and_table
+    now = datetime.now(timezone.utc)
+    stamp = lambda delta: (now + delta).isoformat(timespec="seconds").replace("+00:00", "Z")  # noqa: E731
+    lapsed = menu_item(item_id="lapsed", active=False, inactiveUntil=stamp(-timedelta(seconds=1)))
+    for item in (
+        menu_item(item_id="paused", active=False, inactiveUntil=stamp(timedelta(hours=2))),
+        menu_item(item_id="indefinite", active=False),
+        lapsed,
+    ):
+        menu_table.put_item(Item=item)
+
+    public = response_body(app.handler(make_event(), None))
+    assert [i["menuItemId"] for i in public["items"]] == ["lapsed"]
+    assert all("inactiveUntil" not in i for i in public["items"])
+    assert "inactiveUntil" not in app.handler(make_event(), None)["body"]
+
+
+def test_lapsed_pause_still_respects_the_availability_window(app_and_table):
+    app, menu_table = app_and_table
+    now = datetime.now(timezone.utc)
+    stamp = lambda delta: (now + delta).isoformat(timespec="seconds").replace("+00:00", "Z")  # noqa: E731
+    menu_table.put_item(Item=menu_item(active=False, inactiveUntil=stamp(-timedelta(hours=1)),
+                                       availableFrom=stamp(timedelta(hours=1))))
+    assert response_body(app.handler(make_event(), None))["items"] == []
+
+
+def test_staff_views_return_inactive_until_as_stored_even_when_lapsed(app_and_table):
+    app, menu_table = app_and_table
+    until = "2026-01-01T05:00:00Z"
+    menu_table.put_item(Item=menu_item(active=False, inactiveUntil=until))
+    menu_table.put_item(Item=menu_item(item_id="plain", active=False))
+
+    staff = response_body(app.handler(make_event(proxy="items", groups='["staff_user"]'), None))
+    by_id = {i["menuItemId"]: i for i in staff["items"]}
+    assert by_id[ITEM_ID]["inactiveUntil"] == until and by_id[ITEM_ID]["active"] is False
+    assert by_id["plain"]["inactiveUntil"] is None
+    one = response_body(app.handler(make_event(proxy=f"items/{ITEM_ID}", groups='["staff_user"]'), None))
+    assert one["inactiveUntil"] == until
+
+
+def test_malformed_stored_pause_is_rejected(app_and_table):
+    app, menu_table = app_and_table
+    menu_table.put_item(Item=menu_item(active=False, inactiveUntil="2026-11-01 10:00"))
+    assert app.handler(make_event(), None)["statusCode"] == 503
+    response = app.handler(make_event(proxy=f"items/{ITEM_ID}", groups='["staff_user"]'), None)
+    assert response["statusCode"] == 409

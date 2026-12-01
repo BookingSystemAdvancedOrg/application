@@ -17,6 +17,10 @@ TRIGGER:
     GET    /locations/{locationId}/events/{eventId}/orders                      K12 owner
     POST   /locations/{locationId}/events/tickets/{ticketId}/refund             K13 owner
     GET    /locations/{locationId}/events/jobs/{jobId}                          K14 owner
+    POST   /locations/{locationId}/events/{eventId}/cancel                      K23 owner: 202 mass refund jobs, one per
+                                                                                occurrence that has not ended
+    DELETE /locations/{locationId}/events/{eventId}                             K24 owner: soft delete, 204 (again: 204);
+                                                                                409 has_active_tickets + activeTickets
 
     API Gateway -- Auth: NONE (feature off, unknown or foreign -> 404)
     GET    /public/locations/{locationId}/events                                K15
@@ -76,6 +80,7 @@ ENV_VARS:
     EVENTS_TICKETS_GOOGLE_WALLET_SECRET_ARN
 """
 
+import hashlib
 import json
 import logging
 import os
@@ -229,7 +234,7 @@ def _path(event, name):
 
 def _event_or_404(ctx, event):
     ev = et.get_event(ctx.tenant_id, _path(event, "eventId"), ctx.location_id)
-    if not ev:
+    if not ev or ev.get("deletedAt"):  # a deleted event is gone for every route but the delete itself
         raise et.EventsError(404, "not found")
     return ev
 
@@ -264,7 +269,7 @@ def list_events(event, ctx):
     if status and status not in et.EVENT_STATUSES:
         raise et.EventsError(400, "bad status", "status")
     rows = [e for e in et.events_of(ctx.tenant_id) if e.get("locationId") == ctx.location_id
-            and (not status or e["status"] == status)]
+            and not e.get("deletedAt") and (not status or e["status"] == status)]
     rows.sort(key=lambda e: e.get("createdAt") or "", reverse=True)
     start = 0
     if params.get("cursor"):
@@ -677,6 +682,13 @@ def cancel_occurrence(event, ctx):
     version = _version(body)
     if occ["status"] != "scheduled":
         raise et.EventsError(409, "invalid_state")
+    to_refund = _start_cancel(ctx, ev, occ, job_id, message, version)
+    return http.respond(202, {"jobId": job_id, "toRefund": to_refund})
+
+
+def _start_cancel(ctx, ev, occ, job_id, message, version):
+    """Cancels one occurrence and stores its mass refund job in one transaction,
+    then runs the first few refunds. Returns how many tickets will be refunded."""
     to_refund = len(_paid_tickets(ctx.tenant_id, occ["occurrenceId"]))
     at = et.now()
     job = {**et.job_key(ctx.tenant_id, job_id), "tenantId": ctx.tenant_id, "jobId": job_id, "kind": "mass_refund",
@@ -701,7 +713,109 @@ def cancel_occurrence(event, ctx):
         _run_job(ctx.tenant_id, job_id, limit=INLINE_REFUNDS, time_left=_invocation["time_left"])
     except Exception as exc:  # never fail the 202: the job is stored and resumable
         logger.warning(json.dumps({"job": job_id, "firstRun": "failed", "type": type(exc).__name__}))
-    return http.respond(202, {"jobId": job_id, "toRefund": to_refund})
+    return to_refund
+
+
+# --- K23 cancel the whole event, K24 delete ----------------------------------------------------------
+
+def _occ_job_id(job_id, occ_id):
+    """The mass refund job of one occurrence when the whole event is cancelled: derived from the caller's
+    jobId, so a retry finds the jobs it already made."""
+    return hashlib.sha256(f"{job_id}|{occ_id}".encode()).hexdigest()[:32].upper()
+
+
+def cancel_event(event, ctx):
+    """Avboka evenemang: every occurrence that has not ended is cancelled and its tickets are refunded by the
+    same mass refund jobs as K9 (one job per occurrence, resumable, the sweep finishes them); then the event is
+    `cancelled` (off the guest site, no edits) and can be deleted once the refunds are done."""
+    _owner(ctx)
+    body = http.body(event, allowed=("jobId", "version", "message"))
+    ev = _event_or_404(ctx, event)
+    job_id = body.get("jobId")
+    if not et.valid_id(job_id):
+        raise et.EventsError(400, "jobId is invalid", "jobId")
+    try:
+        message = et.text(body.get("message"), et.MESSAGE_MAX)
+    except ValueError:
+        raise et.EventsError(400, "message is at most 500 characters", "message")
+    version = _version(body)
+    if ev["status"] not in ("published", "cancelled"):
+        raise et.EventsError(409, "invalid_state")
+    occs, _ = et.event_parts(ctx.tenant_id, ev["eventId"])
+    at = et.iso(et.now())
+    job_ids, to_refund = [], 0
+    for occ in occs:
+        if occ["endAt"] <= at:
+            continue
+        occ_job = _occ_job_id(job_id, occ["occurrenceId"])
+        job = et.get(et.job_key(ctx.tenant_id, occ_job))
+        if job:
+            job_ids.append(occ_job)
+            to_refund += int(job["toRefund"])
+        elif occ["status"] == "scheduled":
+            to_refund += _start_cancel(ctx, ev, occ, occ_job, message, int(occ.get("version") or 1))
+            job_ids.append(occ_job)
+    if ev["status"] == "published":
+        try:
+            et.table().update_item(
+                Key=et.event_key(ctx.tenant_id, ev["eventId"]),
+                UpdateExpression="SET #s = :c, version = version + :one, cancelledAt = :at, updatedAt = :at, "
+                                 "updatedBy = :by",
+                ConditionExpression="#s = :p AND version = :v", ExpressionAttributeNames={"#s": "status"},
+                ExpressionAttributeValues={":c": "cancelled", ":p": "published", ":one": 1, ":at": at,
+                                           ":by": ctx.sub, ":v": version})
+        except ClientError as exc:
+            if not et.conditional_failed(exc):
+                raise
+            raise et.EventsError(409, "changed_retry")
+    return http.respond(202, {"jobIds": job_ids, "toRefund": to_refund})
+
+
+def active_tickets(tenant_id, event_id, occs) -> int:
+    """Tickets that stop a delete: paid and not refunded (valid or checked in) on an occurrence that has not
+    ended, and seats held by an order still being paid (the 15 minute hold)."""
+    at = et.iso(et.now())
+    count = 0
+    for occ in occs:
+        if occ["endAt"] > at:
+            count += len(_paid_tickets(tenant_id, occ["occurrenceId"]))
+    for row in et.query_all(IndexName=et.GSI1, KeyConditionExpression=Key("GSI1PK").eq("HOLD")
+                            & Key("GSI1SK").gt(at)):  # holds that already expired are the sweep's, never blockers
+        if row.get("tenantId") == tenant_id and row.get("eventId") == event_id and row.get("status") == "pending":
+            count += int(row.get("qty") or 0)
+    return count
+
+
+def delete_event(event, ctx):
+    """Radera evenemang: a soft delete (the rows stay for bookkeeping, tickets and refunds; status `deleted`,
+    deletedAt, deletedBy). Refused 409 has_active_tickets (with the count) while tickets that can still be used
+    exist: the owner cancels the event (K23) or refunds them first. Deleting twice answers 204 both times."""
+    _owner(ctx)
+    ev = et.get_event(ctx.tenant_id, _path(event, "eventId"), ctx.location_id)
+    if not ev:
+        raise et.EventsError(404, "not found")
+    if ev.get("deletedAt"):
+        return {"statusCode": 204, "headers": {"Cache-Control": "no-store"}, "body": ""}
+    occs, _ = et.event_parts(ctx.tenant_id, ev["eventId"])
+    active = active_tickets(ctx.tenant_id, ev["eventId"], occs)
+    if active:
+        return http.respond(409, {"error": "has_active_tickets", "code": "has_active_tickets",
+                                  "activeTickets": active})
+    at = et.iso(et.now())
+    try:
+        et.table().update_item(
+            Key=et.event_key(ctx.tenant_id, ev["eventId"]),
+            UpdateExpression="SET #s = :d, previousStatus = :prev, deletedAt = :at, deletedBy = :by, updatedAt = :at, "
+                             "version = version + :one",
+            ConditionExpression="attribute_exists(PK) AND attribute_not_exists(deletedAt)",
+            ExpressionAttributeNames={"#s": "status"},
+            ExpressionAttributeValues={":d": "deleted", ":prev": ev["status"], ":at": at, ":by": ctx.sub, ":one": 1})
+    except ClientError as exc:
+        if not et.conditional_failed(exc):
+            raise  # a concurrent delete finished first: the same answer
+    logger.info(json.dumps({"event": "event.deleted", "tenantId": ctx.tenant_id, "eventId": ev["eventId"],
+                            "by": ctx.sub}))
+    return {"statusCode": 204, "headers": {"Cache-Control": "no-store"}, "body": ""}
 
 
 def get_job(event, ctx):
@@ -1551,8 +1665,8 @@ def _issue(tenant_id, order, intent, retry=True):
     occ_start = et.split_occurrence(order["eventId"], order["occurrenceId"])
     ev = et.get(et.event_key(tenant_id, order["eventId"])) or {}
     occ = et.get(et.occ_key(tenant_id, order["eventId"], occ_start)) or {}
-    if occ.get("status") != "scheduled":
-        # Paid for an occurrence that was cancelled meanwhile: no tickets, the payment goes back.
+    if occ.get("status") != "scheduled" or ev.get("deletedAt"):
+        # Paid for an occurrence that was cancelled (or an event that was deleted) meanwhile: no tickets, the payment goes back.
         if not late:
             _expire_order(tenant_id, order)
         return _refund_late(tenant_id, order, intent, "cancelled") if intent else "ignored:cancelled"
@@ -2181,7 +2295,8 @@ def insights_hook(event):
         for occ in occs:
             day = et.local_day(et.parse_iso(occ["startAt"]), tz)
             if day in days and occ["status"] != "cancelled":
-                days[day]["occurrences"] += 1
+                if not ev.get("deletedAt"):  # a deleted event is no occurrence, its check-ins stay in the statistics
+                    days[day]["occurrences"] += 1
                 days[day]["checkedIn"] += int(occ.get("checkedIn") or 0)
     return {"ok": True, "days": [v for v in days.values() if any(v[k] for k in v if k != "day")]}
 
@@ -2377,6 +2492,8 @@ ROUTES = {
     "POST /locations/{locationId}/events": create_event,
     "GET /locations/{locationId}/events/{eventId}": get_event,
     "PUT /locations/{locationId}/events/{eventId}": update_event,
+    "DELETE /locations/{locationId}/events/{eventId}": delete_event,
+    "POST /locations/{locationId}/events/{eventId}/cancel": cancel_event,
     "POST /locations/{locationId}/events/{eventId}/publish": publish_event,
     "PUT /locations/{locationId}/events/{eventId}/ticket-types/{typeId}": put_type,
     "DELETE /locations/{locationId}/events/{eventId}/ticket-types/{typeId}": delete_type,

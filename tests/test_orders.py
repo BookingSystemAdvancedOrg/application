@@ -1359,3 +1359,33 @@ def test_order_checkout_with_an_unlisted_method_is_narrowed(env, embedded):
     paid = paid_session(env, body["orderId"])
     assert paid["id"] == "cs_test_2"
     assert body_of(webhook(env, stripe_event("checkout.session.completed", paid)))["result"] == "confirmed"
+
+
+# --- timed deactivation (inactiveUntil) ----------------------------------------------------
+
+def test_dish_paused_until_later_is_refused(env):
+    env["res"].Table(MENU_TABLE).put_item(Item={**menu_item(LOC_A, "pizza", "Margherita", "125"),
+                                                "active": False, "inactiveUntil": "2026-09-08T12:00:01Z"})
+    response = post_order(env)
+    assert response["statusCode"] == 400 and body_of(response) == err("menu_item_unavailable")
+    assert env["stripe"].calls == []
+
+
+def test_dish_paused_indefinitely_is_refused(env):
+    env["res"].Table(MENU_TABLE).put_item(Item={**menu_item(LOC_A, "pizza", "Margherita", "125"), "active": False})
+    response = post_order(env)
+    assert response["statusCode"] == 400 and body_of(response) == err("menu_item_unavailable")
+
+
+def test_dish_can_be_ordered_once_the_pause_has_lapsed(env):
+    env["res"].Table(MENU_TABLE).put_item(Item={**menu_item(LOC_A, "pizza", "Margherita", "125"),
+                                                "active": False, "inactiveUntil": "2026-09-08T12:00:00Z"})
+    assert post_order(env)["statusCode"] == 201
+
+
+def test_lapsed_pause_combined_with_a_closed_window_is_refused(env):
+    env["res"].Table(MENU_TABLE).put_item(Item={**menu_item(LOC_A, "pizza", "Margherita", "125"),
+                                                "active": False, "inactiveUntil": "2026-09-08T11:00:00Z",
+                                                "availableFrom": "2026-09-08T12:00:01Z"})
+    response = post_order(env)
+    assert response["statusCode"] == 400 and body_of(response) == err("menu_item_unavailable")

@@ -2,6 +2,7 @@ from error_body import err
 import base64
 import importlib.util
 import json
+from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 from pathlib import Path
 from unittest.mock import Mock
@@ -166,6 +167,7 @@ def public_item(item):
     } | {"alcohol": item.get("alcohol") is True} | {
         "availableFrom": item.get("availableFrom"),
         "availableUntil": item.get("availableUntil"),
+        "inactiveUntil": item.get("inactiveUntil"),
         "station": item.get("station"),
         "components": item.get("components") or [],
         "allergens": [],
@@ -1785,3 +1787,142 @@ def test_routing_fields_are_validated_and_stored(app_and_table):
                 {"components": [{"name": "x"}] * 9}):
         assert app.handler(make_event(method="POST", body={**valid_body(), **bad}), None)["statusCode"] == 400
     assert get_item(menu_table)["components"][1] == {"name": "Läsk", "station": "bar"}
+
+
+# --- inactiveUntil: timed deactivation ---------------------------------------------------
+
+def _future(**delta):
+    return (datetime.now(timezone.utc) + timedelta(**delta)).isoformat(timespec="seconds").replace("+00:00", "Z")
+
+
+PAUSE_ERROR = "inactiveUntil must be a future UTC date-time within 366 days, or null"
+
+
+def test_create_inactive_with_a_pause_stores_and_returns_it(app_and_table):
+    app, menu_table = app_and_table
+    until = _future(days=1)
+    response = app.handler(make_event(method="POST", body={**valid_body(active=False), "inactiveUntil": until}), None)
+    assert response["statusCode"] == 201
+    assert response_body(response)["inactiveUntil"] == until
+    assert menu_table.scan()["Items"][0]["inactiveUntil"] == until
+
+
+def test_create_without_a_pause_returns_null(app_and_table):
+    app, menu_table = app_and_table
+    body = response_body(app.handler(make_event(method="POST", body=valid_body(active=False)), None))
+    assert body["inactiveUntil"] is None
+    assert "inactiveUntil" not in menu_table.scan()["Items"][0]
+
+
+@pytest.mark.parametrize("value", [
+    "2020-01-01T10:00:00Z", "2999-01-01T10:00:00Z", "2030-01-01T10:00:00", "2030-01-01T10:00:00+01:00", 5, "x",
+])
+def test_create_rejects_a_bad_pause(app_and_table, value):
+    app, menu_table = app_and_table
+    response = app.handler(make_event(method="POST", body={**valid_body(active=False), "inactiveUntil": value}), None)
+    assert_response(response, 400, err(PAUSE_ERROR))
+    assert menu_table.scan()["Items"] == []
+
+
+def test_create_active_with_a_pause_is_refused(app_and_table):
+    app, menu_table = app_and_table
+    response = app.handler(make_event(method="POST", body={**valid_body(active=True),
+                                                           "inactiveUntil": _future(days=1)}), None)
+    assert response["statusCode"] == 400
+    assert menu_table.scan()["Items"] == []
+
+
+def test_put_switch_off_with_a_pause(app_and_table):
+    app, menu_table = app_and_table
+    put_item(menu_table)
+    until = _future(hours=30)
+    response = app.handler(make_event(method="PUT", proxy=f"items/{ITEM_ID}",
+                                      body={"active": False, "inactiveUntil": until}), None)
+    assert response["statusCode"] == 200
+    body = response_body(response)
+    assert body["active"] is False and body["inactiveUntil"] == until
+    assert get_item(menu_table)["inactiveUntil"] == until
+
+
+def test_put_switch_on_clears_the_pause(app_and_table):
+    app, menu_table = app_and_table
+    put_item(menu_table, menu_item(active=False, inactiveUntil=_future(days=2)))
+    response = app.handler(make_event(method="PUT", proxy=f"items/{ITEM_ID}", body={"active": True}), None)
+    assert response["statusCode"] == 200
+    assert response_body(response)["inactiveUntil"] is None
+    assert "inactiveUntil" not in get_item(menu_table)
+
+
+def test_put_switch_on_with_a_pause_in_the_body_is_400(app_and_table):
+    app, menu_table = app_and_table
+    stored = menu_item(active=False, inactiveUntil=_future(days=2))
+    put_item(menu_table, stored)
+    response = app.handler(make_event(method="PUT", proxy=f"items/{ITEM_ID}",
+                                      body={"active": True, "inactiveUntil": _future(days=1)}), None)
+    assert response["statusCode"] == 400
+    assert get_item(menu_table) == stored
+
+
+def test_put_switch_off_without_the_field_means_indefinitely(app_and_table):
+    app, menu_table = app_and_table
+    put_item(menu_table, menu_item(active=False, inactiveUntil=_future(days=2)))
+    response = app.handler(make_event(method="PUT", proxy=f"items/{ITEM_ID}", body={"active": False}), None)
+    assert response["statusCode"] == 200
+    assert response_body(response)["inactiveUntil"] is None
+    assert "inactiveUntil" not in get_item(menu_table)
+
+
+def test_put_null_makes_a_timed_pause_indefinite(app_and_table):
+    app, menu_table = app_and_table
+    put_item(menu_table, menu_item(active=False, inactiveUntil=_future(days=2)))
+    response = app.handler(make_event(method="PUT", proxy=f"items/{ITEM_ID}",
+                                      body={"active": False, "inactiveUntil": None}), None)
+    assert response["statusCode"] == 200
+    assert "inactiveUntil" not in get_item(menu_table)
+
+
+def test_put_changes_the_pause_of_an_inactive_dish_without_active_in_body(app_and_table):
+    app, menu_table = app_and_table
+    put_item(menu_table, menu_item(active=False, inactiveUntil=_future(days=2)))
+    until = _future(days=5)
+    response = app.handler(make_event(method="PUT", proxy=f"items/{ITEM_ID}", body={"inactiveUntil": until}), None)
+    assert response["statusCode"] == 200
+    assert get_item(menu_table)["inactiveUntil"] == until
+
+
+def test_put_other_field_keeps_the_stored_pause(app_and_table):
+    app, menu_table = app_and_table
+    until = _future(days=2)
+    put_item(menu_table, menu_item(active=False, inactiveUntil=until))
+    response = app.handler(make_event(method="PUT", proxy=f"items/{ITEM_ID}", body={"name": "Nytt namn"}), None)
+    assert response["statusCode"] == 200
+    assert get_item(menu_table)["inactiveUntil"] == until
+
+
+@pytest.mark.parametrize("value", ["2020-01-01T10:00:00Z", "2999-01-01T10:00:00Z", "2030-01-01T10:00:00", 5, True])
+def test_put_rejects_a_bad_pause(app_and_table, value):
+    app, menu_table = app_and_table
+    stored = menu_item(active=False)
+    put_item(menu_table, stored)
+    response = app.handler(make_event(method="PUT", proxy=f"items/{ITEM_ID}",
+                                      body={"active": False, "inactiveUntil": value}), None)
+    assert_response(response, 400, err(PAUSE_ERROR))
+    assert get_item(menu_table) == stored
+
+
+def test_put_pause_on_an_active_dish_is_refused(app_and_table):
+    app, menu_table = app_and_table
+    put_item(menu_table)
+    response = app.handler(make_event(method="PUT", proxy=f"items/{ITEM_ID}",
+                                      body={"inactiveUntil": _future(days=1)}), None)
+    assert response["statusCode"] == 400
+    assert "inactiveUntil" not in get_item(menu_table)
+
+
+def test_a_lapsed_stored_pause_is_still_returned_as_stored(app_and_table):
+    app, menu_table = app_and_table
+    lapsed = "2026-01-01T05:00:00Z"
+    put_item(menu_table, menu_item(active=False, inactiveUntil=lapsed))
+    response = app.handler(make_event(method="PUT", proxy=f"items/{ITEM_ID}", body={"name": "Nytt namn"}), None)
+    assert response["statusCode"] == 200
+    assert response_body(response)["inactiveUntil"] == lapsed and response_body(response)["active"] is False

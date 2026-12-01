@@ -791,6 +791,8 @@ def test_campaign_footer_names_the_legal_sender(env):
     {"availableUntil": "2020-01-01T00:00:00Z"},
     {"availableFrom": "2999-01-01T00:00:00Z"},
     {"availableUntil": "not a date"},
+    {"active": False, "inactiveUntil": "2999-01-01T00:00:00Z"},
+    {"active": False},
 ])
 def test_dish_blocks_skip_dishes_guests_cannot_order(env, fields):
     fn = load("marketing")
@@ -801,6 +803,15 @@ def test_dish_blocks_skip_dishes_guests_cannot_order(env, fields):
     assert "Pumpasoppa" not in out["html"]
     env.menu.put_item(Item={"PK": f"LOCATION#{LOC_A}", "SK": "MENU#dish-1", "menuItemId": "dish-1",
                             "name": "Pumpasoppa", "price": Decimal(145), "active": True})
+    assert "Pumpasoppa" in body_of(admin(fn, "POST", "/marketing/preview", {"template": TEMPLATE}))["html"]
+
+
+def test_dish_block_returns_when_a_timed_pause_has_lapsed(env):
+    fn = load("marketing")
+    draft(env, fn)
+    env.menu.put_item(Item={"PK": f"LOCATION#{LOC_A}", "SK": "MENU#dish-1", "menuItemId": "dish-1",
+                            "name": "Pumpasoppa", "price": Decimal(145), "active": False,
+                            "inactiveUntil": "2020-01-01T00:00:00Z"})
     assert "Pumpasoppa" in body_of(admin(fn, "POST", "/marketing/preview", {"template": TEMPLATE}))["html"]
 
 

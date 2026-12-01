@@ -4,15 +4,24 @@ schedule window ``availableFrom`` / ``availableUntil`` on ``MENU#`` items.
 Both schedule fields are UTC strings ("2026-03-29T01:00:00Z"); a missing
 attribute means no bound. The window is [availableFrom, availableUntil):
 the start is inclusive, the end exclusive ("until 14:00" is gone at 14:00).
-Toggle off always wins. Read time decides visibility, no jobs flip flags.
+Toggle off wins over the window. Read time decides visibility, no jobs flip flags.
+
+``inactiveUntil`` (UTC string, only meaningful while ``active`` is false) is a
+different concept from the window: a pause that ends by itself. While
+active=false and now < inactiveUntil the dish is unavailable; once it has
+lapsed the stored flag is ignored and the window still applies. A missing
+value means paused until someone switches the dish on. Nothing writes back;
+every reader goes through is_available.
 """
 
 import re
 import secrets
 from decimal import Decimal
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 SCHEDULE_FIELDS = ("availableFrom", "availableUntil")
+PAUSE_FIELD = "inactiveUntil"
+PAUSE_MAX_DAYS = 366
 
 
 def parse_utc(value):
@@ -57,10 +66,25 @@ def validate_schedule(body, stored=None):
     return fields
 
 
+def is_paused(item, now):
+    """True while a dish is switched off (indefinitely or until a future
+    ``inactiveUntil``). A malformed stored value raises ValueError."""
+    if item.get("active") is True:
+        return False
+    until = item.get(PAUSE_FIELD)
+    return until is None or now < parse_utc(until)
+
+
+def effective_active(item, now):
+    """The manual toggle as seen at ``now``: a lapsed pause counts as on.
+    No schedule window (see is_available)."""
+    return not is_paused(item, now)
+
+
 def is_available(item, now):
     """True when a guest may see and order the dish at ``now`` (aware UTC).
     A malformed stored bound raises ValueError."""
-    if item.get("active") is not True:
+    if is_paused(item, now):
         return False
     start, end = item.get("availableFrom"), item.get("availableUntil")
     if start is not None and now < parse_utc(start):
@@ -68,6 +92,33 @@ def is_available(item, now):
     if end is not None and now >= parse_utc(end):
         return False
     return True
+
+
+def validate_pause(body, stored, now):
+    """The ``inactiveUntil`` change for a create or partial PUT: {} (leave as
+    is) or {"inactiveUntil": normalised string or None}. Resulting active
+    true clears the pause (a non-null value with it is refused); switching to
+    false without the field clears an old value ("Tills vidare")."""
+    stored = stored or {}
+    message = "inactiveUntil must be a future UTC date-time within 366 days, or null"
+    active = body["active"] if "active" in body else stored.get("active")
+    value = body.get(PAUSE_FIELD)
+    if active is True:
+        if value is not None:
+            raise ValueError("inactiveUntil needs active to be false")
+        return {PAUSE_FIELD: None} if stored.get(PAUSE_FIELD) is not None else {}
+    if PAUSE_FIELD not in body:
+        # Turning a dish off again without a time means indefinitely.
+        return {PAUSE_FIELD: None} if "active" in body and stored.get(PAUSE_FIELD) is not None else {}
+    if value is None:
+        return {PAUSE_FIELD: None}
+    try:
+        until = parse_utc(value)
+    except ValueError:
+        raise ValueError(message) from None
+    if until <= now or until > now + timedelta(days=PAUSE_MAX_DAYS):
+        raise ValueError(message)
+    return {PAUSE_FIELD: _format(until)}
 
 
 # --- kitchen ticket routing (shared/routing.py) ----------------------------------

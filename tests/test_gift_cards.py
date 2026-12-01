@@ -355,6 +355,42 @@ def test_list_detail_and_liability(env):
     assert http_call(env, "GET", "/tenant/gift-cards/{cardId}", params={"cardId": card_id}, claims=OWNER_B)[0] == 404
 
 
+def test_list_searches_by_the_last_four_code_characters(env):
+    code1, _ = issue(env)
+    code2, _ = issue(env, P2, amount=250)
+    while code1[-4:] == code2[-4:]:  # two random codes: make the tails differ
+        code2, _ = issue(env, P2 + "x", amount=250)
+    tail1, tail2 = code1[-4:], code2[-4:]
+
+    def found(q, **extra):
+        status, body = http_call(env, "GET", "/tenant/gift-cards", query={"q": q, **extra}, claims=OWNER_A)
+        assert status == 200
+        return [c["last4"] for c in body["cards"]], body
+
+    assert found(tail1)[0] == [tail1]
+    assert found(tail2.lower())[0] == [tail2]  # case
+    assert found(f"  {tail1[:2]}-{tail1[2:]} ")[0] == [tail1]  # dash and spaces
+    assert found(code1)[0] == [tail1]  # the whole code as printed
+    assert tail1 in found(tail1[-2:])[0]  # shorter text matches the end ...
+    assert tail1 in found(tail1[0])[0] and tail1 in found(tail1[:3])[0]  # ... and the start: filters as you type
+    assert tail1 in found(tail1[1:3])[0]  # anywhere in the last four
+    assert found(f"****{tail1}")[0] == [tail1]  # a copied mask
+    assert found("zzzz!")[0] == []  # not a code character: nothing, not everything
+    assert sorted(found("")[0]) == sorted([tail1, tail2])  # empty q = no filter
+    names, body = found(tail1)
+    assert body["liabilitySek"] == 750  # the liability stays the whole tenant's
+    assert found(tail1, status="used")[0] == []  # status and search combine
+    assert found(tail1, status="active")[0] == [tail1]
+    assert http_call(env, "GET", "/tenant/gift-cards", query={"q": tail1}, claims=STAFF_A)[1]["error"] == "no_access"
+
+
+def test_search_tail_normalises_like_the_guest_code():
+    assert gc.search_tail("ab-cd") == "ABCD"
+    assert gc.search_tail("o0il") == "0011"
+    assert gc.search_tail("1234-5678-9ABC-DEF0") == "DEF0"
+    assert gc.search_tail("") == "" and gc.search_tail(None) == "" and gc.search_tail("U!") == ""
+
+
 def test_adjust_extends_once(env):
     _, card_id = issue(env)
     path = "/tenant/gift-cards/{cardId}/adjust"

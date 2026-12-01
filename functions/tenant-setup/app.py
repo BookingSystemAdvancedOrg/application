@@ -56,10 +56,10 @@ from datetime import datetime, timezone
 from decimal import Decimal
 
 import boto3
-from boto3.dynamodb.conditions import Attr, Key
+from boto3.dynamodb.conditions import Key
 from botocore.exceptions import BotoCoreError, ClientError
 
-from shared import dpa, events, http, tenant
+from shared import dpa, events, http, menu, tenant
 from shared import setup_checklist as rule
 from shared.dynamo import client as ddb_client
 from shared.dynamo import table
@@ -122,9 +122,26 @@ def _has_hours(row):
 
 
 def _menu_items(location_id):
+    """Dishes on the menu now: active, or paused with a lapsed inactiveUntil
+    (shared/menu.effective_active). Read time decides, nothing flips flags."""
     tbl = table(os.environ["MENU_TABLE_NAME"])
-    return _count(tbl, KeyConditionExpression=Key("PK").eq(f"LOCATION#{location_id}") & Key("SK").begins_with("MENU#"),
-                  FilterExpression=Attr("active").eq(True))
+    now = datetime.now(timezone.utc)
+    request = {
+        "KeyConditionExpression": Key("PK").eq(f"LOCATION#{location_id}") & Key("SK").begins_with("MENU#"),
+        "ProjectionExpression": "#a, inactiveUntil",
+        "ExpressionAttributeNames": {"#a": "active"},
+    }
+    total = 0
+    while True:
+        page = tbl.query(**request)
+        for row in page.get("Items") or []:
+            try:
+                total += menu.effective_active(row, now)
+            except ValueError:
+                continue
+        if "LastEvaluatedKey" not in page:
+            return total
+        request["ExclusiveStartKey"] = page["LastEvaluatedKey"]
 
 
 def _printers(location_id):

@@ -364,7 +364,8 @@ def _send(event):
         c.head_update(item, sets=["sentToCustomerAt = :now", "notice = :n", "updatedAt = :now",
                                   "guestOfferSent = :gs"],
                       values={":now": c.iso(now), ":n": c.offer_sent_notice(item, now, version), ":gs": True}),
-        c.audit_put(item["requestId"], "offer_sent_to_customer", ctx.sub, now, version=version),
+        c.audit_put(item["requestId"], "offer_sent_to_customer", ctx.sub, now, version=version,
+                    channels=c.guest_channels(item)),
     ])
     logger.info(json.dumps({"catering": "offer_sent_to_customer", "requestId": item["requestId"], "version": version}))
     return http.respond(200, _staff(c.load(location_id, item["requestId"])))
@@ -464,7 +465,8 @@ def _version(event):
                                   **{"from": f"{item.get('deliveryDate')} {item.get('deliveryTime')}",
                                      "to": f"{day} {time_}"}))
     if customer_first:
-        audits.append(c.audit_put(item["requestId"], "offer_sent_to_customer", ctx.sub, now, version=version))
+        audits.append(c.audit_put(item["requestId"], "offer_sent_to_customer", ctx.sub, now, version=version,
+                                  channels=c.guest_channels(item)))
     try:
         c.transact([
             {"Put": {"TableName": c.history_table(), "Item": c.serialize(offer_item),

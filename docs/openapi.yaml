@@ -1384,7 +1384,11 @@ paths:
       description: |
         Returns only the menu items a guest can order now (`active` and
         inside the optional availableFrom/availableUntil window, evaluated
-        per request) in a customer-facing shape. Audit
+        per request; a dish switched off with a timed `inactiveUntil` returns
+        by itself when that time has passed) in a customer-facing shape. This
+        response is `Cache-Control: no-store` and read per request, so the
+        maximum staleness is 0 s (should an edge cache ever be added, at most
+        60 s). `inactiveUntil` is never part of the guest shape. Audit
         fields and internal DynamoDB keys are not exposed. An empty menu and
         an unknown location both produce an empty list because this Lambda is
         not permitted to read the Location table. Item ordering is not
@@ -12927,6 +12931,8 @@ components:
           $ref: '#/components/schemas/MenuScheduleBound'
         availableUntil:
           $ref: '#/components/schemas/MenuScheduleBound'
+        inactiveUntil:
+          $ref: '#/components/schemas/MenuInactiveUntil'
         station:
           type: string
           nullable: true
@@ -12994,6 +13000,26 @@ components:
         set, availableUntil must be after availableFrom, also against the
         stored value in a partial PUT (400).
 
+    MenuInactiveUntil:
+      type: string
+      format: date-time
+      nullable: true
+      pattern: 'Z$'
+      example: '2026-12-03T13:00:00Z'
+      description: |
+        Optional end of a timed deactivation, UTC (must end in `Z`). Only
+        meaningful while `active` is false: null or omitted = off until
+        someone switches the dish on. A different concept from
+        availableFrom/availableUntil (a visibility window): this is a pause
+        that ends by itself. Once it has passed, the dish is available again
+        with no job or write (read-time check, `active` stays false as
+        stored). Writes (400 `invalid_request` text "inactiveUntil must be a
+        future UTC date-time within 366 days, or null"): must be after now and
+        at most 366 days ahead; with `active` true the field is cleared and a
+        non-null value in the same body is 400; switching `active` to false
+        without the field clears an old value (indefinite). Returned to
+        staff as stored (also when lapsed); never returned to guests.
+
     MenuItemCreateRequest:
       allOf:
         - $ref: '#/components/schemas/MenuItemEditableFields'
@@ -13056,6 +13082,8 @@ components:
           $ref: '#/components/schemas/MenuScheduleBound'
         availableUntil:
           $ref: '#/components/schemas/MenuScheduleBound'
+        inactiveUntil:
+          $ref: '#/components/schemas/MenuInactiveUntil'
         station:
           type: string
           nullable: true

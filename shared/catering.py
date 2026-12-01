@@ -1440,6 +1440,14 @@ def guest_saw_offer(item):
     return bool(item.get("guestOfferSent")) or offer_at_customer(item)
 
 
+def guest_channels(item):
+    """How the guest hears about an offer: the e-mail always (when the request
+    has one), the SMS only to a Nordic mobile number (sms.textable), the same
+    test the notification uses. A landline or foreign number: e-mail only."""
+    from shared import sms  # local: sms reads the environment, catering is imported everywhere
+    return ["email"] * bool(item.get("customerEmail")) + ["sms"] * bool(sms.textable(item.get("customerPhone")))
+
+
 def offer_sent_notice(item, now, version, **extra):
     """catering_offer_sent for version; revised only when an earlier version
     actually reached the guest (not by version number: restaurant first can
@@ -1581,6 +1589,7 @@ def staff_view(item):
     if offer_at_customer(item):
         # Versions from before the send step went out on the restaurant's signature.
         view["sentToCustomerAt"] = item.get("sentToCustomerAt") or item["restaurantSignedAt"]
+        view["guestChannels"] = guest_channels(item)  # what the guest was told by (e-post, sms)
     else:
         view.pop("sentToCustomerAt", None)
     return view

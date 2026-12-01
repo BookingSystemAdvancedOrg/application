@@ -121,6 +121,7 @@ ENV_VARS:
     RESERVATION_LINK_KEY_SECRET_ARN,
     SMS_ALLOWED_PREFIXES (optional, comma-separated, default the Nordic codes),
     MAIL_OUTBOX_BUCKET_NAME (dev only, optional - see "Dev mail outbox"),
+    DEV_MAIL_ALLOWLIST, DEV_SMS_ALLOWLIST (dev only, optional, real sends for testers),
     SES_CONFIGURATION_SET (optional, the transactional SES configuration set),
     REQUEST_GUARD_TABLE_NAME (optional, sent markers; unset: no marker)
 
@@ -129,7 +130,9 @@ DEV MAIL OUTBOX:
     never in prod) every email is saved to that bucket as JSON instead of
     being sent through SES, and every SMS too: an SMS is only really sent in
     dev to a number in DEV_SMS_ALLOWLIST (comma-separated E.164, optional;
-    then it is also copied there). The operator console lists them ("Mail outbox"). Keys are
+    then it is also copied there). An email is only really sent in dev to an
+    address or @domain in DEV_MAIL_ALLOWLIST (shared/dev_mail.py; then it is
+    also copied there). The operator console lists them ("Mail outbox"). Keys are
     outbox/<inverted epoch ms>-<id>.json so a listing is newest first.
     ENVIRONMENT=prod ignores the setting.
 
@@ -166,7 +169,7 @@ from botocore.exceptions import BotoCoreError, ClientError
 
 from shared import catering, catering_messages, finance, manage_link, messages
 from shared import contracts, marketing, order_messages, orders, site, sms, tenant
-from shared import calendar_invite, dynamo
+from shared import calendar_invite, dev_mail, dynamo
 
 logger = logging.getLogger()
 logger.setLevel(logging.INFO)
@@ -310,9 +313,24 @@ def _send_email(to, subject, text, html_body, *, source, reply_to, tenant_id=Non
                  "subject": subject, "text": text, "html": html_body}
         if attachments:
             entry["attachments"] = [{"filename": f, "contentType": c, "content": d} for f, c, d in attachments]
+        if dev_mail.allows(to):
+            # Dev tester: the real email goes out (DEV_MAIL_ALLOWLIST) and the outbox keeps a
+            # best-effort copy, like an allowlisted SMS.
+            _ses_send(to, subject, text, html_body, source=source, reply_to=reply_to, attachments=attachments)
+            finance.count(tenant_id, emails=1, location_id=location_id)
+            try:
+                _to_outbox(bucket, entry)
+            except (BotoCoreError, ClientError):
+                logger.warning("could not copy the email to the dev mail outbox", exc_info=True)
+            return
         _to_outbox(bucket, entry)
         finance.count(tenant_id, emails=1, location_id=location_id)
         return
+    _ses_send(to, subject, text, html_body, source=source, reply_to=reply_to, attachments=attachments)
+    finance.count(tenant_id, emails=1, location_id=location_id)
+
+
+def _ses_send(to, subject, text, html_body, *, source, reply_to, attachments=None):
     if attachments:
         # SES v2 SendEmail with raw content: the same ses:SendEmail action
         # and configuration set as the simple path, so no IAM change.
@@ -324,7 +342,6 @@ def _send_email(to, subject, text, html_body, *, source, reply_to, tenant_id=Non
             FromEmailAddress=source, Destination={"ToAddresses": [to]},
             Content={"Raw": {"Data": raw}}, **extra,
         )
-        finance.count(tenant_id, emails=1, location_id=location_id)
         return
     message = {"Subject": {"Data": subject, "Charset": "UTF-8"},
                "Body": {"Text": {"Data": text, "Charset": "UTF-8"}}}
@@ -337,7 +354,6 @@ def _send_email(to, subject, text, html_body, *, source, reply_to, tenant_id=Non
         Source=source, Destination={"ToAddresses": [to]}, Message=message,
         ReplyToAddresses=reply_to, **extra,
     )
-    finance.count(tenant_id, emails=1, location_id=location_id)
 
 
 def _sms_prefixes():
@@ -695,7 +711,12 @@ def _catering(record):
     admin_link = catering.admin_url(os.environ.get("ADMIN_DASHBOARD_URL"), new)
     source = _from_address(tenant_row, location)
     owner_email, owner_phone = _owner_contacts(tenant_row, location)
-    phone = new.get("customerPhone") if sms_allowed(new.get("customerPhone")) else None
+    # The guest's SMS is the second channel (the e-mail may land in spam): Nordic mobile numbers
+    # only. A landline or a foreign number gets the e-mail alone.
+    phone = new.get("customerPhone") if sms.textable(new.get("customerPhone")) else None
+    if guest_sms and new.get("customerPhone") and not phone:
+        logger.info(json.dumps({"guestChannel": "guest_sms", "reason": "not_textable",
+                                "requestId": new.get("requestId"), "notice": kind}))
     steps = []
     # Owner steps first: the owner has to act on these notices, so a transient
     # failure there retries the whole record while nothing has gone out yet.

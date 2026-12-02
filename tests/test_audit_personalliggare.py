@@ -268,7 +268,7 @@ def test_export_too_large_is_refused_with_a_clear_error(env, monkeypatch):
     for _ in range(3):
         check(env, "check-in", person=P_HELPER)
         check(env, "check-out", person=P_HELPER)
-    monkeypatch.setattr(env.api, "EXPORT_MAX_BYTES", 2000)
+    monkeypatch.setattr(env.api, "EXPORT_MAX_BYTES", 400)
     status, body = call(env, "GET", BASE + "/export", query={"from": DAY, "to": DAY})
     assert (status, body["code"], body["field"]) == (400, "export_too_large", "from")
     assert "message" not in body  # the documented ErrorResponse: clients map the code

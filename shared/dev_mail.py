@@ -1,30 +1,52 @@
-"""Dev only: which email recipients still get a REAL send while the dev mail
-outbox holds everything else (DEV_MAIL_ALLOWLIST, mirrors DEV_SMS_ALLOWLIST).
+"""Dev only: who gets a REAL email or SMS while the dev mail outbox keeps a copy.
 
-DEV_MAIL_ALLOWLIST is comma-separated: a full address (tester@example.se) or
-a whole domain written @example.se. Matching is case-insensitive. Dev twins
-hold copies of real guests' addresses, so nothing outside the list is ever
-mailed in dev; testers put their own address (or company domain) in it to
-receive their own test mails. The outbox copy is always kept.
+Dev twins carry fake data only (fiction phone numbers, test addresses), and testers
+type their own contacts when they book, order or buy in dev. So dev sends for real
+to everyone, like prod, except to recipients that are clearly fiction: a number in
+the PTS range reserved for fiction, or an address at a reserved test domain
+(example.*, .test, .invalid, .localhost). Those only land in the outbox.
 
-ENVIRONMENT=prod ignores the setting: prod never has an outbox, every email
-is sent.
+The outbox copy of every message is always kept (best effort) so the Booqy
+Console "Mail outbox" shows what dev sent. ENVIRONMENT=prod never uses any of
+this: prod has no outbox and sends everything.
 """
 
 import os
 
+# PTS numbers reserved for fiction (E.164, inclusive); the same ranges as the dev twin seeder.
+FICTION_PHONES = (("+46701740605", "+46701740699"), ("+46313900600", "+46313900699"),
+                  ("+46846500400", "+46846500499"), ("+46406280400", "+46406280499"),
+                  ("+46980319200", "+46980319299"))
+RESERVED_TLDS = ("test", "invalid", "localhost", "example")
 
-def entries():
-    raw = os.environ.get("DEV_MAIL_ALLOWLIST") or ""
-    return {p.strip().lower() for p in raw.split(",") if p.strip()}
+
+def _is_prod():
+    return os.environ.get("ENVIRONMENT") == "prod"
 
 
-def allows(address):
-    """True when `address` is on the dev allowlist (never in prod)."""
-    if os.environ.get("ENVIRONMENT") == "prod" or not isinstance(address, str):
+def fiction_phone(phone):
+    if not isinstance(phone, str):
         return False
-    address = address.strip().lower()
-    if "@" not in address:
+    number = "".join(ch for ch in phone if ch.isdigit() or ch == "+")
+    if number.startswith("00"):
+        number = "+" + number[2:]
+    elif number.startswith("0"):
+        number = "+46" + number[1:]
+    return any(len(number) == len(low) and low <= number <= high for low, high in FICTION_PHONES)
+
+
+def fiction_address(address):
+    if not isinstance(address, str) or "@" not in address:
         return False
-    listed = entries()
-    return address in listed or "@" + address.rsplit("@", 1)[1] in listed
+    labels = address.strip().lower().rsplit("@", 1)[1].split(".")
+    return "example" in labels or labels[-1] in RESERVED_TLDS
+
+
+def deliver_email(address):
+    """True when dev should really send `address` (never called in prod)."""
+    return not _is_prod() and isinstance(address, str) and "@" in address and not fiction_address(address)
+
+
+def deliver_sms(phone):
+    """True when dev should really send an SMS to `phone` (never called in prod)."""
+    return not _is_prod() and isinstance(phone, str) and not fiction_phone(phone)

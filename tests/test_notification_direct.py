@@ -13,15 +13,28 @@ SMS = {"version": 1, "kind": "waitlist.offered", "tenantId": TENANT_A, "location
        "to": "+46701234567", "text": "Ditt bord är klart.", "replyTo": None}
 
 
-def test_email_through_the_outbox_in_dev(env, monkeypatch, caplog):
+def test_email_to_a_normal_address_is_sent_in_dev_and_copied(env, monkeypatch, caplog):
     module, ses, sns = env
     s3 = _outbox(monkeypatch)
     caplog.set_level("INFO")
-    assert module.handler({"notice": EMAIL}, None) == {"status": "sent"}
+    notice = {**EMAIL, "to": "buyer@gmail.com"}
+    assert module.handler({"notice": notice}, None) == {"status": "sent"}
+    (call,) = ses.calls
+    assert call["Destination"]["ToAddresses"] == ["buyer@gmail.com"]
     (mail,) = _saved(s3)
-    assert mail["to"] == "buyer@example.se" and mail["subject"] == "Ditt presentkort"
+    assert mail["to"] == "buyer@gmail.com" and mail["subject"] == "Ditt presentkort"
     assert "Roma" in mail["from"] and "no-reply@mail.example.se" in mail["from"]
     assert mail["replyTo"] == ["soder@roma.se"] and mail["html"] == "<p>Koden</p>"
+    assert "buyer@gmail.com" not in caplog.text and "ABCD-1234" not in caplog.text
+
+
+def test_email_to_a_fiction_address_is_only_in_the_outbox_in_dev(env, monkeypatch, caplog):
+    module, ses, sns = env
+    s3 = _outbox(monkeypatch)
+    caplog.set_level("INFO")
+    assert module.handler({"notice": EMAIL}, None) == {"status": "sent"}  # buyer@example.se
+    (mail,) = _saved(s3)
+    assert mail["to"] == "buyer@example.se" and mail["subject"] == "Ditt presentkort"
     assert ses.calls == []
     assert "buyer@example.se" not in caplog.text and "ABCD-1234" not in caplog.text
 
@@ -33,18 +46,17 @@ def test_reply_to_tenant_or_none(env):
     assert [c["ReplyToAddresses"] for c in ses.calls] == [["hej@roma.se"], []]
 
 
-def test_sms_in_dev_is_held_in_the_outbox(env, monkeypatch):
+def test_sms_to_a_fiction_number_is_held_in_the_outbox_in_dev(env, monkeypatch):
     module, _, sns = env
     s3 = _outbox(monkeypatch)
-    assert module.handler({"notice": SMS}, None) == {"status": "sent"}
+    assert module.handler({"notice": {**SMS, "to": "+46701740610"}}, None) == {"status": "sent"}
     assert sns.calls == []
-    assert [m["to"] for m in _saved(s3)] == ["+46701234567"]
+    assert [m["to"] for m in _saved(s3)] == ["+46701740610"]
 
 
-def test_sms_with_sender_name_and_outbox_copy(env, monkeypatch, caplog):
+def test_sms_to_a_normal_number_is_sent_in_dev_with_sender_name_and_outbox_copy(env, monkeypatch, caplog):
     module, _, sns = env
     s3 = _outbox(monkeypatch)
-    monkeypatch.setenv("DEV_SMS_ALLOWLIST", "+46701234567")
     caplog.set_level("INFO")
     assert module.handler({"notice": SMS}, None) == {"status": "sent"}
     (sent,) = sns.calls
@@ -108,37 +120,44 @@ def test_reservations_guarantee_link_kind_is_sent_and_answers_status(env, monkey
     assert len(sns.calls) == 1
 
 
-def test_dev_allowlisted_email_is_really_sent_and_copied(env, monkeypatch):
-    module, ses, _ = env
+def test_prod_sends_to_fiction_addresses_and_numbers_and_keeps_no_outbox(env, monkeypatch):
+    module, ses, sns = env
     s3 = _outbox(monkeypatch)
-    monkeypatch.setenv("DEV_MAIL_ALLOWLIST", "other@example.se, @Example.se")
-    assert module.handler({"notice": EMAIL}, None) == {"status": "sent"}
-    (call,) = ses.calls
-    assert call["Destination"]["ToAddresses"] == ["buyer@example.se"]
-    assert [m["to"] for m in _saved(s3)] == ["buyer@example.se"]
+    monkeypatch.setenv("ENVIRONMENT", "prod")
+    module.handler({"notice": EMAIL}, None)
+    module.handler({"notice": {**SMS, "to": "+46701740610"}}, None)
+    assert len(ses.calls) == 1 and len(sns.calls) == 1 and _saved(s3) == []
 
 
-def test_dev_email_off_the_allowlist_stays_in_the_outbox(env, monkeypatch):
+def test_dev_sandbox_refusal_is_not_an_error_for_a_direct_email(env, monkeypatch):
     module, ses, _ = env
     s3 = _outbox(monkeypatch)
-    monkeypatch.setenv("DEV_MAIL_ALLOWLIST", "tester@example.se, @other.se")
-    assert module.handler({"notice": EMAIL}, None) == {"status": "sent"}
+    ses.fail = [("MessageRejected", "Email address is not verified. The following identities failed the check "
+                                    "in region EU-NORTH-1: buyer@gmail.com")]
+    assert module.handler({"notice": {**EMAIL, "to": "buyer@gmail.com"}}, None) == {"status": "sent"}
     assert ses.calls == [] and len(_saved(s3)) == 1
 
 
-def test_prod_ignores_the_dev_mail_allowlist(env, monkeypatch):
-    module, ses, _ = env
-    s3 = _outbox(monkeypatch)
-    monkeypatch.setenv("ENVIRONMENT", "prod")
-    monkeypatch.setenv("DEV_MAIL_ALLOWLIST", "@example.se")
-    module.handler({"notice": EMAIL}, None)
-    assert len(ses.calls) == 1 and _saved(s3) == []
-
-
-def test_allowlisted_email_with_attachment_goes_through_sesv2(env, monkeypatch):
+def test_dev_throttling_is_still_an_error_for_a_direct_email(env, monkeypatch):
     module, ses, _ = env
     _outbox(monkeypatch)
-    monkeypatch.setenv("DEV_MAIL_ALLOWLIST", "buyer@example.se")
+    ses.fail = ["Throttling"]
+    with pytest.raises(ClientError):
+        module.handler({"notice": {**EMAIL, "to": "buyer@gmail.com"}}, None)
+
+
+def test_prod_sandbox_refusal_is_an_error_for_a_direct_email(env, monkeypatch):
+    module, ses, _ = env
+    _outbox(monkeypatch)
+    monkeypatch.setenv("ENVIRONMENT", "prod")
+    ses.fail = [("MessageRejected", "Email address is not verified.")]
+    with pytest.raises(ClientError):
+        module.handler({"notice": {**EMAIL, "to": "buyer@gmail.com"}}, None)
+
+
+def test_dev_email_with_attachment_goes_through_sesv2(env, monkeypatch):
+    module, ses, _ = env
+    s3 = _outbox(monkeypatch)
     sent = []
 
     class V2:
@@ -146,6 +165,6 @@ def test_allowlisted_email_with_attachment_goes_through_sesv2(env, monkeypatch):
             sent.append(kw)
 
     monkeypatch.setitem(module._clients, "sesv2", V2())
-    module._send_email("buyer@example.se", "S", "t", None, source="a@b.se", reply_to=[],
+    module._send_email("buyer@gmail.com", "S", "t", None, source="a@b.se", reply_to=[],
                        attachments=[("x.ics", "text/calendar", "BEGIN:VCALENDAR\r\n")])
-    assert len(sent) == 1 and ses.calls == []
+    assert len(sent) == 1 and ses.calls == [] and len(_saved(s3)) == 1

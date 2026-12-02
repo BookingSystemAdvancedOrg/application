@@ -121,20 +121,19 @@ ENV_VARS:
     RESERVATION_LINK_KEY_SECRET_ARN,
     SMS_ALLOWED_PREFIXES (optional, comma-separated, default the Nordic codes),
     MAIL_OUTBOX_BUCKET_NAME (dev only, optional - see "Dev mail outbox"),
-    DEV_MAIL_ALLOWLIST, DEV_SMS_ALLOWLIST (dev only, optional, real sends for testers),
     SES_CONFIGURATION_SET (optional, the transactional SES configuration set),
     REQUEST_GUARD_TABLE_NAME (optional, sent markers; unset: no marker)
 
 DEV MAIL OUTBOX:
     When MAIL_OUTBOX_BUCKET_NAME is set (infrastructure var.mail_outbox,
-    never in prod) every email is saved to that bucket as JSON instead of
-    being sent through SES, and every SMS too: an SMS is only really sent in
-    dev to a number in DEV_SMS_ALLOWLIST (comma-separated E.164, optional;
-    then it is also copied there). An email is only really sent in dev to an
-    address or @domain in DEV_MAIL_ALLOWLIST (shared/dev_mail.py; then it is
-    also copied there). The operator console lists them ("Mail outbox"). Keys are
-    outbox/<inverted epoch ms>-<id>.json so a listing is newest first.
-    ENVIRONMENT=prod ignores the setting.
+    never in prod) a copy of every email and SMS is saved to that bucket as
+    JSON (best effort). Dev sends for real to everyone, like prod, except to
+    fiction recipients (a PTS fiction number, an address at example.*, .test,
+    .invalid): those only land in the outbox (shared/dev_mail.py). While dev's
+    SES is in the sandbox an unverified recipient is refused by SES; that is
+    logged and the outbox copy is the record. The operator console lists the
+    outbox ("Mail outbox"). Keys are outbox/<inverted epoch ms>-<id>.json so a
+    listing is newest first. ENVIRONMENT=prod ignores the setting.
 
     FINANCE_TABLE_NAME -- finance table: +1 emails per email, and per SMS +1
         sms plus the message's parts (smsParts and by type: smsBooking,
@@ -161,7 +160,7 @@ import uuid
 from datetime import datetime, timedelta, timezone
 from email import policy
 from email.message import EmailMessage
-from email.utils import formataddr
+from email.utils import formataddr, parseaddr
 
 import boto3
 from boto3.dynamodb.types import TypeDeserializer
@@ -261,13 +260,6 @@ def _outbox_bucket():
     return os.environ.get("MAIL_OUTBOX_BUCKET_NAME") or None
 
 
-def _dev_sms_allowlist():
-    """Dev numbers that still get real SMS (DEV_SMS_ALLOWLIST, comma-separated
-    E.164). Everything else in dev only lands in the outbox."""
-    raw = os.environ.get("DEV_SMS_ALLOWLIST") or ""
-    return {p.strip() for p in raw.split(",") if p.strip()}
-
-
 def _to_outbox(bucket, entry):
     """Save one message to the dev outbox. A failure is retryable like SES."""
     now = _now()
@@ -313,11 +305,20 @@ def _send_email(to, subject, text, html_body, *, source, reply_to, tenant_id=Non
                  "subject": subject, "text": text, "html": html_body}
         if attachments:
             entry["attachments"] = [{"filename": f, "contentType": c, "content": d} for f, c, d in attachments]
-        if dev_mail.allows(to):
-            # Dev tester: the real email goes out (DEV_MAIL_ALLOWLIST) and the outbox keeps a
-            # best-effort copy, like an allowlisted SMS.
-            _ses_send(to, subject, text, html_body, source=source, reply_to=reply_to, attachments=attachments)
-            finance.count(tenant_id, emails=1, location_id=location_id)
+        if dev_mail.deliver_email(to):
+            # Dev sends for real (testers book and order with their own address) and the outbox
+            # keeps a best-effort copy. While dev's SES is in the sandbox an unverified
+            # recipient is refused: the outbox copy is then the record, not an error.
+            refused = False
+            try:
+                _ses_send(to, subject, text, html_body, source=source, reply_to=reply_to, attachments=attachments)
+            except ClientError as exc:
+                if not _sandbox_refusal(exc, to, source):
+                    raise
+                refused = True
+                logger.info("dev SES sandbox: recipient not verified, kept in the outbox only")
+            if not refused:  # SES sent nothing when it refused, so nothing is counted
+                finance.count(tenant_id, emails=1, location_id=location_id)
             try:
                 _to_outbox(bucket, entry)
             except (BotoCoreError, ClientError):
@@ -328,6 +329,26 @@ def _send_email(to, subject, text, html_body, *, source, reply_to, tenant_id=Non
         return
     _ses_send(to, subject, text, html_body, source=source, reply_to=reply_to, attachments=attachments)
     finance.count(tenant_id, emails=1, location_id=location_id)
+
+
+def _sandbox_refusal(exc, to, source):
+    """True only for an SES sandbox refusal of the RECIPIENT.
+
+    SES words an unverified sender the same way ("Email address is not verified. The following
+    identities failed the check in region X: a, b"), and that must stay an error. So the refusal
+    counts only when the listed identities include the recipient and not the From address (or its
+    domain). A message without the list cannot be told apart and is not swallowed."""
+    error = exc.response.get("Error", {})
+    message = error.get("Message") or ""
+    if error.get("Code") != "MessageRejected" or "not verified" not in message.lower():
+        return False
+    _, _, listed = message.partition(":")
+    if "failed the check" not in message.lower() or not listed.strip():
+        return False
+    identities = {i.strip().lower() for i in listed.split(",") if i.strip()}
+    sender = parseaddr(source)[1].lower()
+    sender_ids = {sender, sender.rpartition("@")[2]} - {""}
+    return parseaddr(to)[1].lower() in identities and not (identities & sender_ids)
 
 
 def _ses_send(to, subject, text, html_body, *, source, reply_to, attachments=None):
@@ -374,23 +395,23 @@ def _send_sms(phone, text, tenant_row, location_id=None, kind="booking"):
     if _SENDER_ID.fullmatch(sender) and re.search(r"[A-Za-z]", sender):
         attributes["AWS.SNS.SMS.SenderID"] = {"DataType": "String", "StringValue": sender.replace(" ", "")}
     bucket = _outbox_bucket()
-    held = bool(bucket) and phone not in _dev_sms_allowlist()
+    held = bool(bucket) and not dev_mail.deliver_sms(phone)  # dev: only fiction numbers are held back
     if not held:
         _client("sns").publish(PhoneNumber=phone, Message=text, MessageAttributes=attributes)
     # Counted in parts (what the restaurant is invoiced for) and by type, on
     # the Swedish day: the invoice's period runs from the 25th to the 24th.
     finance.count(tenant_row.get("tenantId"), location_id=location_id, day=finance.billing_day(),
                   **finance.sms_counters(sms.parts(text), kind))
-    if held:
-        # Dev: the SMS lives only in the outbox (dev twins hold copies of real
-        # guests' numbers, and every dev SMS costs money). A failure here is
-        # retryable like a failed publish.
-        _to_outbox(bucket, {"channel": "sms", "to": phone, "from": sender or None, "text": text})
-        return
     if bucket:
+        entry = {"channel": "sms", "to": phone, "from": sender or None, "text": text}
+        if held:
+            # A fiction number (dev twin data): the outbox is the only record. A failure is
+            # retryable like a failed publish.
+            _to_outbox(bucket, entry)
+            return
         # A copy for the outbox - best effort, the SMS itself already went out.
         try:
-            _to_outbox(bucket, {"channel": "sms", "to": phone, "from": sender or None, "text": text})
+            _to_outbox(bucket, entry)
         except (BotoCoreError, ClientError):
             logger.warning("could not copy the SMS to the dev mail outbox", exc_info=True)
 

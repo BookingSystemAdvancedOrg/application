@@ -72,3 +72,33 @@ beside this repo). The admin page title is "Personalliggare (under granskning)".
 - The legal points of ADR-H (scope, required fields, retention, offline
   behaviour, paper fallback wording, own-phone check-in): **needs legal review**.
 - No official Skatteverket export format is assumed.
+
+## Personal code (check in and out on a shared device)
+
+Status: proposed (ADR-H amendment, needs owner and legal sign-off); the page stays "under granskning".
+
+- A personal six-digit code belongs to a person in the ledger (not to a login). The owner creates or replaces it
+  (C3, `PUT /tenant/personalliggare/persons/{personId}/code`) or removes it (C4); a person with a login can do the
+  same for themselves (C5, C6) within 15 minutes of signing in (JWT `auth_time`). The code is always generated
+  (random, never trivial like 000000, 123456, 121212, 123123), unique in the tenant, never the identity number,
+  and is shown once: it is only in the response that set it (`Cache-Control: no-store`).
+- Stored only as `HMAC-SHA256(pepper, "plcode|v1|<tenant>|<code>")` in the state table (`CODE#<hmac>`,
+  `PCODE#<personId>`); the pepper is the Secrets Manager secret in `PERSONALLIGGARE_PEPPER_SECRET_ARN`
+  (`personalliggare/code-pepper`, generated once per environment by Terraform in CI through an ephemeral resource, not stored in state, never seeded by hand; rotation = bump `secret_string_wo_version`, which invalidates every code). Missing: the
+  code routes answer 503, the rest of the ledger works. Audit rows (`CODEAUDIT#`, 2 years) say who set, rotated or
+  removed a code and never hold a code or a hash. Setting a person inactive deletes the code.
+- On a tablet where any staff user is signed in (the DEVICE), C1 `code/lookup` takes the six digits and answers
+  `{ticket, name, present, since}`; C2 `code/register` takes the ticket (60 s, bound to tenant, location, device user and
+  person), `kind` and a `recordId`. The ledger row is the normal check-in/out (name, identity number snapshot,
+  employer, premises, server `recordedAt`) plus `method: "code"` and `deviceUserId`. Same `recordId` twice: the
+  stored result with 200; double check-in or out: 409 `already_checked_in` / `not_checked_in`.
+- Lockout: 5 wrong codes in 10 minutes from the same signed-in user or the same IP (30 for the whole location) lock
+  that device for 5 minutes (429 `code_locked`, `retryAfterSeconds`, `Retry-After`), answered without looking at the
+  code, also for a right one. A right code gives its attempt back. If the counter store cannot be reached the
+  lookup is refused (503), never allowed. Unknown, malformed, other-location and inactive codes get the same 422
+  `invalid_code`.
+- Views: `method` (`login` or `code`) is in H1, H5, the JSON export and H9; `deviceUserId` only in the identity views
+  (H5, H6 json, H9). The simple CSV is unchanged. No code appears in logs (`{route, outcome}` only), events, audit
+  rows, exports or error bodies.
+- Open for legal: whether a knowledge factor on a shared device meets the register's identity and reliability
+  requirements, and the risk that someone uses a colleague's code.

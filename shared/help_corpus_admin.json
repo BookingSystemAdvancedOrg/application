@@ -2029,6 +2029,38 @@
    "kind": "guide"
   },
   {
+   "id": "personalliggare-kod",
+   "route": "/personalliggare/kiosk",
+   "title": "Checka in och ut med personlig kod",
+   "audience": "all",
+   "feature": "personalliggare",
+   "keywords": [
+    "personlig kod",
+    "kod",
+    "sexsiffrig kod",
+    "kiosk",
+    "kioskläge",
+    "delad surfplatta",
+    "checka in med kod",
+    "pinkod"
+   ],
+   "answer": "Med en personlig kod med sex siffror checkar du in och ut på en delad surfplatta, även när någon annan är inloggad.",
+   "steps": [
+    "Ägaren skapar koden under Personalliggare, Personer: öppna personen och tryck Skapa kod. Koden visas bara en gång.",
+    "Slå in din kod på sifferknapparna i rutan Checka in med kod, eller i Kioskläge.",
+    "Kolla att ditt namn står rätt och tryck Checka in eller Checka ut.",
+    "Glömt koden? Ägaren trycker Byt kod. Du kan också byta din egen under Min kod."
+   ],
+   "actions": [
+    {
+     "id": "personalliggare-kiosk-open",
+     "label": "Öppna Kioskläge",
+     "to": "/personalliggare/kiosk"
+    }
+   ],
+   "kind": "guide"
+  },
+  {
    "id": "telefon-av-pa",
    "route": "/telefon",
    "title": "Stänga av eller slå på telefonassistenten",
@@ -5175,6 +5207,34 @@
    "area": "evenemang"
   },
   {
+   "id": "features-events-tickets-EvenemangPage:salda-biljetter:kpi",
+   "kind": "element",
+   "route": "/evenemang",
+   "title": "Sålda biljetter",
+   "where": "Evenemang",
+   "text": "",
+   "highlight": [
+    "help:kpi:salda-biljetter"
+   ],
+   "audience": "all",
+   "feature": "events",
+   "area": "evenemang"
+  },
+  {
+   "id": "features-events-tickets-EvenemangPage:intakt:kpi",
+   "kind": "element",
+   "route": "/evenemang",
+   "title": "Intäkt",
+   "where": "Evenemang",
+   "text": "",
+   "highlight": [
+    "help:kpi:intakt"
+   ],
+   "audience": "all",
+   "feature": "events",
+   "area": "evenemang"
+  },
+  {
    "id": "features-gift-cards-PresentkortPage:presentkortsskuld:kpi",
    "kind": "element",
    "route": "/presentkort",
@@ -5297,7 +5357,7 @@
    "hash": "utseende",
    "title": "Ljust eller mörkt",
    "where": "Inställningar, Den här enheten, Utseende och ljud",
-   "text": "Det som ligger bakom glaset: en färg eller en egen bild. Genomskinligt, där skrivbordet syns igenom, finns i skrivbordsappen.",
+   "text": "Det som ligger bakom glaset: Booqys bakgrund, en färg eller en egen bild.",
    "highlight": [
     "help:utseende:tema"
    ],
@@ -5310,7 +5370,7 @@
    "hash": "utseende",
    "title": "Bakgrund",
    "where": "Inställningar, Den här enheten, Utseende och ljud",
-   "text": "Det som ligger bakom glaset: en färg eller en egen bild. Genomskinligt, där skrivbordet syns igenom, finns i skrivbordsappen.",
+   "text": "Det som ligger bakom glaset: Booqys bakgrund, en färg eller en egen bild.",
    "highlight": [
     "help:utseende:bakgrund"
    ],

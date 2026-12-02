@@ -85,3 +85,46 @@ def test_outbox_sender_is_readable():
     encoded = formataddr((str(Header("Kåken Ö", "utf-8")), "noreply@mail.dev.booqy.se"))
     assert marketing_mail._plain(encoded) == "Kåken Ö <noreply@mail.dev.booqy.se>"
     assert marketing_mail._plain("noreply@mail.dev.booqy.se") == "noreply@mail.dev.booqy.se"
+
+
+class OkS3:
+    def __init__(self):
+        self.puts = []
+
+    def put_object(self, **kwargs):
+        self.puts.append(kwargs)
+
+
+def _dev_outbox(monkeypatch, ses):
+    s3 = OkS3()
+    monkeypatch.setitem(marketing_mail._clients, "s3", s3)
+    monkeypatch.setenv("ENVIRONMENT", "dev")
+    monkeypatch.setenv("MAIL_OUTBOX_BUCKET_NAME", "dev-outbox")
+    return s3
+
+
+def test_dev_keeps_an_outbox_copy_and_really_sends(ses, monkeypatch):
+    s3 = _dev_outbox(monkeypatch, ses)
+    assert marketing_mail.send(to="tester@gmail.com", subject="Kod", text="t", html_body="<p>t</p>",
+                               sender=marketing_mail.from_address("Bistro")) == "ses-1"
+    assert len(s3.puts) == 1 and len(ses.calls) == 1
+
+
+def test_dev_fiction_recipient_only_lands_in_the_outbox(ses, monkeypatch):
+    s3 = _dev_outbox(monkeypatch, ses)
+    out = _send()  # anna@example.se
+    assert out.startswith("outbox-") and len(s3.puts) == 1 and ses.calls == []
+
+
+def test_dev_sandbox_refusal_of_the_recipient_keeps_the_outbox_copy(ses, monkeypatch):
+    from botocore.exceptions import ClientError
+    s3 = _dev_outbox(monkeypatch, ses)
+
+    def refuse(**kwargs):
+        raise ClientError({"Error": {"Code": "MessageRejected", "Message":
+                                     "Email address is not verified. The following identities failed the check "
+                                     "in region EU-NORTH-1: tester@gmail.com"}}, "SendRawEmail")
+    ses.send_raw_email = refuse
+    out = marketing_mail.send(to="tester@gmail.com", subject="Kod", text="t", html_body="<p>t</p>",
+                              sender=marketing_mail.from_address("Bistro"))
+    assert out.startswith("outbox-") and len(s3.puts) == 1

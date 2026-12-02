@@ -21,6 +21,9 @@ from email.mime.text import MIMEText
 from email.utils import formataddr, make_msgid
 
 import boto3
+from botocore.exceptions import ClientError
+
+from shared import dev_mail
 
 _clients = {}
 _INVERT_MS = 10 ** 13 - 1
@@ -84,8 +87,13 @@ def _plain(address):
 
 
 def send(*, to, subject, text, html_body, sender, reply_to=None, unsubscribe_url=None, kind="marketing"):
-    """Sends one email. Returns the SES message id (or the outbox id in dev)."""
+    """Sends one email. Returns the SES message id (or the outbox id in dev).
+
+    Dev keeps a copy in the outbox and, like prod, really sends it unless the
+    recipient is fiction (shared/dev_mail.py). SES in dev is a sandbox, so a
+    recipient that is not verified there is refused: the outbox copy remains."""
     bucket = _outbox_bucket()
+    outbox_id = None
     if bucket:
         now = datetime.now(timezone.utc)
         message_id = f"{_INVERT_MS - int(now.timestamp() * 1000):013d}-{uuid.uuid4().hex[:12]}"
@@ -95,7 +103,9 @@ def send(*, to, subject, text, html_body, sender, reply_to=None, unsubscribe_url
         _client("s3").put_object(Bucket=bucket, Key=f"outbox/{message_id}.json",
                                  Body=json.dumps(body, ensure_ascii=False).encode("utf-8"),
                                  ContentType="application/json; charset=utf-8")
-        return f"outbox-{message_id}"
+        outbox_id = f"outbox-{message_id}"
+        if not dev_mail.deliver_email(to):
+            return outbox_id
     mime = build_mime(to=to, subject=subject, text=text, html_body=html_body, sender=sender,
                       reply_to=reply_to, unsubscribe_url=unsubscribe_url)
     params = {"Source": os.environ["NO_REPLY_EMAIL_ADDRESS"], "Destinations": [to],
@@ -103,4 +113,9 @@ def send(*, to, subject, text, html_body, sender, reply_to=None, unsubscribe_url
     config_set = os.environ.get("MARKETING_CONFIGURATION_SET")
     if config_set:
         params["ConfigurationSetName"] = config_set
-    return _client("ses").send_raw_email(**params)["MessageId"]
+    try:
+        return _client("ses").send_raw_email(**params)["MessageId"]
+    except ClientError as exc:
+        if outbox_id and dev_mail.sandbox_refusal(exc, to, os.environ["NO_REPLY_EMAIL_ADDRESS"]):
+            return outbox_id
+        raise

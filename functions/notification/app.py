@@ -332,23 +332,7 @@ def _send_email(to, subject, text, html_body, *, source, reply_to, tenant_id=Non
 
 
 def _sandbox_refusal(exc, to, source):
-    """True only for an SES sandbox refusal of the RECIPIENT.
-
-    SES words an unverified sender the same way ("Email address is not verified. The following
-    identities failed the check in region X: a, b"), and that must stay an error. So the refusal
-    counts only when the listed identities include the recipient and not the From address (or its
-    domain). A message without the list cannot be told apart and is not swallowed."""
-    error = exc.response.get("Error", {})
-    message = error.get("Message") or ""
-    if error.get("Code") != "MessageRejected" or "not verified" not in message.lower():
-        return False
-    _, _, listed = message.partition(":")
-    if "failed the check" not in message.lower() or not listed.strip():
-        return False
-    identities = {i.strip().lower() for i in listed.split(",") if i.strip()}
-    sender = parseaddr(source)[1].lower()
-    sender_ids = {sender, sender.rpartition("@")[2]} - {""}
-    return parseaddr(to)[1].lower() in identities and not (identities & sender_ids)
+    return dev_mail.sandbox_refusal(exc, to, source)
 
 
 def _ses_send(to, subject, text, html_body, *, source, reply_to, attachments=None):

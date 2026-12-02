@@ -517,6 +517,360 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/ErrorResponse'
+  /locations/{locationId}/personalliggare/code/lookup:
+    post:
+      tags:
+      - Personalliggare
+      summary: Find who a personal code belongs to (the signed-in user is only the device)
+      operationId: personalliggarePostLocationsLocationidPersonalliggareCodeLookup
+      security:
+      - bearerAuth: []
+      x-required-groups:
+      - owner_user
+      - staff_user
+      parameters:
+      - name: locationId
+        in: path
+        required: true
+        schema:
+          type: string
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/PersonalliggareCodeLookupBody'
+      responses:
+        '200':
+          description: The person's name, whether they are checked in, and a 60 second ticket for the register call.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/PersonalliggareCodeLookup'
+        '400':
+          description: Validation error.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '401':
+          description: Missing or invalid token.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '403':
+          description: no_tenant, tenant_inactive or feature_not_in_plan.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '422':
+          description: invalid_code. The same body for an unknown, malformed, other-location or inactive person's code; the attempt counts toward the lockout.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '429':
+          description: "code_locked with retryAfterSeconds (and a Retry-After header): 5 wrong codes in 10 minutes from the same user, IP, or 30 for the location; locked for 5 minutes. Answered without looking at the code."
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/PersonalliggareCodeLocked'
+        '503':
+          description: "service_unavailable (also when the lockout store or the pepper is unreachable: refused, never allowed)."
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+  /locations/{locationId}/personalliggare/code/register:
+    post:
+      tags:
+      - Personalliggare
+      summary: Check in or out with a looked-up code
+      operationId: personalliggarePostLocationsLocationidPersonalliggareCodeRegister
+      security:
+      - bearerAuth: []
+      x-required-groups:
+      - owner_user
+      - staff_user
+      parameters:
+      - name: locationId
+        in: path
+        required: true
+        schema:
+          type: string
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/PersonalliggareCodeRegisterBody'
+      responses:
+        '201':
+          description: "Registered: the same ledger record as a normal check-in or out, with method code and the device user."
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/PersonalliggareCodeResult'
+        '200':
+          description: Retry of the same recordId.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/PersonalliggareCodeResult'
+        '400':
+          description: ticket_expired, invalid_ticket or validation error.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '401':
+          description: Missing or invalid token.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '403':
+          description: no_tenant, tenant_inactive or feature_not_in_plan.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '409':
+          description: already_checked_in, not_checked_in, record_id_reused or changed_retry.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '503':
+          description: AWS error.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+  /tenant/personalliggare/persons/{personId}/code:
+    put:
+      tags:
+      - Personalliggare
+      summary: Create or replace a person's personal code (owner); the code is in this response only
+      operationId: personalliggarePutTenantPersonalliggarePersonsPersonidCode
+      security:
+      - bearerAuth: []
+      x-required-groups:
+      - owner_user
+      parameters:
+      - name: personId
+        in: path
+        required: true
+        schema:
+          type: string
+      responses:
+        '200':
+          description: "The new six-digit code, shown once. Cache-Control: no-store."
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/PersonalliggareNewCode'
+        '400':
+          description: person_inactive.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '401':
+          description: Missing or invalid token.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '403':
+          description: no_tenant, tenant_inactive, feature_not_in_plan, owner_only or recent_login_required.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '404':
+          description: Unknown or another tenant's person (same answer).
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '409':
+          description: changed_retry.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '503':
+          description: AWS error.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+    delete:
+      tags:
+      - Personalliggare
+      summary: Remove a person's personal code (owner)
+      operationId: personalliggareDeleteTenantPersonalliggarePersonsPersonidCode
+      security:
+      - bearerAuth: []
+      x-required-groups:
+      - owner_user
+      parameters:
+      - name: personId
+        in: path
+        required: true
+        schema:
+          type: string
+      responses:
+        '204':
+          description: Removed, or there was none.
+        '400':
+          description: Validation error.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '401':
+          description: Missing or invalid token.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '403':
+          description: no_tenant, tenant_inactive, feature_not_in_plan, owner_only or recent_login_required.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '404':
+          description: Unknown or another tenant's person (same answer).
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '409':
+          description: changed_retry.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '503':
+          description: AWS error.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+  /locations/{locationId}/personalliggare/me/code:
+    put:
+      tags:
+      - Personalliggare
+      summary: Create or replace my own personal code (needs a sign-in within 15 minutes)
+      operationId: personalliggarePutLocationsLocationidPersonalliggareMeCode
+      security:
+      - bearerAuth: []
+      x-required-groups:
+      - owner_user
+      - staff_user
+      parameters:
+      - name: locationId
+        in: path
+        required: true
+        schema:
+          type: string
+      responses:
+        '200':
+          description: "The new six-digit code, shown once. Cache-Control: no-store."
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/PersonalliggareNewCode'
+        '400':
+          description: person_inactive.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '401':
+          description: Missing or invalid token.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '403':
+          description: no_tenant, tenant_inactive, feature_not_in_plan, owner_only or recent_login_required.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '404':
+          description: Not found.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '409':
+          description: no_person_for_user or changed_retry.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '503':
+          description: AWS error.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+    delete:
+      tags:
+      - Personalliggare
+      summary: Remove my own personal code (needs a sign-in within 15 minutes)
+      operationId: personalliggareDeleteLocationsLocationidPersonalliggareMeCode
+      security:
+      - bearerAuth: []
+      x-required-groups:
+      - owner_user
+      - staff_user
+      parameters:
+      - name: locationId
+        in: path
+        required: true
+        schema:
+          type: string
+      responses:
+        '204':
+          description: Removed, or there was none.
+        '401':
+          description: Missing or invalid token.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '403':
+          description: no_tenant, tenant_inactive, feature_not_in_plan, owner_only or recent_login_required.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '404':
+          description: Not found.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '409':
+          description: no_person_for_user or changed_retry.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '503':
+          description: AWS error.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
 components:
   schemas:
     PersonalliggareRecord:
@@ -551,6 +905,15 @@ components:
           type: string
         recordedAt:
           type: string
+        method:
+          type: string
+          enum:
+          - login
+          - code
+          description: How it was registered (login = own sign-in, code = personal code on a shared device).
+        deviceUserId:
+          type: string
+          description: The signed-in user of the device a code registration was made on (identity views only).
         recordedBy:
           type: object
           properties:
@@ -619,6 +982,8 @@ components:
             present:
               type: boolean
             worksHere:
+              type: boolean
+            hasCode:
               type: boolean
     PersonalliggareInspection:
       type: object
@@ -714,6 +1079,7 @@ components:
           - json
         filename:
           type: string
+          description: Personalliggare_<Restaurant>_<from>_<to>.csv (or .json), safe for file systems.
         count:
           type: integer
         chainOk:
@@ -726,9 +1092,19 @@ components:
             (retention passed); the chain is checked from the first record still kept.
         content:
           type: string
-          description: CSV text (format=csv)
+          description: >-
+            The simple CSV (format=csv): semicolon-separated, UTF-8 with BOM, CRLF, six
+            columns Datum, Tid (local), Händelse (Incheckning, Utcheckning, Anteckning),
+            Namn, Personnummer, Anmärkning (a correction reads "Rättelse av <date> <time>
+            <Incheckning|Utcheckning>: <reason>"). One row per ledger record in time order;
+            corrections stay as their own rows. By design it omits employer, premises,
+            hashes, seq, recordedAt, role and method: the company and premises are in the
+            file name and in the Skatteverket view, the rest in format=json.
         records:
           type: array
+          description: >-
+            The complete control file (format=json), every field of every record
+            including prevHash and hash (the tamper chain). Use it for an audit.
           items:
             type: object
             additionalProperties: true
@@ -759,6 +1135,14 @@ components:
           type: integer
         createdAt:
           type: string
+        hasCode:
+          type: boolean
+        codeSetAt:
+          type: string
+          nullable: true
+        codeRotatedAt:
+          type: string
+          nullable: true
     PersonalliggarePersons:
       type: object
       required:
@@ -792,3 +1176,82 @@ components:
           type: boolean
         version:
           type: integer
+    PersonalliggareCodeLookupBody:
+      type: object
+      required:
+      - code
+      properties:
+        code:
+          type: string
+          pattern: ^\d{6}$
+    PersonalliggareCodeLookup:
+      type: object
+      required:
+      - ticket
+      - name
+      - present
+      properties:
+        ticket:
+          type: string
+        name:
+          type: string
+        present:
+          type: boolean
+        since:
+          type: string
+        sinceLocal:
+          type: string
+          nullable: true
+    PersonalliggareCodeLocked:
+      type: object
+      required:
+      - error
+      - retryAfterSeconds
+      properties:
+        error:
+          type: string
+        code:
+          type: string
+        retryAfterSeconds:
+          type: integer
+    PersonalliggareCodeRegisterBody:
+      type: object
+      required:
+      - ticket
+      - kind
+      - recordId
+      properties:
+        ticket:
+          type: string
+        kind:
+          type: string
+          enum:
+          - check_in
+          - check_out
+        recordId:
+          type: string
+    PersonalliggareCodeResult:
+      type: object
+      required:
+      - name
+      - kind
+      - eventTime
+      properties:
+        name:
+          type: string
+        kind:
+          type: string
+        eventTime:
+          type: string
+        localTime:
+          type: string
+    PersonalliggareNewCode:
+      type: object
+      required:
+      - code
+      - setAt
+      properties:
+        code:
+          type: string
+        setAt:
+          type: string

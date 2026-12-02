@@ -462,11 +462,82 @@ def test_export_csv_and_json_with_chain_result(env):
     check(env, "check-out", person=P_HELPER)
     status, out = call(env, "GET", BASE + "/export", query={"from": DAY, "to": DAY, "format": "csv"})
     assert status == 200 and out["chainOk"] is True and "firstBadSeq" not in out and out["count"] == 2
-    lines = out["content"].strip().split("\r\n")
-    assert lines[0].startswith("seq,kind,eventTime") and len(lines) == 3
-    assert pl.normalize_personal_identity(PNR_HELPER, NOW) in lines[1]
+    assert out["content"].startswith("\ufeffDatum;Tid;Händelse;Namn;Personnummer;Anmärkning\r\n")
+    lines = out["content"].lstrip("\ufeff").split("\r\n")
+    assert lines[1:3] == [f"{DAY};09:00;Incheckning;Hugo Hjälpreda;{pl.normalize_personal_identity(PNR_HELPER, NOW)};",
+                          f"{DAY};13:00;Utcheckning;Hugo Hjälpreda;{pl.normalize_personal_identity(PNR_HELPER, NOW)};"]
+    assert lines[3] == ""  # ends with CRLF
+    assert out["filename"] == f"Personalliggare_{out['filename'].split('_')[1]}_{DAY}_{DAY}.csv"
     status, out = call(env, "GET", BASE + "/export", query={"from": DAY, "to": DAY, "format": "json"})
     assert [r["kind"] for r in out["records"]] == ["check_in", "check_out"]
+    assert out["filename"].endswith(f"_{DAY}_{DAY}.json")
+    full = out["records"][0]  # the control file keeps everything, hashes included
+    assert {"seq", "hash", "prevHash", "recordedAt", "employer", "premises", "recordedBy"} <= set(full)
+
+
+def test_csv_has_exactly_six_columns_and_no_chain_data(env):
+    _, original = check(env, "check-in", person=P_HELPER)
+    out = call(env, "GET", BASE + "/export", query={"from": DAY, "to": DAY, "format": "csv"})[1]
+    for line in out["content"].lstrip("\ufeff").strip().split("\r\n"):
+        assert len(line.split(";")) == 6
+    assert pl.get_head(LOC_A)["lastHash"] not in out["content"]
+
+
+def test_csv_shows_corrections_late_registrations_and_notes(env):
+    _, original = check(env, "check-in", person=P_HELPER)
+    env.clock.value = NOW + timedelta(hours=1)
+    correction(env, correctsSeq=original["seq"], eventTime="2026-11-05T07:15:00Z", reason="Kom 08:15; \"appen\" var nere")
+    env.clock.value = NOW + timedelta(hours=2)
+    check(env, "check-out", person=P_HELPER)
+    env.clock.value = NOW + timedelta(hours=3)
+    call(env, "GET", BASE + "/inspection", query={"day": DAY})
+    out = call(env, "GET", BASE + "/export", query={"from": DAY, "to": DAY, "format": "csv"})[1]
+    lines = out["content"].lstrip("\ufeff").strip().split("\r\n")[1:]
+    assert out["count"] == len(lines) == 4  # nothing dropped
+    assert lines[0].startswith(f"{DAY};08:15;Incheckning;Hugo Hjälpreda;")  # the correction, by its new time
+    assert lines[0].endswith(';"Rättelse av 2026-11-05 09:00 Incheckning: Kom 08:15; ""appen"" var nere"')
+    assert lines[1].startswith(f"{DAY};09:00;Incheckning;") and lines[1].endswith(";")  # the original stays
+    assert lines[2].startswith(f"{DAY};11:00;Utcheckning;")
+    assert lines[3].startswith(f"{DAY};12:00;Anteckning;") and lines[3].endswith(f";Skatteverkets vy öppnades för {DAY}")
+
+
+def test_csv_late_registration_and_unknown_original(env):
+    correction(env, eventTime="2026-11-05T06:30:00Z", reason="Appen var nere")
+    out = call(env, "GET", BASE + "/export", query={"from": DAY, "to": DAY, "format": "csv"})[1]
+    assert out["content"].lstrip("\ufeff").strip().split("\r\n")[1].endswith(";Efterregistrering: Appen var nere")
+    record = {"seq": 9, "kind": "correction", "correctsSeq": 2, "eventTime": "2026-11-05T07:00:00Z", "name": "A",
+              "personalIdentity": "19900101-1234", "reason": "", "corrected": {"kind": "check_out"}}
+    assert pl.to_csv([record], []).strip().endswith(f"{DAY};08:00;Utcheckning;A;19900101-1234;Rättelse av rad 2")
+
+
+def test_csv_chained_correction_names_the_registered_kind():
+    first = {"seq": 2, "kind": "correction", "correctsSeq": 1, "eventTime": "2026-11-05T07:00:00Z", "name": "A",
+             "personalIdentity": "19900101-1234", "reason": "", "corrected": {"kind": "check_out"}}
+    second = {"seq": 3, "kind": "correction", "correctsSeq": 2, "eventTime": "2026-11-05T07:30:00Z", "name": "A",
+              "personalIdentity": "19900101-1234", "reason": "fel tid", "corrected": {"kind": "check_out"}}
+    row = pl.to_csv([second], [first, second]).strip().split("\r\n")[1]
+    assert row.endswith(";A;19900101-1234;Rättelse av 2026-11-05 08:00 Utcheckning: fel tid")
+
+
+def test_csv_guards_against_formula_injection_and_keeps_personnummer_text():
+    records = [{"seq": 1, "kind": "check_in", "eventTime": "2026-11-05T07:00:00Z", "name": "=HYPERLINK(\"x\")",
+                "personalIdentity": "19900101-1234"},
+               {"seq": 2, "kind": "system_note", "eventTime": "2026-11-05T08:00:00Z", "name": "+1",
+                "personalIdentity": "", "note": "@cmd|' /C calc'!A0"},
+               {"seq": 3, "kind": "check_out", "eventTime": "2026-11-05T09:00:00Z", "name": "-2;3",
+                "personalIdentity": "19900101-1234"}]
+    body = pl.to_csv(records).lstrip("\ufeff").split("\r\n")
+    assert body[1].startswith(f"{DAY};08:00;Incheckning;\"'=HYPERLINK(\"\"x\"\")\";19900101-1234;")
+    assert ";'+1;;'@cmd" in body[2]
+    assert ";\"'-2;3\";19900101-1234;" in body[3]
+    assert pl.to_csv([]) == "\ufeffDatum;Tid;Händelse;Namn;Personnummer;Anmärkning\r\n"
+
+
+def test_export_filename_is_safe():
+    assert pl.export_filename("Anar", "2026-12-01", "2026-12-31", "csv") == "Personalliggare_Anar_2026-12-01_2026-12-31.csv"
+    assert pl.export_filename("Åsas Bär & Öl / Café", "a", "b", "json") == "Personalliggare_Asas-Bar-Ol-Cafe_a_b.json"
+    assert pl.export_filename("", "a", "b", "csv") == "Personalliggare_Restaurang_a_b.csv"
+    assert "/" not in pl.export_filename("../../x", "a", "b", "csv")
 
 
 def test_export_detects_a_tampered_record_and_a_gap(env):

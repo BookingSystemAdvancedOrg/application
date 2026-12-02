@@ -17,6 +17,7 @@ from pathlib import Path
 import boto3
 import pytest
 from boto3.dynamodb.types import TypeSerializer
+from botocore.exceptions import ClientError
 from moto import mock_aws
 
 from shared import dynamo as shared_dynamo
@@ -132,8 +133,12 @@ class FakeStripe:
 class FakeClient:
     def __init__(self):
         self.calls = []
+        self.fail = []  # (code, message) raised by the next send_email
 
     def send_email(self, **kwargs):
+        if self.fail:
+            code, message = self.fail.pop(0)
+            raise ClientError({"Error": {"Code": code, "Message": message}}, "SendEmail")
         self.calls.append(kwargs)
 
     def publish(self, **kwargs):
@@ -856,6 +861,68 @@ def test_pressing_start_sends_the_confirmation_sms_even_with_booking_sms_off(env
     # Short and plain, one SMS part, no link (the link is in the receipt e-mail).
     assert sms["Message"] == "Roma Södermalm: Beställning #1 bekräftad. Klar ca 14:50. Adress: Götgatan 1, Stockholm"
     assert len(sms["Message"]) <= 160 and "http" not in sms["Message"]
+
+
+def _dev_outbox(monkeypatch):
+    s3 = boto3.client("s3", region_name=REGION)
+    s3.create_bucket(Bucket="dev-outbox", CreateBucketConfiguration={"LocationConstraint": REGION})
+    monkeypatch.setenv("MAIL_OUTBOX_BUCKET_NAME", "dev-outbox")
+    return s3
+
+
+def _outbox_channels(s3):
+    keys = [x["Key"] for x in s3.list_objects_v2(Bucket="dev-outbox").get("Contents", [])]
+    return sorted(json.loads(s3.get_object(Bucket="dev-outbox", Key=k)["Body"].read())["channel"] for k in keys)
+
+
+def _set_guest(env, order_id, **fields):
+    item = stored(env, order_id)
+    env["res"].Table(ORDER_TABLE).update_item(
+        Key={"PK": item["PK"], "SK": item["SK"]},
+        UpdateExpression="SET " + ", ".join(f"{k} = :{k}" for k in fields),
+        ExpressionAttributeValues={f":{k}": v for k, v in fields.items()})
+
+
+def test_dev_order_receipt_and_sms_really_go_out_for_a_normal_guest_with_an_outbox_copy(env, notify, monkeypatch):
+    module, ses, sns = notify
+    s3 = _dev_outbox(monkeypatch)
+    created = place_and_pay(env)
+    _set_guest(env, created["orderId"], customerEmail="anna@gmail.com")
+    module.handler({"Records": [order_record(stored(env, created["orderId"]))]}, None)
+    (mail,) = ses.calls
+    assert mail["Destination"] == {"ToAddresses": ["anna@gmail.com"]}
+    assert mail["Message"]["Subject"]["Data"] == "Kvitto beställning #1 - Roma Södermalm"
+    assert sns.calls == [] and _outbox_channels(s3) == ["email"]
+
+    set_status(env, created["orderId"], "preparing")
+    module.handler({"Records": [order_record(stored(env, created["orderId"]))]}, None)
+    (sms,) = sns.calls
+    assert sms["PhoneNumber"] == "+46701234567"
+    assert _outbox_channels(s3) == ["email", "sms"]
+
+
+def test_dev_order_to_a_fiction_guest_stays_in_the_outbox(env, notify, monkeypatch):
+    module, ses, sns = notify
+    s3 = _dev_outbox(monkeypatch)
+    created = place_and_pay(env)  # anna@example.se
+    _set_guest(env, created["orderId"], customerPhone="+46701740610")
+    module.handler({"Records": [order_record(stored(env, created["orderId"]))]}, None)
+    set_status(env, created["orderId"], "preparing")
+    module.handler({"Records": [order_record(stored(env, created["orderId"]))]}, None)
+    assert ses.calls == [] and sns.calls == []
+    assert _outbox_channels(s3) == ["email", "sms"]
+
+
+def test_dev_order_receipt_survives_the_ses_sandbox_refusal(env, notify, monkeypatch):
+    module, ses, _ = notify
+    s3 = _dev_outbox(monkeypatch)
+    ses.fail = [("MessageRejected", "Email address is not verified. The following identities failed the check "
+                                    "in region EU-NORTH-1: anna@gmail.com")]
+    created = place_and_pay(env)
+    _set_guest(env, created["orderId"], customerEmail="anna@gmail.com")
+    result = module.handler({"Records": [order_record(stored(env, created["orderId"]))]}, None)
+    assert result == {"batchItemFailures": []}
+    assert ses.calls == [] and _outbox_channels(s3) == ["email"]
 
 
 def test_start_without_a_nordic_phone_is_an_email(env, notify):

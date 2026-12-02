@@ -36,8 +36,12 @@ class FakeClient:
     def _record(self, kind, kwargs):
         if self.fail:
             code = self.fail.pop(0)
+            if isinstance(code, tuple):  # (code, message)
+                code, message = code
+            else:
+                message = code
             if code:
-                raise ClientError({"Error": {"Code": code, "Message": code}}, kind)
+                raise ClientError({"Error": {"Code": code, "Message": message}}, kind)
         self.calls.append(kwargs)
         return {"MessageId": "m"}
 
@@ -502,49 +506,199 @@ def _saved(s3):
     return [json.loads(s3.get_object(Bucket="dev-outbox", Key=k)["Body"].read()) for k in keys]
 
 
-def test_outbox_saves_emails_and_sms_instead_of_sending(env, monkeypatch):
-    """Dev: nothing leaves AWS; email and SMS only land in the outbox."""
+SANDBOX = ("MessageRejected", "Email address is not verified. The following identities failed the check "
+                              "in region EU-NORTH-1: guest@gmail.com")
+
+
+def _counted(module, monkeypatch):
+    counted = []
+    monkeypatch.setattr(module.finance, "count", lambda *a, **kw: counted.append(kw))
+    return counted
+
+
+def test_dev_sends_for_real_to_normal_contacts_and_keeps_an_outbox_copy(env, monkeypatch):
+    """Dev is like prod for a tester's own address and mobile number; the outbox only keeps a copy."""
     module, ses, sns = env
     s3 = _outbox(monkeypatch)
+    counted = _counted(module, monkeypatch)
 
-    assert run(module, record(booking(), event_name="INSERT")) == {"batchItemFailures": []}
+    item = booking(customerEmail="anna@gmail.com")
+    assert run(module, record(item, event_name="INSERT")) == {"batchItemFailures": []}
 
-    assert ses.calls == []
-    assert sns.calls == []
+    guest, staff = ses.calls
+    assert guest["Destination"] == {"ToAddresses": ["anna@gmail.com"]}
+    assert guest["Message"]["Subject"]["Data"] == "Bokningsbekräftelse - Roma Södermalm"
+    assert staff["Destination"] == {"ToAddresses": ["soder@roma.se"]}
+    (sms_call,) = sns.calls
+    assert sms_call["PhoneNumber"] == "+46701234567"
     saved = _saved(s3)
     emails = [m for m in saved if m["channel"] == "email"]
     (sms,) = [m for m in saved if m["channel"] == "sms"]
-    assert {m["to"] for m in emails} == {"anna@example.se", "soder@roma.se"}
-    guest = next(m for m in emails if m["to"] == "anna@example.se")
-    assert guest["subject"] == "Bokningsbekräftelse - Roma Södermalm"
-    assert "no-reply@mail.example.se" in guest["from"] and guest["replyTo"] == ["soder@roma.se"]
-    assert "/bokning/" in guest["text"] and guest["html"]
+    assert {m["to"] for m in emails} == {"anna@gmail.com", "soder@roma.se"}
+    guest_copy = next(m for m in emails if m["to"] == "anna@gmail.com")
+    assert guest_copy["subject"] == "Bokningsbekräftelse - Roma Södermalm"
+    assert "no-reply@mail.example.se" in guest_copy["from"] and guest_copy["replyTo"] == ["soder@roma.se"]
+    assert "/bokning/" in guest_copy["text"] and guest_copy["html"]
     assert sms["to"] == "+46701234567" and sms["text"].startswith("Roma Södermalm: Hej Anna!")
-    [ics] = guest["attachments"]
+    [ics] = guest_copy["attachments"]
     assert ics["filename"] == "bokning.ics" and ics["content"].startswith("BEGIN:VCALENDAR\r\n")
     assert all(m["id"] and m["at"].endswith("Z") for m in saved)
+    assert sum(c.get("emails", 0) for c in counted) == 2 and sum(c.get("sms", 0) for c in counted) == 1
 
 
-def test_dev_allowlisted_number_still_gets_the_real_sms_and_a_copy(env, monkeypatch):
-    module, _, sns = env
+@pytest.mark.parametrize("address", ["anna@example.se", "anna@mail.example.se", "Anna@Example.COM",
+                                     "anna@restaurang.test", "anna@x.invalid", "anna@site.localhost"])
+@pytest.mark.parametrize("phone", ["+46701740610", "+46701740699"])
+def test_dev_fiction_recipients_only_land_in_the_outbox(env, monkeypatch, address, phone):
+    module, ses, sns = env
     s3 = _outbox(monkeypatch)
-    monkeypatch.setenv("DEV_SMS_ALLOWLIST", " +46700000000 , +46701234567")
+    counted = _counted(module, monkeypatch)
 
-    run(module, record(booking(), event_name="INSERT"))
+    run(module, record(booking(customerEmail=address, customerPhone=phone), event_name="INSERT"))
 
-    assert [c["PhoneNumber"] for c in sns.calls] == ["+46701234567"]
-    assert [m["to"] for m in _saved(s3) if m["channel"] == "sms"] == ["+46701234567"]
+    assert [c["Destination"]["ToAddresses"] for c in ses.calls] == [["soder@roma.se"]]  # the restaurant is real
+    assert sns.calls == []
+    saved = _saved(s3)
+    assert {m["to"] for m in saved if m["channel"] == "email"} == {address, "soder@roma.se"}
+    assert [m["channel"] for m in saved].count("sms") == 1
+    assert sum(c.get("emails", 0) for c in counted) == 2 and sum(c.get("sms", 0) for c in counted) == 1
 
 
-def test_prod_ignores_the_dev_allowlist_and_sends(env, monkeypatch):
-    module, _, sns = env
+def test_dev_sandbox_refusal_is_swallowed_and_the_copy_and_count_stay(env, monkeypatch, caplog):
+    module, ses, sns = env
+    s3 = _outbox(monkeypatch)
+    counted = _counted(module, monkeypatch)
+    ses.fail = [SANDBOX, (SANDBOX[0], SANDBOX[1].replace("guest@gmail.com", "soder@roma.se"))]
+    caplog.set_level("INFO")
+
+    result = run(module, record(booking(customerEmail="guest@gmail.com"), event_name="INSERT"))
+
+    assert result == {"batchItemFailures": []}
+    assert ses.calls == []                                   # SES refused both
+    assert len(sns.calls) == 1                               # the SMS still went out
+    assert {m["to"] for m in _saved(s3) if m["channel"] == "email"} == {"guest@gmail.com", "soder@roma.se"}
+    assert sum(c.get("emails", 0) for c in counted) == 0     # SES sent nothing, so nothing is counted
+    assert "guest@gmail.com" not in caplog.text
+
+
+@pytest.mark.parametrize("message", [
+    "Email address is not verified. The following identities failed the check in region EU-NORTH-1: a@b.se",
+    "Email address is not verified. The following identities failed the check in region EU-NORTH-1: "
+    "guest@gmail.com, A@B.se",
+    "Email address is not verified. The following identities failed the check in region EU-NORTH-1: b.se",
+    "Email address is not verified.",
+])
+def test_dev_sender_unverified_is_not_swallowed(env, monkeypatch, message):
+    module, ses, _ = env
+    s3 = _outbox(monkeypatch)
+    counted = _counted(module, monkeypatch)
+    ses.fail = [("MessageRejected", message)]
+    with pytest.raises(ClientError):
+        module._send_email("guest@gmail.com", "S", "t", None, source="Roma <a@b.se>", reply_to=[], tenant_id=TENANT_A)
+    assert counted == [] and _saved(s3) == []
+
+
+def test_dev_recipient_only_refusal_is_swallowed(env, monkeypatch):
+    module, ses, _ = env
+    s3 = _outbox(monkeypatch)
+    ses.fail = [("MessageRejected", "Email address is not verified. The following identities failed the check "
+                                    "in region EU-NORTH-1: Guest@Gmail.com")]
+    module._send_email("guest@gmail.com", "S", "t", None, source="Roma <a@b.se>", reply_to=[])
+    assert ses.calls == [] and len(_saved(s3)) == 1
+
+
+def test_dev_other_ses_errors_still_retry(env, monkeypatch):
+    module, ses, sns = env
+    s3 = _outbox(monkeypatch)
+    ses.fail = ["Throttling"]
+    result = run(module, record(booking(customerEmail="guest@gmail.com"), event_name="INSERT", seq="7"))
+    assert result == {"batchItemFailures": [{"itemIdentifier": "7"}]}
+    assert sns.calls == [] and _saved(s3) == []              # nothing copied, the retry sends it all
+
+
+def test_dev_message_rejected_for_another_reason_is_not_swallowed(env, monkeypatch):
+    module, ses, _ = env
     _outbox(monkeypatch)
+    ses.fail = [("MessageRejected", "Email address is on the suppression list")]
+    with pytest.raises(ClientError):
+        module._send_email("guest@gmail.com", "S", "t", None, source="a@b.se", reply_to=[])
+
+
+def test_prod_does_not_swallow_a_sandbox_refusal(env, monkeypatch):
+    module, ses, _ = env
+    s3 = _outbox(monkeypatch)
+    counted = _counted(module, monkeypatch)
     monkeypatch.setenv("ENVIRONMENT", "prod")
-    monkeypatch.setenv("DEV_SMS_ALLOWLIST", "+46700000000")
+    ses.fail = [SANDBOX]
+    with pytest.raises(ClientError):
+        module._send_email("guest@gmail.com", "S", "t", None, source="a@b.se", reply_to=[], tenant_id=TENANT_A)
+    assert counted == [] and _saved(s3) == []
 
+
+def test_dev_attachment_to_a_normal_address_goes_through_sesv2_with_a_copy(env, monkeypatch):
+    module, ses, _ = env
+    s3 = _outbox(monkeypatch)
+    module._send_email("guest@gmail.com", "S", "t", None, source="a@b.se", reply_to=[],
+                       attachments=[("x.ics", "text/calendar", "BEGIN:VCALENDAR\r\n")])
+    (call,) = ses.calls
+    assert call["Destination"] == {"ToAddresses": ["guest@gmail.com"]}
+    assert [a["filename"] for a in call["Attachments"]] == ["x.ics"]
+    (copy,) = _saved(s3)
+    assert copy["attachments"][0]["filename"] == "x.ics"
+
+
+def test_dev_sandbox_refusal_on_the_sesv2_path_is_swallowed_too(env, monkeypatch):
+    module, ses, _ = env
+    s3 = _outbox(monkeypatch)
+    ses.fail = [SANDBOX]
+    module._send_email("guest@gmail.com", "S", "t", None, source="a@b.se", reply_to=[],
+                       attachments=[("x.ics", "text/calendar", "BEGIN:VCALENDAR\r\n")])
+    assert ses.calls == [] and len(_saved(s3)) == 1
+
+
+def test_dev_attachment_to_a_fiction_address_is_not_sent(env, monkeypatch):
+    module, ses, _ = env
+    s3 = _outbox(monkeypatch)
+    module._send_email("guest@example.se", "S", "t", None, source="a@b.se", reply_to=[],
+                       attachments=[("x.ics", "text/calendar", "BEGIN:VCALENDAR\r\n")])
+    assert ses.calls == [] and len(_saved(s3)) == 1
+
+
+def test_an_outbox_copy_failure_never_fails_a_real_dev_send(env, monkeypatch):
+    module, ses, sns = env
+    _outbox(monkeypatch)
+    monkeypatch.setattr(module, "_to_outbox", lambda *a, **kw: (_ for _ in ()).throw(
+        ClientError({"Error": {"Code": "AccessDenied", "Message": "no"}}, "PutObject")))
+    assert run(module, record(booking(customerEmail="guest@gmail.com"), event_name="INSERT")) == {
+        "batchItemFailures": []}
+    assert len(ses.calls) == 2 and len(sns.calls) == 1
+
+
+def test_a_fiction_guest_outbox_failure_still_retries(env, monkeypatch):
+    module, _, _ = env
+    _outbox(monkeypatch)
+    monkeypatch.setattr(module, "_to_outbox", lambda *a, **kw: (_ for _ in ()).throw(
+        ClientError({"Error": {"Code": "Throttling", "Message": "x"}}, "PutObject")))
+    with pytest.raises(ClientError):
+        module._send_email("guest@example.se", "S", "t", None, source="a@b.se", reply_to=[])
+
+
+def test_dev_without_an_outbox_sends_like_prod(env):
+    module, ses, sns = env
     run(module, record(booking(), event_name="INSERT"))
+    assert len(ses.calls) == 2 and len(sns.calls) == 1       # even the fiction address: no outbox, no hold
 
-    assert [c["PhoneNumber"] for c in sns.calls] == ["+46701234567"]
+
+def test_prod_ignores_the_outbox_and_fiction_and_always_sends(env, monkeypatch):
+    module, ses, sns = env
+    s3 = _outbox(monkeypatch)
+    monkeypatch.setenv("ENVIRONMENT", "prod")
+
+    run(module, record(booking(customerPhone="+46701740610"), event_name="INSERT"))  # fiction address and number
+
+    assert [c["Destination"]["ToAddresses"][0] for c in ses.calls] == ["anna@example.se", "soder@roma.se"]
+    assert [c["PhoneNumber"] for c in sns.calls] == ["+46701740610"]
+    assert _saved(s3) == []
 
 
 def test_outbox_keys_list_newest_first(env, monkeypatch):

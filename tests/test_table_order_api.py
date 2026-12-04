@@ -142,11 +142,30 @@ def env(monkeypatch):
             "bookedFor": t.iso(start), "endsAt": t.iso(start + timedelta(hours=2)), "tableIds": ["t3"],
             "partySize": Decimal(4), "customerName": "Åsa Öberg"})
         bookings.put_item(Item={"PK": f"LOCATION#{LOC_A}", "SK": f"RID#{'b' * 32}", "date": TODAY})
+        # Only a table where a guest has arrived takes a new order: t1, t2 and
+        # t4 have a nameless drop-in.
+        for table_id, number in (("t1", "1"), ("t2", "2"), ("t4", "4")):
+            put_booking(res, number * 32, table_id, name="", party=0)
         spec = importlib.util.spec_from_file_location("table_order_app", APP)
         app = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(app)
         yield types.SimpleNamespace(app=app, fake=fake, clock=clock, res=res)
         shared_tenant.reset_caches()
+
+
+def put_booking(res, reservation_id, table_id, *, status="arrived", name="Bo", party=2, start=None, date=TODAY):
+    start = start or NOW - timedelta(minutes=30)
+    bookings = res.Table(RESERVATION)
+    bookings.put_item(Item={
+        "PK": f"LOCATION#{LOC_A}", "SK": f"RESERVATION#{date}#{reservation_id}", "reservationId": reservation_id,
+        "locationId": LOC_A, "date": date, "startTime": "17:30", "endTime": "19:30", "status": status,
+        "bookedFor": t.iso(start), "endsAt": t.iso(start + timedelta(hours=2)), "tableIds": [table_id],
+        "partySize": Decimal(party), "customerName": name})
+    bookings.put_item(Item={"PK": f"LOCATION#{LOC_A}", "SK": f"RID#{reservation_id}", "date": date})
+
+
+def unseat(env, reservation_id, date=TODAY):
+    env.res.Table(RESERVATION).delete_item(Key={"PK": f"LOCATION#{LOC_A}", "SK": f"RESERVATION#{date}#{reservation_id}"})
 
 
 _seq = {"n": 0}
@@ -233,9 +252,186 @@ def test_guest_and_covers_come_from_the_arrived_booking(env):
     tab = body["tab"]
     assert tab["guestName"] == "Åsa Öberg" and tab["covers"] == 4 and tab["reservationId"] == "b" * 32
     status, body = open_tab(env, table="t2", items=[], guestName="Walk in", covers=2)
-    assert body["tab"]["guestName"] == "Walk in" and body["tab"]["reservationId"] is None
+    assert body["tab"]["guestName"] == "Walk in" and body["tab"]["reservationId"] == "2" * 32
     status, body = open_tab(env, table="t1", items=[], reservationId="c" * 32)
     assert status == 409 and body["error"] == "booking_not_found"
+
+
+# --- only where a guest has arrived -----------------------------------------------------
+
+def not_seated(result):
+    status, body = result
+    assert status == 409 and body == {"error": "table_not_seated", "message": (
+        "Ingen gäst har kommit till bordet. Markera Anlänt i Bokningar eller lägg in en drop-in.")}, body
+
+
+@pytest.mark.parametrize("status, minutes", [
+    (None, 0),               # nobody booked
+    ("reserved", -30),       # running, not arrived
+    ("pending", -30),
+    ("reserved", 60),        # upcoming
+    ("no_show", -30),
+    ("cancelled_by_restaurant", -30),
+    ("arrived", -300),       # ended more than two hours ago
+])
+def test_no_new_order_on_a_table_without_an_arrived_guest(env, status, minutes):
+    unseat(env, "1" * 32)
+    if status:
+        put_booking(env.res, "c" * 32, "t1", status=status, start=NOW + timedelta(minutes=minutes))
+    not_seated(open_tab(env))
+    assert env.fake.calls == [] and call(env, "GET")[1]["tabs"] == []
+
+
+@pytest.mark.parametrize("status", ["reserved", "pending"])
+def test_naming_a_booking_that_has_not_arrived_does_not_open_the_table(env, status):
+    unseat(env, "1" * 32)
+    put_booking(env.res, "c" * 32, "t1", status=status)
+    not_seated(open_tab(env, reservationId="c" * 32))
+
+
+def moved(result):
+    status, body = result
+    assert status == 409 and body == {"error": "guest_moved",
+                                      "message": "Gästen sitter vid ett annat bord nu. Välj bord igen."}, body
+
+
+def test_the_named_arrived_booking_must_include_the_table(env):
+    unseat(env, "1" * 32)
+    moved(open_tab(env, reservationId="b" * 32))  # Åsa sits at t3
+    status, body = open_tab(env, table="t3", reservationId="b" * 32)
+    assert status == 201 and body["tab"]["guestName"] == "Åsa Öberg"
+
+
+def test_a_named_arrived_booking_opens_the_table_even_past_its_end(env):
+    unseat(env, "1" * 32)
+    put_booking(env.res, "c" * 32, "t1", start=NOW - timedelta(hours=6), name="Sen")
+    status, body = open_tab(env, reservationId="c" * 32)
+    assert status == 201 and body["tab"]["reservationId"] == "c" * 32 and body["tab"]["guestName"] == "Sen"
+
+
+def test_a_named_booking_is_never_swapped_for_the_guest_seated_there(env):
+    # Staff confirmed "Senare" (not arrived) or Åsa (arrived at t3); t1 has
+    # another arrived guest: no order lands on that guest's tab.
+    put_booking(env.res, "c" * 32, "t1", status="reserved", name="Senare")
+    not_seated(open_tab(env, reservationId="c" * 32))
+    moved(open_tab(env, reservationId="b" * 32))
+    assert env.fake.calls == [] and call(env, "GET")[1]["tabs"] == []
+    status, body = open_tab(env, reservationId="1" * 32)
+    assert status == 201 and body["tab"]["reservationId"] == "1" * 32
+
+
+def test_an_open_order_lives_on_when_the_arrival_is_undone(env):
+    body = {"requestId": rid(), "tableId": "t1", "items": [{"menuItemId": "cola", "quantity": 1}]}
+    tab = call(env, "POST", body=body)[1]["tab"]
+    unseat(env, "1" * 32)
+    status, replay = call(env, "POST", body=body)
+    assert status == 200 and replay["replayed"] is True
+    status, added = call(env, "POST", f"{tab['tabId']}/items", {"requestId": rid(), "items": [
+        {"menuItemId": "ipa", "quantity": 1}]})
+    assert status == 200
+    status, moved = call(env, "POST", f"{tab['tabId']}/move", {
+        "requestId": rid(), "expectedVersion": added["tab"]["version"], "tableId": "t2"})
+    assert status == 200
+    status, closed = call(env, "POST", f"{tab['tabId']}/close", {
+        "requestId": rid(), "expectedVersion": moved["tab"]["version"]})
+    unseat(env, "2" * 32)
+    assert call(env, "POST", f"{tab['tabId']}/reopen", {"requestId": rid()})[0] == 200
+    # A second order on a table that has one still answers with that tab.
+    assert open_tab(env, table="t2")[1]["error"] == "table_has_open_order"
+
+
+# --- past midnight -------------------------------------------------------------------
+
+YESTERDAY = TODAY
+AFTER_MIDNIGHT = datetime(2026, 11, 19, 23, 30, tzinfo=timezone.utc)  # 00:30 on the 20th in Stockholm
+NEXT_DAY = "2026-11-20"
+
+
+def last_night(env, reservation_id="c" * 32, table="t1", *, status="arrived", name="Natt",
+               start=datetime(2026, 11, 19, 21, 0, tzinfo=timezone.utc)):  # 22:00-00:00 local
+    unseat(env, "1" * 32)
+    put_booking(env.res, reservation_id, table, status=status, name=name, start=start, date=YESTERDAY)
+
+
+def guest_at(env, table):
+    return next(x for x in call(env, "GET")[1]["tables"] if x["tableId"] == table)["guest"]
+
+
+@pytest.mark.parametrize("extra", [{}, {"reservationId": "c" * 32}])
+def test_last_nights_arrived_guest_can_still_get_a_first_order(env, extra):
+    last_night(env)
+    env.clock["now"] = AFTER_MIDNIGHT
+    guest = guest_at(env, "t1")
+    assert guest["reservationId"] == "c" * 32 and guest["status"] == "arrived" and "upcoming" not in guest
+    status, body = open_tab(env, **extra)
+    assert status == 201 and body["tab"]["reservationId"] == "c" * 32 and body["tab"]["guestName"] == "Natt"
+
+
+def test_todays_arrived_guest_beats_last_nights(env):
+    last_night(env)
+    env.clock["now"] = AFTER_MIDNIGHT
+    put_booking(env.res, "d" * 32, "t1", name="Idag", start=AFTER_MIDNIGHT - timedelta(minutes=10), date=NEXT_DAY)
+    assert guest_at(env, "t1")["reservationId"] == "d" * 32
+    # Last night's guest named: today's sits there now, so no tab for either.
+    moved(open_tab(env, reservationId="c" * 32))
+    status, body = open_tab(env)
+    assert status == 201 and body["tab"]["reservationId"] == "d" * 32
+
+
+def test_last_nights_guest_named_at_another_table_is_moved(env):
+    last_night(env, table="t2")
+    env.clock["now"] = AFTER_MIDNIGHT
+    moved(open_tab(env, reservationId="c" * 32))
+
+
+def test_a_named_booking_of_last_night_wins_over_another_from_last_night(env):
+    last_night(env)
+    put_booking(env.res, "d" * 32, "t1", name="Senare", start=datetime(2026, 11, 19, 22, 0, tzinfo=timezone.utc),
+                date=YESTERDAY)
+    env.clock["now"] = AFTER_MIDNIGHT
+    assert open_tab(env, reservationId="c" * 32)[1]["tab"]["reservationId"] == "c" * 32
+
+
+def test_last_nights_guest_is_gone_after_the_grace(env):
+    last_night(env)
+    env.clock["now"] = datetime(2026, 11, 20, 1, 0, tzinfo=timezone.utc)  # 02:00, ended 00:00
+    assert guest_at(env, "t1") is None
+    not_seated(open_tab(env))
+    assert open_tab(env, reservationId="c" * 32)[1]["error"] == "booking_not_found"
+
+
+@pytest.mark.parametrize("status", ["reserved", "pending", "completed", "no_show"])
+def test_only_arrived_bookings_carry_over_midnight(env, status):
+    last_night(env, status=status, start=datetime(2026, 11, 19, 22, 0, tzinfo=timezone.utc))
+    env.clock["now"] = AFTER_MIDNIGHT
+    assert guest_at(env, "t1") is None
+    not_seated(open_tab(env))
+    assert open_tab(env, reservationId="c" * 32)[1]["error"] == "booking_not_found"
+
+
+# --- ordering without reservations ------------------------------------------------------
+
+def without_reservations(env):
+    env.res.Table(TENANT_TABLE).put_item(Item=tenant_row(TENANT_A, features={**features_on(), "reservations": False}))
+    shared_tenant.reset_caches()
+
+
+@pytest.mark.parametrize("status", [None, "reserved"])
+def test_without_the_reservations_feature_no_arrived_guest_is_needed(env, status):
+    without_reservations(env)
+    unseat(env, "1" * 32)
+    if status:
+        put_booking(env.res, "c" * 32, "t1", status=status, name="Bokad")
+    status_code, body = open_tab(env)
+    assert status_code == 201
+    assert body["tab"].get("reservationId") == ("c" * 32 if status else None)
+
+
+def test_without_the_reservations_feature_a_named_booking_is_still_taken(env):
+    without_reservations(env)
+    put_booking(env.res, "c" * 32, "t2", status="reserved", name="Bokad")
+    status, body = open_tab(env, reservationId="c" * 32)
+    assert status == 201 and body["tab"]["reservationId"] == "c" * 32
 
 
 def test_menu_prices_and_unavailable_dishes(env):

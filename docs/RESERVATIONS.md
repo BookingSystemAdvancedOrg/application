@@ -493,21 +493,23 @@ every 30 minutes inside opening hours, with the whole booking before
 closing and no start later than `lastSeatingMinutes` before it (`shared/availability.py`, `SLOT_STEP_MINUTES`). A booking must
 start at least 30 minutes from now (`LEAD_TIME`) - online, by phone and
 when staff move a booking to another time. At 13:32 the first bookable
-start is 14:30. Exceptions, all staff-only and all still on the
-half-hour grid:
+start is 14:30. Exceptions, all staff-only:
 
-- a walk-in (the guest is there) is created for the one drop-in slot only:
-  the first half-hour start at least 30 minutes from now (00:38 -> 01:30),
-  on tables free from now until that slot ends. `?walkIn=true` on GET
-  availability returns exactly that slot (none when that start is closed
-  or past last seating - it never jumps to a later opening) and POST
-  manual with `source: walk_in` accepts only it (`409 table_taken`
-  otherwise); both use `walk_in_context` in shared/availability.py.
-  `?walkIn=running` is the older list (running and imminent slots) for the
-  waitlist table picker and for moving a seated walk-in. A
-  walk-in is always booked for today in the location's timezone and is
-  never moved to another day; moving an existing walk-in may still take a
-  running or imminent time;
+- a walk-in (the guest is there) sits down now: its start is the local time
+  rounded down to 5 minutes (12:38 -> 12:35), whatever the opening hours,
+  special days, lead time or last seating. Its length is the booking time
+  rule of that minute, ending at 23:59 at the latest, on tables free from
+  that start until the end; a clock change inside it leaves no slot.
+  `?walkIn=true` on GET availability returns exactly that slot and POST
+  manual with `source: walk_in` accepts it or one up to 10 minutes older,
+  never newer (`409 table_taken` otherwise); both use `walk_in_context` in
+  shared/availability.py. It is created `arrived` (`arrivedAt`), sends no
+  message it did not send before and never asks for a card. While arrived
+  it may still change tables and party, keeping its own time even outside
+  opening hours (`own_time_context`), or move to a half-hour start today
+  from `?walkIn=running`, the older list (running and imminent slots) that
+  the waitlist table picker also uses. A walk-in is always booked for today
+  in the location's timezone and is never moved to another day;
 - editing a booking that keeps its own date and time (new tables, more
   guests) works right up to and during the visit, even when that time
   predates the grid (a booking made under an older schedule).
@@ -540,7 +542,8 @@ the admin's Inställningar > Profil "Bokningstid"):
   rule of that time.
 - **Extension (staff only).** `PATCH .../reservations/{r}` `{endTime,
   overrideRule?}` for `reserved`/`arrived`: 15-minute steps, at least 15
-  minutes long, never past closing (`after_closing`), free on every table
+  minutes long, never past closing (`after_closing`; a walk-in may pass it, and its
+  quarters may also count from its own start), free on every table
   of the booking (`table_taken`). Longer than the rule needs the rule to
   allow it (`not_extendable`), within its max (`extension_too_long`) and not
   into a window without extension (`window_not_extendable`); staff may

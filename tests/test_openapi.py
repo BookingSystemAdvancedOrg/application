@@ -750,11 +750,11 @@ def test_get_availability_contract_matches_handler(openapi_document):
             "in": "query",
             "required": False,
             "description": (
-                "Staff drop-in view (today only) - the one first half-hour "
-                "slot at least 30 minutes from now, with the tables free "
-                "from now until its end. `running` is the older list (also "
-                "the running slot) for the waitlist and for moving a seated "
-                "walk-in."
+                "Staff drop-in view (today only) - one slot starting now "
+                "(rounded down to 5 minutes) whatever the opening hours, with "
+                "the tables free until its end. `running` is the older list "
+                "(also the running slot) for the waitlist and for moving a "
+                "seated walk-in."
             ),
             "schema": {"type": "string", "enum": ["true", "1", "running"]},
         },

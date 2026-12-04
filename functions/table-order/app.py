@@ -11,7 +11,9 @@ TRIGGER:
     GET   /locations/{locationId}/table-orders/menu
           The menu staff order from (available dishes, course, station).
     GET   /locations/{locationId}/table-orders/closed?date=YYYY-MM-DD
-    POST  /locations/{locationId}/table-orders                    open a tab
+    POST  /locations/{locationId}/table-orders                    open a tab (with
+          plan feature "reservations" only where a guest has arrived, else 409
+          table_not_seated)
     GET   /locations/{locationId}/table-orders/{tabId}
     PATCH /locations/{locationId}/table-orders/{tabId}            held items, covers, guest, note
     POST  /locations/{locationId}/table-orders/{tabId}/items      add (and send) items
@@ -263,7 +265,7 @@ def _list(event, location_id, ctx):
               if x.get("status") == t.CLOSED and (x.get("closedAt") or "") >= since_close]
     closed.sort(key=lambda x: x.get("closedAt") or "", reverse=True)
     tables = t.read_tables(location_id)
-    guests = t.guests_by_table(reservations.list_day(location_id, today), now, ctx.location) if tables else {}
+    guests = t.guests_by_table(_guest_bookings(location_id, ctx, now, today), now, ctx.location) if tables else {}
     return http.respond(200, {
         "version": version,
         "serverTime": t.iso(now),
@@ -400,12 +402,38 @@ def _open_conflict(location_id, table, now):
                       tab=t.tab_view(other, _ticket_states(location_id, other["tabId"])))
 
 
+def _guest_bookings(location_id, ctx, now, today):
+    """The bookings a table's guest is picked from: today's, and just after
+    midnight also last night's arrived ones."""
+    bookings = reservations.list_day(location_id, today)
+    yesterday = t.late_night_date(ctx.location, now)
+    if yesterday:
+        bookings += [x for x in reservations.list_day(location_id, yesterday)
+                     if x.get("status") == reservations.ARRIVED]
+    return bookings
+
+
+def _needs_arrival(ctx):
+    """Only tenants with the "reservations" feature can mark a guest arrived;
+    without it a new tab needs no guest."""
+    return bool(((ctx.tenant.get("entitlements") or {}).get("features") or {}).get("reservations"))
+
+
 def _guest(location_id, ctx, data, table, now, today):
-    """(reservationId, guestName, covers): a booking named in the request,
-    else the table's booking now (arrived or running); typed name and covers
-    win."""
+    """(reservationId, guestName, covers) of a new tab. With the
+    "reservations" feature only a table where a guest has arrived takes one:
+    the booking named in the request when it is arrived at this table, else
+    (none named) the table's arrived booking (guests_by_table). Nobody
+    arrived: 409 table_not_seated (a reserved or pending booking does not
+    count). A named booking is never swapped for another guest: arrived but
+    at another table (or today's guest sits there instead of last night's
+    named one) is 409 guest_moved, not arrived is table_not_seated. Without
+    the feature the named booking, else the table's guest now, else nobody.
+    Just after midnight last night's arrived guest still counts, but today's
+    arrived guest on the table wins (unnamed). Typed name and covers win."""
     reservation_id = data.get("reservationId")
-    booking = None
+    needs_arrival = _needs_arrival(ctx)
+    booking = last_night = None
     if reservation_id is not None:
         if not reservations.valid_reservation_id(reservation_id):
             raise t.TabError("booking_not_found")
@@ -413,13 +441,34 @@ def _guest(location_id, ctx, data, table, now, today):
             item = reservations.load(location_id, reservation_id)
         except reservations.NotFound:
             raise t.TabError("booking_not_found") from None
-        if item.get("date") != today or item.get("status") not in ("arrived", "reserved", "pending"):
+        seated_here = item.get("status") == reservations.ARRIVED and table["tableId"] in (item.get("tableIds") or [])
+        if item.get("date") == today and item.get("status") in ("arrived", "reserved", "pending"):
+            if seated_here or not needs_arrival:
+                booking = t.guest_view(item)
+            elif item.get("status") != reservations.ARRIVED:
+                # Staff confirmed this guest: never someone else's tab instead.
+                raise t.TabError("table_not_seated")
+            else:
+                raise t.TabError("guest_moved")
+        elif item.get("date") == t.late_night_date(ctx.location, now) and t.still_seated(item, now, ctx.location):
+            if needs_arrival and not seated_here:
+                raise t.TabError("guest_moved")
+            last_night = item if seated_here else None
+        else:
             raise t.TabError("booking_not_found")
-        booking = t.guest_view(item)
-    else:
-        match = t.guests_by_table(reservations.list_day(location_id, today), now, ctx.location).get(table["tableId"])
-        if match and not match.get("upcoming"):
+    if booking is None:
+        bookings = _guest_bookings(location_id, ctx, now, today)
+        if last_night:
+            # The named one over others from last night; never over today's.
+            bookings = [x for x in bookings if x.get("date") == today] + [last_night]
+        match = t.guests_by_table(bookings, now, ctx.location).get(table["tableId"])
+        if match and not match.get("upcoming") and (not needs_arrival or match["status"] == reservations.ARRIVED):
             booking = match
+        if needs_arrival and last_night and (booking or {}).get("reservationId") != last_night["reservationId"]:
+            # Today's guest sits there now, not the one staff confirmed.
+            raise t.TabError("guest_moved")
+    if booking is None and needs_arrival:
+        raise t.TabError("table_not_seated")
     name = t.clean_text(data.get("guestName"), "guestName", t.GUEST_NAME_MAX)
     covers = t.parse_covers(data.get("covers"))
     if booking:

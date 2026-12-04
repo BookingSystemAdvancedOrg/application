@@ -1145,16 +1145,17 @@ paths:
         longer). An existing booking keeps its own time. Past dates are
         rejected; a slot must start at least 30 minutes after the request time
         (at 13:32 the first start is 14:30). `walkIn=true` (the staff drop-in
-        view, today only) has at most ONE slot: the first half-hour start at
-        least 30 minutes from now on today's local date (at 00:38 it is
-        01:30, at 12:30 exactly it is 13:00). If that exact start is not a
-        bookable slot (closed, past last seating, after 23:30) `slots` is
-        empty: it never jumps to a later opening. Its `tables` are those free
-        from now until the slot's end (a booking or hold still running now or
-        starting before the slot end makes a table not free). Another date than
-        today returns `400` with `a walk-in is booked for today`. Booking it
-        (`POST .../reservations/manual`, `source: walk_in`) must use that
-        slot's `startTime` and free tables, else `409 table_taken`.
+        view, today only) has ONE slot: today, starting at the local time now
+        rounded down to 5 minutes (12:38 gives 12:35), whatever the opening
+        hours, special days, lead time or last seating. Its length is the
+        booking time rule of that minute, ending at 23:59 at the latest; its
+        `tables` are those free from that start until its end. `slots` is
+        empty only when no table is free, nothing is published or a clock
+        change falls inside the slot. Another date than today returns `400`
+        with `a walk-in is booked for today`. Booking it
+        (`POST .../reservations/manual`, `source: walk_in`) takes that
+        `startTime`, or one up to 10 minutes older (never newer), and free
+        tables, else `409 table_taken`.
         `walkIn=running` is the older staff list the waitlist and the editor
         of a seated walk-in use: also the running slot and the ones inside
         the lead time, free tables from each slot's start.
@@ -1192,7 +1193,7 @@ paths:
         - name: walkIn
           in: query
           required: false
-          description: Staff drop-in view (today only) - the one first half-hour slot at least 30 minutes from now, with the tables free from now until its end. `running` is the older list (also the running slot) for the waitlist and for moving a seated walk-in.
+          description: Staff drop-in view (today only) - one slot starting now (rounded down to 5 minutes) whatever the opening hours, with the tables free until its end. `running` is the older list (also the running slot) for the waitlist and for moving a seated walk-in.
           schema:
             type: string
             enum: ['true', '1', running]
@@ -3865,13 +3866,16 @@ paths:
         hidden caller ID without one). Starts are on the clock's half hours;
         a phone booking starts at least 30 minutes from now. A walk-in
         (`source: walk_in`) is booked for today only (the location's
-        timezone; else 400 `a walk-in is booked for today`) and only for the
-        current drop-in slot: the first half-hour start at least 30 minutes
-        from now, as `GET availability?walkIn=true` lists it, on tables free
-        from now until its end. Any other `startTime`, no drop-in slot, or a
-        table no longer free returns `409 table_taken` (refetch the drop-in
-        slot). The booking holds the tables like any other, so online guests
-        cannot book them over it.
+        timezone; else 400 `a walk-in is booked for today`) and starts now,
+        whatever the opening hours: the `startTime` that `GET
+        availability?walkIn=true` lists (the local time rounded down to 5
+        minutes) or one up to 10 minutes older, on tables free from that
+        start until its end. Any other `startTime` or a table no longer free
+        returns `409 table_taken` (refetch the drop-in slot). It is created
+        already `arrived` (the guest is there) and never asks for a card. The
+        booking holds the tables like any other, so online guests cannot book
+        them over it. While arrived it may still change tables, time (today)
+        and party, and its end may pass closing.
 
         Card guarantee by phone (`guarantee`, see ManualReservationRequest):
         with `sms` Booqy texts the card link itself while the staff are on
@@ -5374,8 +5378,14 @@ paths:
       summary: Open a tab for a table (and send its first round)
       operationId: openTableOrder
       description: 'One open tab per table: a second open on the same table answers 409 `table_has_open_order` with
-        that tab, so the client adds to it instead. The guest of the table''s booking now (or `reservationId`) is
-        snapshotted. Items with `hold` true wait for their course; without `hold` mains wait while starters are sent
+        that tab, so the client adds to it instead. With plan feature `reservations` a new tab opens only where a
+        guest has arrived: `reservationId` names an arrived booking at this table, or the table''s guest now has
+        status `arrived`; else 409 `table_not_seated` (a reserved or pending booking does not count). A named
+        booking is never swapped for another guest: arrived at another table, or past midnight replaced by today''s
+        arrived guest there, is 409 `guest_moved`. Without
+        that feature no arrived guest is needed. Before 06:00 local time yesterday''s arrived bookings still
+        count until two hours after their end (naming another booking of another date: 409 `booking_not_found`);
+        today''s arrived guest on the table wins. That guest is snapshotted. Items with `hold` true wait for their course; without `hold` mains wait while starters are sent
         and desserts while starters or mains are on the tab. Prices come from the menu. No payment: the guest pays
         in the restaurant''s own till.'
       security:
@@ -5455,7 +5465,7 @@ paths:
                 $ref: '#/components/schemas/TableOrderError'
         '409':
           description: table_has_open_order, table_not_found, no_tables, menu_item_unavailable, changed_retry, held_items,
-            tab_closed, reopen_expired or booking_not_found (with `tab` where it helps).
+            tab_closed, reopen_expired, booking_not_found, table_not_seated or guest_moved (with `tab` where it helps).
           content:
             application/json:
               schema:
@@ -9124,6 +9134,9 @@ components:
         guest:
           type: object
           nullable: true
+          description: 'The table''s guest now: arrived first (until two hours after its end; before 06:00 local time
+            also yesterday''s arrived bookings, today''s wins), else a reserved or pending one running now, else an
+            `upcoming` one.'
           properties:
             reservationId:
               type: string
@@ -10116,6 +10129,8 @@ components:
             window without extension; otherwise 409 `not_extendable`,
             `extension_too_long` or `window_not_extendable` unless
             overrideRule. 409 `after_closing`, `table_taken`, `already_ended`.
+            A walk-in may end after closing, and its quarters may also count
+            from its own start (17:35 gives 19:50).
         overrideRule:
           type: boolean
           description: Staff override of the extension rule (logged in history as override).

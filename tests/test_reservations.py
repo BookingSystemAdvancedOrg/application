@@ -9,6 +9,7 @@ import json
 from datetime import datetime, timezone
 from decimal import Decimal
 from pathlib import Path
+from zoneinfo import ZoneInfo
 
 import boto3
 import pytest
@@ -653,7 +654,7 @@ def test_human_staff_phone_booking_needs_a_phone(env, who, extra):
 
 def test_walk_in_and_staff_sources_need_no_phone(env):
     env["clock"].value = datetime(2026, 9, 20, 15, 10, tzinfo=timezone.utc)  # 17:10 local, same day
-    walk_in = manual(env, source="walk_in")  # the drop-in slot is 18:00
+    walk_in = manual(env, source="walk_in", startTime="17:10")
     staff = manual(env, source="staff", tableIds=["table-b"])
     assert walk_in["statusCode"] == 201 and staff["statusCode"] == 201, (walk_in, staff)
     assert "customerPhone" not in body_of(walk_in) and "customerPhone" not in body_of(staff)
@@ -691,100 +692,132 @@ def drop_in_view(env, day=DAY, location=LOC_A):
          "queryStringParameters": {"date": day, "walkIn": "true"}}, None)
 
 
-def test_walk_in_takes_the_drop_in_slot_and_online_guests_cannot_book_over_it(env):
-    env["clock"].value = datetime(2026, 9, 20, 16, 40, tzinfo=timezone.utc)  # 18:40 local -> slot 19:30
+def local_clock(env, hour, minute, second=0):
+    """Set the clock to a Stockholm time on DAY (CEST)."""
+    env["clock"].value = datetime(2026, 9, 20, hour - 2, minute, second, tzinfo=timezone.utc)
+
+
+def drop_in_tables(env):
+    (slot,) = body_of(drop_in_view(env))["slots"]
+    return sorted(t["tableId"] for t in slot["tables"])
+
+
+def test_walk_in_sits_down_now_arrived_and_online_guests_cannot_book_over_it(env):
+    local_clock(env, 18, 42, 31)
     view = body_of(drop_in_view(env))
-    assert [s["startTime"] for s in view["slots"]] == ["19:30"]
-    staff = staff_drop_in(env, start="19:30")
-    assert staff["statusCode"] == 201, staff
-    assert body_of(staff)["startTime"] == "19:30"
-    # The table is gone from the drop-in view and for online guests (also at an overlapping time).
-    assert "table-a" not in [t["tableId"] for t in body_of(drop_in_view(env))["slots"][0]["tables"]]
+    assert [(s["startTime"], s["endTime"]) for s in view["slots"]] == [("18:40", "20:40")]
+    seated = staff_drop_in(env, start="18:40")
+    assert seated["statusCode"] == 201, seated
+    assert body_of(seated)["startTime"] == "18:40" and body_of(seated)["status"] == "arrived"
+    item = stored_item(env, body_of(seated)["reservationId"])
+    assert item["status"] == "arrived" and item["arrivedAt"] == "2026-09-20T16:42:31Z"
+    assert [(h["action"], h["status"]) for h in item["history"]] == [("created", "arrived")]
+    assert "pendingExpiresAt" not in item and "guarantee" not in item
+    # The table is gone from the drop-in view and for online guests at an overlapping time.
+    assert "table-a" not in drop_in_tables(env)
     assert "table-a" not in free_tables_at(env, "19:30")
-    assert "table-a" not in free_tables_at(env, "20:00")
     taken = guest_booking(env, start="19:30", tables=("table-a",), party=2)
     assert taken["statusCode"] == 409 and body_of(taken) == err("table_taken")
     assert guest_booking(env, start="19:30", tables=("table-b",))["statusCode"] == 201
 
 
-def test_a_keep_time_move_cannot_double_seat_a_table_a_drop_in_already_sits_at(env):
-    env["clock"].value = datetime(2026, 9, 20, 12, 0, tzinfo=timezone.utc)  # 14:00 local
-    booked = env["m"]["create"].handler(event(
-        "POST", "/locations/{locationId}/reservations/manual", staff=OWNER_A,
-        body={"date": DAY, "startTime": "16:30", "tableIds": ["table-b"], "partySize": 2,
-              "name": "Bord", "source": "staff"}), None)
-    assert booked["statusCode"] == 201, booked
-    rid = body_of(booked)["reservationId"]
-    env["clock"].value = datetime(2026, 9, 20, 15, 38, tzinfo=timezone.utc)  # 17:38 local -> slot 18:30
-    assert staff_drop_in(env, start="18:30", tables=("table-a",))["statusCode"] == 201
-    # The running booking (until 18:30) cannot be moved onto the table the drop-in sits at since 17:38.
-    moved = edit(env, rid, {"tableIds": ["table-a"]})
-    assert moved["statusCode"] == 409 and body_of(moved) == err("table_taken"), moved
+@pytest.mark.parametrize("start, status", [
+    ("17:40", 201), ("17:35", 201), ("17:30", 201),   # the shown slot, up to 10 minutes old
+    ("17:25", 409), ("17:45", 409), ("18:00", 409),   # older, or newer than now
+    ("17:32", 409),                                   # off the 5-minute steps
+])
+def test_walk_in_accepts_the_current_time_or_one_up_to_ten_minutes_old(env, start, status):
+    local_clock(env, 17, 42)
+    response = staff_drop_in(env, start=start)
+    assert response["statusCode"] == status, response
+    if status == 409:
+        assert body_of(response) == err("table_taken")
+    else:
+        assert body_of(response)["startTime"] == start
 
 
-def test_walk_in_only_accepts_the_current_drop_in_time(env):
-    env["clock"].value = datetime(2026, 9, 20, 15, 32, tzinfo=timezone.utc)  # 17:32 local -> slot 18:30
-    assert [s["startTime"] for s in body_of(drop_in_view(env))["slots"]] == ["18:30"]
-    for stale in ("18:00", "19:00", "20:00"):
-        refused = staff_drop_in(env, start=stale)
-        assert refused["statusCode"] == 409 and body_of(refused) == err("table_taken"), stale
-    assert staff_drop_in(env, start="18:30")["statusCode"] == 201
-
-
-def test_exact_half_hour_drop_in_is_thirty_minutes_ahead(env):
-    env["clock"].value = datetime(2026, 9, 20, 15, 30, tzinfo=timezone.utc)  # 17:30 local -> slot 18:00
-    assert [s["startTime"] for s in body_of(drop_in_view(env))["slots"]] == ["18:00"]
-    assert staff_drop_in(env, start="18:00")["statusCode"] == 201
-
-
-def test_00_38_drop_in_is_01_30(env):
-    # Stockholm 00:38 on the 20th (CEST, UTC+2) with 24h opening hours.
-    resource = env["res"]
-    resource.Table(LOCATION_TABLE).put_item(Item=location_item(
-        TENANT_A, LOC_A, businessHours={d: [{"opensAt": "00:00", "closesAt": "23:00"}] for d in WEEK}))
-    env["clock"].value = datetime(2026, 9, 19, 22, 38, tzinfo=timezone.utc)
-    assert [s["startTime"] for s in body_of(drop_in_view(env))["slots"]] == ["01:30"]
-    assert staff_drop_in(env, start="01:30")["statusCode"] == 201
-
-
-def test_no_drop_in_slot_when_the_restaurant_is_closed_at_that_time(env):
-    env["clock"].value = datetime(2026, 9, 20, 5, 0, tzinfo=timezone.utc)  # 07:00 local, opens 10:00
-    response = drop_in_view(env)
-    assert response["statusCode"] == 200 and body_of(response)["slots"] == []
-    assert staff_drop_in(env, start="10:00")["statusCode"] == 409
-    env["clock"].value = datetime(2026, 9, 20, 19, 40, tzinfo=timezone.utc)  # 21:40 local -> 22:10, closed
-    assert body_of(drop_in_view(env))["slots"] == []
-    assert staff_drop_in(env, start="22:30")["statusCode"] == 409
+@pytest.mark.parametrize("hour, minute, start, end", [
+    (7, 3, "07:00", "09:00"),     # before opening
+    (21, 41, "21:40", "23:40"),   # past last seating and closing
+    (23, 58, "23:55", "23:59"),
+    (0, 38, "00:35", "02:35"),
+])
+def test_walk_in_works_at_any_time_but_online_booking_does_not(env, hour, minute, start, end):
+    env["clock"].value = datetime(2026, 9, 20, (hour - 2) % 24, minute, tzinfo=timezone.utc) \
+        if hour >= 2 else datetime(2026, 9, 19, hour + 22, minute, tzinfo=timezone.utc)
+    (slot,) = body_of(drop_in_view(env))["slots"]
+    assert (slot["startTime"], slot["endTime"]) == (start, end)
+    seated = staff_drop_in(env, start=start)
+    assert seated["statusCode"] == 201, seated
+    assert (body_of(seated)["startTime"], body_of(seated)["endTime"]) == (start, end)
+    assert guest_booking(env, start=start)["statusCode"] == 400
 
 
 def test_a_running_booking_blocks_the_table_for_a_drop_in(env):
-    # table-b: online booking 17:00-19:00 (still running when the guest sits down at 17:40,
-    # and ending before the 18:30 slot).
     env["clock"].value = datetime(2026, 9, 20, 10, 0, tzinfo=timezone.utc)
-    assert guest_booking(env, start="17:00", tables=("table-b",))["statusCode"] == 201
-    env["clock"].value = datetime(2026, 9, 20, 15, 40, tzinfo=timezone.utc)  # 17:40 local -> slot 18:30
-    tables = [t["tableId"] for t in body_of(drop_in_view(env))["slots"][0]["tables"]]
-    assert "table-b" not in tables and "table-a" in tables
-    refused = staff_drop_in(env, start="18:30", tables=("table-b",), party=3)
+    assert guest_booking(env, start="17:00", tables=("table-b",))["statusCode"] == 201  # 17:00-19:00
+    local_clock(env, 17, 40)
+    assert drop_in_tables(env) == ["table-a", "table-c"]
+    refused = staff_drop_in(env, start="17:40", tables=("table-b",), party=3)
     assert refused["statusCode"] == 409 and body_of(refused) == err("table_taken")
 
 
 def test_a_booking_ended_before_now_does_not_block_the_drop_in(env):
     env["clock"].value = datetime(2026, 9, 20, 6, 0, tzinfo=timezone.utc)
     assert guest_booking(env, start="12:00", tables=("table-b",))["statusCode"] == 201  # 12:00-14:00
-    env["clock"].value = datetime(2026, 9, 20, 12, 30, tzinfo=timezone.utc)  # 14:30 local -> slot 15:00
-    tables = [t["tableId"] for t in body_of(drop_in_view(env))["slots"][0]["tables"]]
-    assert "table-b" in tables
-    assert staff_drop_in(env, start="15:00", tables=("table-b",), party=3)["statusCode"] == 201
+    local_clock(env, 14, 0)
+    assert "table-b" in drop_in_tables(env)
+    assert staff_drop_in(env, start="14:00", tables=("table-b",), party=3)["statusCode"] == 201
 
 
-def test_a_booking_starting_at_the_drop_in_slot_blocks_the_table(env):
+def test_a_booking_starting_during_the_drop_in_blocks_the_table(env):
     env["clock"].value = datetime(2026, 9, 20, 10, 0, tzinfo=timezone.utc)
-    assert guest_booking(env, start="18:30", tables=("table-b",))["statusCode"] == 201
-    env["clock"].value = datetime(2026, 9, 20, 15, 40, tzinfo=timezone.utc)  # 17:40 local -> slot 18:30
-    tables = [t["tableId"] for t in body_of(drop_in_view(env))["slots"][0]["tables"]]
-    assert "table-b" not in tables
-    assert staff_drop_in(env, start="18:30", tables=("table-b",), party=3)["statusCode"] == 409
+    assert guest_booking(env, start="19:30", tables=("table-b",))["statusCode"] == 201
+    local_clock(env, 17, 40)  # 17:40-19:40 runs into it
+    assert "table-b" not in drop_in_tables(env)
+    assert staff_drop_in(env, start="17:40", tables=("table-b",), party=3)["statusCode"] == 409
+    local_clock(env, 17, 30)  # 17:30-19:30 ends as it starts
+    assert "table-b" in drop_in_tables(env)
+
+
+def test_a_seated_drop_in_changes_tables_outside_hours_and_off_the_grid(env):
+    local_clock(env, 22, 17)  # closed since 22:00
+    rid = body_of(staff_drop_in(env, start="22:15"))["reservationId"]
+    local_clock(env, 22, 50)
+    moved = edit(env, rid, {"tableIds": ["table-c"]})
+    assert moved["statusCode"] == 200, moved
+    assert (body_of(moved)["startTime"], body_of(moved)["endTime"], body_of(moved)["status"]) == \
+        ("22:15", "23:59", "arrived")
+    grown = edit(env, rid, {"partySize": 6})
+    assert grown["statusCode"] == 200 and body_of(grown)["partySize"] == 6, grown
+    # The old table is free again, the new one taken.
+    assert drop_in_tables(env) == ["table-a", "table-b"]
+
+
+def test_a_seated_drop_in_with_more_guests_picks_a_bigger_table(env):
+    local_clock(env, 17, 35)
+    rid = body_of(staff_drop_in(env, start="17:35"))["reservationId"]
+    moved = edit(env, rid, {"partySize": 5, "tableIds": ["table-c"]})
+    assert moved["statusCode"] == 200, moved
+    assert (body_of(moved)["startTime"], body_of(moved)["endTime"]) == ("17:35", "19:35")
+    assert "notice" not in stored_item(env, rid)
+
+
+def test_an_arrived_phone_booking_still_cannot_move(env):
+    rid = body_of(guest_booking(env))["reservationId"]
+    local_clock(env, 17, 50)
+    assert set_status(env, rid, "arrived")["statusCode"] == 200
+    assert body_of(edit(env, rid, {"tableIds": ["table-c"]})) == err("not_movable")
+
+
+def test_a_drop_in_extends_past_closing_in_quarters_from_its_start(env):
+    local_clock(env, 20, 35)
+    rid = body_of(staff_drop_in(env, start="20:35"))["reservationId"]  # 20:35-22:35
+    longer = edit(env, rid, {"endTime": "22:50", "overrideRule": True})
+    assert longer["statusCode"] == 200 and body_of(longer)["endTime"] == "22:50", longer
+    shorter = edit(env, rid, {"endTime": "21:45"})  # the clock's quarters work too
+    assert shorter["statusCode"] == 200, shorter
+    assert edit(env, rid, {"endTime": "21:52"})["statusCode"] == 400
 
 
 def test_walk_in_view_other_date_is_400(env):
@@ -819,15 +852,15 @@ def test_moves_need_the_lead_time_but_table_swaps_do_not(env):
 
 
 def test_a_walk_in_can_be_moved_to_a_running_or_imminent_time(env):
-    env["clock"].value = datetime(2026, 9, 20, 15, 32, tzinfo=timezone.utc)  # 17:32 local
-    walk = staff_drop_in(env, start="18:30")  # the drop-in slot at 17:32
+    local_clock(env, 17, 32)
+    walk = staff_drop_in(env, start="17:30")
     assert walk["statusCode"] == 201, walk
     rid = body_of(walk)["reservationId"]
     # The walk-in rule follows the booking: 18:00 is inside the 30 min.
     moved = edit(env, rid, {"startTime": "18:00"})
     assert moved["statusCode"] == 200, moved
     assert body_of(moved)["startTime"] == "18:00"
-    # Off the half-hour grid is never a start - walk-in or not.
+    # A new time is on the half-hour grid - walk-in or not.
     assert edit(env, rid, {"startTime": "17:45"})["statusCode"] == 400
 
 
@@ -847,20 +880,16 @@ def test_a_walk_in_is_booked_for_today_only(env):
 
 
 def test_today_follows_the_location_time_zone_for_walk_ins(env):
-    # 23:10 UTC on the 19th is 01:10 on the 20th in Stockholm: DAY is today there
-    # (no "today" error), though the restaurant is closed so there is no drop-in slot.
+    # 23:10 UTC on the 19th is 01:10 on the 20th in Stockholm: DAY is today there.
     env["clock"].value = datetime(2026, 9, 19, 23, 10, tzinfo=timezone.utc)
-    view = drop_in_view(env)
-    assert view["statusCode"] == 200 and body_of(view)["slots"] == []
-    walk = staff_drop_in(env, start="10:00")
-    assert walk["statusCode"] == 409 and body_of(walk) == err("table_taken")
-    yesterday = drop_in_view(env, day="2026-09-19")
-    assert yesterday["statusCode"] == 400
+    assert [s["startTime"] for s in body_of(drop_in_view(env))["slots"]] == ["01:10"]
+    assert staff_drop_in(env, start="01:10")["statusCode"] == 201
+    assert drop_in_view(env, day="2026-09-19")["statusCode"] == 400
 
 
 def test_a_walk_in_is_never_moved_to_another_day(env):
-    env["clock"].value = datetime(2026, 9, 20, 15, 32, tzinfo=timezone.utc)  # 17:32 local
-    walk = staff_drop_in(env, start="18:30")
+    local_clock(env, 17, 30)
+    walk = staff_drop_in(env, start="17:30")
     rid = body_of(walk)["reservationId"]
     moved = edit(env, rid, {"date": "2026-09-21", "startTime": "18:00"})
     assert moved["statusCode"] == 400
@@ -982,7 +1011,10 @@ def test_unknown_routes_and_methods(env):
 
 # --- review fixes ------------------------------------------------------------------
 
-def walk_in(env, start="19:00", table="table-b"):
+def walk_in(env, start=None, table="table-b"):
+    # A drop-in starts now: the clock's local time, rounded down to 5 minutes.
+    local = env["clock"].value.astimezone(ZoneInfo("Europe/Stockholm"))
+    start = start or f"{local.hour:02d}:{local.minute - local.minute % 5:02d}"
     return env["m"]["create"].handler(event(
         "POST", "/locations/{locationId}/reservations/manual", staff=OWNER_A,
         body={"date": DAY, "startTime": start, "tableIds": [table], "partySize": 2,
@@ -1166,7 +1198,8 @@ def staff_booking(env, **extra):
 def test_staff_booking_notice(env, extra, notified):
     if extra.get("source") == "walk_in":
         env["clock"].value = datetime(2026, 9, 20, 15, 10, tzinfo=timezone.utc)  # 17:10 local, same day
-    response = staff_booking(env, **extra)
+    response = staff_booking(env, **({"startTime": "17:10", **extra}
+                                     if extra.get("source") == "walk_in" else extra))
     assert response["statusCode"] == 201, response
     assert ("notice" in stored_item(env, body_of(response)["reservationId"])) is notified
 
@@ -1398,7 +1431,7 @@ def test_staff_phone_and_walk_in_bookings_are_stamped(env):
     assert phone["statusCode"] == 201, phone
     assert body_of(phone)["tableLabels"] == ["1"]
     env["clock"].value = datetime(2026, 9, 20, 15, 10, tzinfo=timezone.utc)  # 17:10 local, same day
-    walk = manual(env, source="walk_in", tableIds=["table-c"], startTime="18:00")
+    walk = manual(env, source="walk_in", tableIds=["table-c"], startTime="17:10")
     assert walk["statusCode"] == 201, walk
     assert body_of(walk)["tableLabels"] == ["3"]
     assert stored_item(env, body_of(walk)["reservationId"])["tableLabels"] == ["3"]

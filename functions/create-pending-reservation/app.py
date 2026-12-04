@@ -57,8 +57,10 @@ PURPOSE:
 
     Online bookings return the manage token (the guest's link to view or
     cancel the booking - an HMAC, never stored; shared/manage_link.py).
-    Staff bookings may omit email/phone and may book the slot that is
-    already running (walk-ins), except that a phone booking (source
+    Staff bookings may omit email/phone. A walk-in (source "walk_in") starts
+    now, whatever the opening hours (shared/availability.py walk_in_context),
+    and is created "arrived" (arrivedAt): the guest is standing there. Except
+    that a phone booking (source
     "phone") by a person needs the guest's phone number (400 "phone is
     required for a phone booking"); the AI phone agent (an agent: sub) may
     book a hidden caller ID without one.
@@ -391,14 +393,14 @@ def _checked_slot(ctx, location_id, now, *, staff, source, date_str, start_time,
     walk_in = staff and source == "walk_in"
     if walk_in:
         # A drop-in is a guest standing in the restaurant: today only (else
-        # ValueError), and only the one slot GET availability?walkIn=true
-        # offers (shared/availability.py walk_in_context).
-        context = availability.walk_in_context(location_id, date_str, now)
+        # ValueError), starting now - the slot GET availability?walkIn=true
+        # offers, or one up to 10 minutes older (walk_in_context).
+        context = availability.walk_in_context(location_id, date_str, now, start_time=start_time)
     else:
         context = availability.day_context(location_id, date_str, now)
     if context is None:
         raise tenant.TenantError(404, "not found")
-    if walk_in and not any(s["startTime"] == start_time for s in context["slots"]):
+    if walk_in and not context["slots"]:
         # The drop-in time moved on (or there is none): same answer as a table
         # someone else took, so the admin refetches the drop-in slot.
         raise r.Conflict("table_taken")
@@ -609,6 +611,8 @@ def _book(ctx, location_id, now, *, staff, date_str, start_time, table_ids,
     reservation_id = r.new_id()
     starts_at, ends_at = slot["startUtc"], slot["endUtc"]
     actor = ctx.sub if staff else "guest"
+    # A drop-in is standing in the restaurant: arrived from the start.
+    status = r.ARRIVED if source == "walk_in" else r.RESERVED
     item = {
         **r.reservation_key(location_id, date_str, reservation_id),
         "reservationId": reservation_id,
@@ -628,13 +632,14 @@ def _book(ctx, location_id, now, *, staff, date_str, start_time, table_ids,
         "extendedMinutes": 0,
         **{k: v for k, v in guest.items() if v is not None},
         "source": source,
-        "status": r.RESERVED,
+        "status": status,
+        **({"arrivedAt": r.iso(now)} if status == r.ARRIVED else {}),
         "linkVersion": 1,
         "termsAcceptedAt": r.iso(now) if source == "online" else None,
         "createdAt": r.iso(now),
         "createdBy": actor,
         "version": 1,
-        "history": [r.history_entry("created", actor, now, status=r.RESERVED, source=source)],
+        "history": [r.history_entry("created", actor, now, status=status, source=source)],
         "ttl": r.retention_ttl(ends_at),
     }
     labels = table_names.stamp(table_ids, slot["tables"])
@@ -684,10 +689,7 @@ def _book(ctx, location_id, now, *, staff, date_str, start_time, table_ids,
         r.transact(
             r.lock_updates(location_id, date_str, versions)
             + r.hold_items(location_id, date_str, slot["startTime"], slot["endTime"],
-                           table_ids, reservation_id, ends_at, now=now,
-                           # A drop-in sits down now, before the slot starts:
-                           # the rows say so, so no other path double-seats it.
-                           seated_from=slot.get("occupiedFrom") if source == "walk_in" else None)
+                           table_ids, reservation_id, ends_at, now=now)
             + [
                 {"Put": {"TableName": r.reservation_table(), "Item": r.serialize(item),
                          "ConditionExpression": "attribute_not_exists(PK)"}},

@@ -84,6 +84,8 @@ CLOSED_LOOKBACK_DAYS = 2
 ARRIVE_EARLY_MINUTES = 30
 UPCOMING_MINUTES = 90
 ARRIVED_GRACE_MINUTES = 120
+# Before this local hour yesterday's arrived guests may still be seated.
+LATE_NIGHT_UNTIL_HOUR = 6
 
 STATE_SK = "STATE"
 _TAB_ID = re.compile(r"[0-9a-f]{32}")
@@ -108,13 +110,15 @@ MESSAGES = {
     "tab_closed": "Beställningen är redan stängd.",
     "reopen_expired": "Det går bara att ångra inom 15 minuter.",
     "booking_not_found": "Bokningen finns inte längre. Välj bord igen.",
+    "table_not_seated": "Ingen gäst har kommit till bordet. Markera Anlänt i Bokningar eller lägg in en drop-in.",
+    "guest_moved": "Gästen sitter vid ett annat bord nu. Välj bord igen.",
     "tab_full": "Beställningen är full. Stäng den och öppna en ny för bordet.",
     "internal": "Booqys fel.",
 }
 STATUS_OF = {"invalid_request": 400, "option_required": 400, "option_invalid": 400, "not_found": 404,
              "table_has_open_order": 409, "table_not_found": 409, "no_tables": 409, "menu_item_unavailable": 409,
              "changed_retry": 409, "held_items": 409, "tab_closed": 409, "reopen_expired": 409,
-             "booking_not_found": 409, "tab_full": 413, "internal": 500}
+             "booking_not_found": 409, "table_not_seated": 409, "guest_moved": 409, "tab_full": 413, "internal": 500}
 
 
 class TabError(Exception):
@@ -1060,9 +1064,25 @@ def guest_view(reservation, upcoming=False):
     return out
 
 
+def late_night_date(location, now):
+    """Yesterday's local date while its guests may still be at their tables
+    (before LATE_NIGHT_UNTIL_HOUR), else None."""
+    local = orders.local_now(location, now)
+    if local.hour >= LATE_NIGHT_UNTIL_HOUR:
+        return None
+    return (local.date() - timedelta(days=1)).isoformat()
+
+
+def still_seated(reservation, now, location=None):
+    """An arrived booking whose end is less than ARRIVED_GRACE_MINUTES ago."""
+    window = _window(reservation, location)
+    return bool(window) and reservation.get("status") == "arrived" \
+        and now < window[1] + timedelta(minutes=ARRIVED_GRACE_MINUTES)
+
+
 def guests_by_table(reservations, now, location=None):
     """{tableId: TableGuest}: an arrived booking first (until two hours after
-    its end), else a reserved or pending one running now (from 30 minutes
+    its end; the latest start wins, so today's beats last night's), else a reserved or pending one running now (from 30 minutes
     before its start), else the next one starting within 90 minutes
     (upcoming)."""
     arrived, current, upcoming = {}, {}, {}
@@ -1073,7 +1093,7 @@ def guests_by_table(reservations, now, location=None):
         start, end = window
         status = res.get("status")
         for table_id in res.get("tableIds") or []:
-            if status == "arrived" and now < end + timedelta(minutes=ARRIVED_GRACE_MINUTES):
+            if still_seated(res, now, location):
                 if table_id not in arrived or start > arrived[table_id][0]:
                     arrived[table_id] = (start, res)
             elif status in ("reserved", "pending"):

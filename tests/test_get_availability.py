@@ -4,6 +4,7 @@ import json
 from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
 from pathlib import Path
+from zoneinfo import ZoneInfo
 from unittest.mock import Mock
 
 import boto3
@@ -2626,57 +2627,56 @@ def test_exactly_thirty_minutes_ahead_is_bookable(app_and_tables, monkeypatch):
     assert captured["slots"][0]["startTime"] == "14:00"
 
 
-def test_walk_in_view_is_the_single_first_slot_at_least_thirty_minutes_away(app_and_tables, monkeypatch):
-    # 13:32 local: 14:02 is the earliest, so 14:30 is the only drop-in slot
-    # (nothing running, nothing later).
+def drop_in(app_and_tables, monkeypatch, utc, *, location=None):
+    """The slots GET availability?walkIn=true resolves at ``utc`` (2026-09-08)."""
+    app, tables = app_and_tables
+    put_stage_two_records(tables, location=location)
+    monkeypatch.setattr(app, "_utc_now", lambda: utc)
+    captured = successful_occupancy_boundary(app, monkeypatch)
+    response = app.handler(make_event(query={"date": utc.astimezone(
+        ZoneInfo("Europe/Stockholm")).date().isoformat(), "walkIn": "true"}), None)
+    assert response["statusCode"] == 200, response
+    return captured["slots"]
+
+
+@pytest.mark.parametrize("utc, start, end", [
+    (datetime(2026, 9, 8, 11, 38, 59, tzinfo=timezone.utc), "13:35", "15:35"),  # rounded down to 5 min
+    (datetime(2026, 9, 8, 11, 30, tzinfo=timezone.utc), "13:30", "15:30"),
+    (datetime(2026, 9, 8, 1, 2, tzinfo=timezone.utc), "03:00", "05:00"),        # before opening
+    (datetime(2026, 9, 8, 21, 10, tzinfo=timezone.utc), "23:10", "23:59"),      # ends by 23:59
+    (datetime(2026, 9, 8, 21, 59, 59, tzinfo=timezone.utc), "23:55", "23:59"),
+    (datetime(2026, 9, 7, 22, 3, tzinfo=timezone.utc), "00:00", "02:00"),
+])
+def test_walk_in_view_is_one_slot_starting_now_whatever_the_hours(app_and_tables, monkeypatch, utc, start, end):
+    (slot,) = drop_in(app_and_tables, monkeypatch, utc)
+    assert (slot["startTime"], slot["endTime"]) == (start, end)
+    assert slot["durationMinutes"] == slot["endMinute"] - slot["startMinute"]
+    assert "occupiedFrom" not in slot
+
+
+def test_walk_in_view_ignores_a_closed_day_and_takes_the_rule_of_the_minute(app_and_tables, monkeypatch):
+    location = location_item(
+        specialDays=[{"date": "2026-09-08", "kind": "closed"}],
+        bookingTimeRules={"defaultMinutes": Decimal(90), "extension": {"allowed": False, "maxMinutes": Decimal(0)},
+                          "lastSeatingMinutes": Decimal(120), "windows": [{
+                              "id": "lunch", "name": "Lunch", "weekdays": ["tuesday"], "startTime": "13:30",
+                              "endTime": "14:00", "durationMinutes": Decimal(45),
+                              "extension": {"allowed": False, "maxMinutes": Decimal(0)}, "priority": Decimal(1)}]})
+    (slot,) = drop_in(app_and_tables, monkeypatch, datetime(2026, 9, 8, 11, 37, tzinfo=timezone.utc),
+                      location=location)
+    assert (slot["startTime"], slot["endTime"], slot["rule"]["windowId"]) == ("13:35", "14:20", "lunch")
+
+
+@pytest.mark.parametrize("utc", [
+    datetime(2026, 3, 29, 0, 30, tzinfo=timezone.utc),   # 01:30, the 2 h booking runs over the spring gap
+    datetime(2026, 10, 25, 0, 30, tzinfo=timezone.utc),  # 02:30 CEST, the repeated autumn hour
+])
+def test_walk_in_view_has_no_slot_across_a_clock_change(app_and_tables, monkeypatch, utc):
     app, tables = app_and_tables
     put_stage_two_records(tables)
-    monkeypatch.setattr(app, "_utc_now", lambda: datetime(2026, 9, 8, 11, 32, tzinfo=timezone.utc))
-    captured = successful_occupancy_boundary(app, monkeypatch)
-
-    response = app.handler(make_event(query={"date": "2026-09-08", "walkIn": "true"}), None)
-
-    assert response["statusCode"] == 200
-    assert [s["startTime"] for s in captured["slots"]] == ["14:30"]
-    assert captured["slots"][0]["occupiedFrom"] == 13 * 60 + 32
-
-
-def test_walk_in_view_exact_half_hour_takes_the_next_half_hour(app_and_tables, monkeypatch):
-    # 13:30 local: +30 = 14:00 exactly, which is on the grid.
-    app, tables = app_and_tables
-    put_stage_two_records(tables)
-    monkeypatch.setattr(app, "_utc_now", lambda: datetime(2026, 9, 8, 11, 30, tzinfo=timezone.utc))
-    captured = successful_occupancy_boundary(app, monkeypatch)
-
-    app.handler(make_event(query={"date": "2026-09-08", "walkIn": "true"}), None)
-
-    assert [s["startTime"] for s in captured["slots"]] == ["14:00"]
-
-
-def test_walk_in_view_has_no_slot_when_that_exact_start_is_not_bookable(app_and_tables, monkeypatch):
-    # 23:10 local: 23:40 -> 00:00 next day: not today, no drop-in slot, and no
-    # jump ahead to tomorrow's opening.
-    app, tables = app_and_tables
-    put_stage_two_records(tables)
-    monkeypatch.setattr(app, "_utc_now", lambda: datetime(2026, 9, 8, 21, 10, tzinfo=timezone.utc))
-    captured = successful_occupancy_boundary(app, monkeypatch)
-
-    response = app.handler(make_event(query={"date": "2026-09-08", "walkIn": "true"}), None)
-
-    assert response["statusCode"] == 200
-    assert captured["slots"] == []
-
-
-def test_walk_in_view_has_no_slot_before_opening(app_and_tables, monkeypatch):
-    # 03:00 local, the restaurant opens later: the 03:30 start is not a slot.
-    app, tables = app_and_tables
-    put_stage_two_records(tables)
-    monkeypatch.setattr(app, "_utc_now", lambda: datetime(2026, 9, 8, 1, 0, tzinfo=timezone.utc))
-    captured = successful_occupancy_boundary(app, monkeypatch)
-
-    app.handler(make_event(query={"date": "2026-09-08", "walkIn": "true"}), None)
-
-    assert captured["slots"] == []
+    context = app.engine.walk_in_context(LOCATION_ID, utc.astimezone(ZoneInfo("Europe/Stockholm"))
+                                         .date().isoformat(), utc)
+    assert context["slots"] == []
 
 
 def test_walk_in_view_is_for_today_only(app_and_tables, monkeypatch):

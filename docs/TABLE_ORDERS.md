@@ -74,12 +74,29 @@ Not dependent on online ordering being on, the pause flag or Stripe.
 | `POST /{tabId}/reopen` | Undo a close within 15 minutes |
 | `POST /{tabId}/rounds/{n}/dispatch` | Tickets for a round that was not dispatched |
 
+With the plan feature `reservations`, a new tab opens only where a guest has
+arrived: the request's `reservationId` is a booking with status `arrived` at
+that table (today's, or last night's, see below), or the table's guest
+(below) is `arrived`. Otherwise `409 table_not_seated` ("Ingen gäst har
+kommit till bordet. Markera Anlänt i Bokningar eller lägg in en drop-in.");
+a reserved or pending booking does not count. A named `reservationId` is
+never swapped for another guest: arrived at another table (or, past
+midnight, today's guest sits there instead) answers `409 guest_moved`
+("Gästen sitter vid ett annat bord nu. Välj bord igen."), not arrived
+answers `table_not_seated`. Adding to an open tab, moving, reopening and
+replays are not affected.
+
+Without `reservations` (features are switched one by one, so `ordering` can
+be on alone and nobody can be marked arrived) a new tab needs no guest: it
+takes the named booking of today (`arrived`, `reserved` or `pending`), else
+the table's guest unless `upcoming`, else none.
+
 Errors are `{"error": code, "message": Swedish text}`, plus `tab` when the
 client should show the fresh tab. Codes: `invalid_request`,
 `option_required`, `option_invalid`, `not_found`, `table_has_open_order`,
 `table_not_found`, `no_tables`, `menu_item_unavailable`, `changed_retry`,
 `held_items`, `tab_closed`, `reopen_expired`, `booking_not_found`,
-`tab_full` (413), `internal` (500, "Booqys fel."). Print problems never fail
+`table_not_seated`, `guest_moved`, `tab_full` (413), `internal` (500, "Booqys fel."). Print problems never fail
 a request: they come back as `warnings` (`station_no_printer`,
 `dispatch_failed`) with a text that says who acts.
 
@@ -119,8 +136,16 @@ drawing order, numbered across floors, an own label wins;
 `tests/test_table_order_numbering.py`). The guest of a table is today's
 booking: arrived first (until two hours after its end), else reserved or
 pending running now (from 30 minutes before its start), else the next one
-within 90 minutes (`upcoming`). Opening a tab snapshots the guest's name and
-party size so the right guest pays for the right order.
+within 90 minutes (`upcoming`). Opening a tab snapshots the arrived guest's
+name and party size so the right guest pays for the right order: the named
+booking when it is arrived at the table, else the table's arrived guest.
+
+Past midnight: before 06:00 local time yesterday's `arrived` bookings also
+count, until two hours after their end (a drop-in capped at 23:59 until
+01:59), both in the tables list and for a named `reservationId`. Today's
+arrived guest on the same table always wins (naming yesterday's booking
+then answers `409 guest_moved`). Yesterday's bookings with any other status never count; naming
+one, or one past the two hours, answers `409 booking_not_found`.
 
 ## Live updates
 

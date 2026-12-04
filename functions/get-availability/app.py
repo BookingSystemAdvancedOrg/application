@@ -154,8 +154,9 @@ def _requested_date(event):
 
 
 def _walk_in(event):
-    """?walkIn=true - the staff drop-in view: one slot, the first half hour at
-    least 30 minutes from now (free tables only - nothing about guests).
+    """?walkIn=true - the staff drop-in view: one slot, starting now (rounded
+    down to 5 minutes), whatever the opening hours (free tables only - nothing
+    about guests).
     ?walkIn=running keeps the older staff list for the waitlist and for moving
     a seated walk-in: it also has the running slot and the ones inside the
     lead time. Returns False, "dropIn" or "running"."""
@@ -219,8 +220,8 @@ def _handle_availability(details):
 
     now = _utc_now()
     if details.get("walkIn") == "dropIn":
-        # The drop-in view: one slot (the first half hour at least 30 minutes
-        # from now) with the tables free from now until its end.
+        # The drop-in view: one slot starting now, with the tables free
+        # until its end (shared/availability.py walk_in_context).
         walk_in = engine.walk_in_context(
             details["locationId"], details["date"], now, location=location)
         return _availability_from_occupancy(walk_in)

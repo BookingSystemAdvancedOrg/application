@@ -39,6 +39,10 @@ PURPOSE:
     card): its guest never got a confirmation, and its card page is closed
     (best effort, guarantee.close_card_page).
 
+    A drop-in (source walk_in) is arrived from the start and not bound by
+    opening hours: it may still change tables, time (today) and party while
+    arrived, and its end may pass closing.
+
     A move re-checks availability with the shared engine (ignoring the
     booking's own holds) and swaps holds, locks and - for a new date - the
     row itself in ONE transaction, so it can't collide with a guest booking.
@@ -292,7 +296,9 @@ def _extend(ctx, item, end_time, override, now):
     location_id, date_str = item["locationId"], item["date"]
     start = availability.minute_of_day(item["startTime"])
     end = availability.minute_of_day(r.validate_time(end_time, "endTime"))
-    if end % _EXTEND_STEP:
+    walk_in = item.get("source") == "walk_in"
+    # A drop-in starts on any 5 minutes: its quarters may count from its start.
+    if end % _EXTEND_STEP and not (walk_in and (end - start) % _EXTEND_STEP == 0):
         raise ValueError("endTime must be in steps of 15 minutes")
     if end - start < booking_rules.MIN_MINUTES:
         raise ValueError("endTime must be at least 15 minutes after startTime")
@@ -302,9 +308,11 @@ def _extend(ctx, item, end_time, override, now):
     location = availability.read_location(location_id)
     if location is None:
         raise r.NotFound
-    closes = availability.closing_minute(location, date_str, start)
-    if closes is None or end > closes:
-        raise r.InvalidState("after_closing")
+    # A drop-in is not bound by opening hours: staff decide how long it sits.
+    if not walk_in:
+        closes = availability.closing_minute(location, date_str, start)
+        if closes is None or end > closes:
+            raise r.InvalidState("after_closing")
     rule = r.booking_rule(item)
     extended = (end - start) - rule["durationMinutes"]
     overridden = False
@@ -561,7 +569,9 @@ def _edit(event, ctx, item, lambda_context=None):
     restamp, table_labels = False, None
 
     if moving or (party != item.get("partySize") and party > int(item.get("seats", 0))):
-        if item["status"] not in r.ACTIVE:
+        # A drop-in is arrived from the start and can still change tables.
+        seated = item["status"] == r.ARRIVED and item.get("source") == "walk_in"
+        if item["status"] not in r.ACTIVE and not seated:
             raise r.InvalidState("not_movable")
         new_date = r.validate_date(data.get("date", item["date"]))
         new_start = r.validate_time(data.get("startTime", item["startTime"]))
@@ -583,12 +593,17 @@ def _edit(event, ctx, item, lambda_context=None):
         same_time = new_date == item["date"] and new_start == item["startTime"]
         # Keeping its time also keeps its length (rule snapshot + extension),
         # whatever the location's rules say today.
-        context = availability.day_context(
-            location_id, new_date, now,
-            include_started=same_time or item.get("source") == "walk_in",
-            keep_start=item["startTime"] if same_time else None,
-            keep_minutes=_own_minutes(item) if same_time else None,
-        )
+        if same_time and item.get("source") == "walk_in":
+            # A drop-in may sit outside opening hours and off the grid.
+            context = availability.own_time_context(
+                location_id, new_date, now, item["startTime"], _own_minutes(item))
+        else:
+            context = availability.day_context(
+                location_id, new_date, now,
+                include_started=same_time or item.get("source") == "walk_in",
+                keep_start=item["startTime"] if same_time else None,
+                keep_minutes=_own_minutes(item) if same_time else None,
+            )
         if context is None:
             raise r.NotFound
         occupancies = availability.query_occupancies(location_id, new_date) if context["slots"] else []
@@ -659,7 +674,9 @@ def _edit(event, ctx, item, lambda_context=None):
     # one notice, whatever mix changed. A party change of a booking not
     # reserved (pending, arrived) is no news to the guest.
     party_news = party_change is not None and item["status"] == r.RESERVED
-    if notify and (({"date", "startTime"} & set(changes)) or party_news) and r.can_be_notified(new_item):
+    # An arrived guest (a seated drop-in) is told nothing: they are here.
+    if notify and item["status"] != r.ARRIVED and (({"date", "startTime"} & set(changes)) or party_news) \
+            and r.can_be_notified(new_item):
         new_item["notice"] = r.notice(r.NOTICE_CHANGED, now)
         if _link_will_text(ctx, new_item, now, notify):
             new_item["notice"]["smsBy"] = "card_link"

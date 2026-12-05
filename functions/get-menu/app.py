@@ -7,11 +7,13 @@ TRIGGER:
 PURPOSE:
     Read-only menu endpoints. The public route returns the dishes a guest
     can order now (toggle on, inside the optional availableFrom /
-    availableUntil window and inside the optional serving periods in the
-    location's time zone, shared/menu.py) without requiring a JWT, each with
-    its ``serving`` periods. Dishes that are only outside those periods right
-    now come separately in ``notServedNow``, so a site can print opening
-    times for lunch or dinner at any hour without offering them. Protected ``items`` and
+    availableUntil window and inside the effective serving periods, the
+    dish's own else its category's, in the location's time zone,
+    shared/menu.py) without requiring a JWT. With
+    ``?includeUnavailable=true`` it also returns the dishes that are only
+    outside those periods right now. Every dish carries ``availability``
+    (businessHours shape, null = always) and ``availableNow``; every category
+    its ``description`` and ``availability``. Protected ``items`` and
     ``items/{menuItemId}`` routes return the complete staff-facing menu-item
     representation after validating the caller's Cognito group. The
     location's categories (shared/menu.py, the four defaults until the owner
@@ -163,8 +165,10 @@ def _valid_public_price(value):
     return exponent >= -2
 
 
-def _public_item(item, location_id, now, timezone_name):
-    """(served now, the guest shape), or None for a dish guests must not see."""
+def _public_item(item, location_id, categories_row, now, timezone_name, include_unavailable):
+    """The guest shape, or None for a dish this request must not list: paused
+    or outside its dates always, outside its serving periods unless
+    ``include_unavailable``."""
     if not isinstance(item, dict):
         raise _MenuServiceFailure
 
@@ -182,8 +186,8 @@ def _public_item(item, location_id, now, timezone_name):
     try:
         if not menu.is_available(item, now):
             return None
-        served = menu.is_served(item, now, timezone_name)
-        serving = menu.serving_view(item)
+        served = menu.is_served(item, categories_row, now, timezone_name)
+        availability = menu.availability(menu.effective_serving(item, categories_row))
     except ValueError:
         raise _MenuServiceFailure from None
 
@@ -201,11 +205,14 @@ def _public_item(item, location_id, now, timezone_name):
         options = menu.options_view(item)
     except (KeyError, TypeError, ValueError, AttributeError):
         raise _MenuServiceFailure from None
-    return served, {
+    if not served and not include_unavailable:
+        return None
+    return {
         **{field: item[field] for field in _CUSTOMER_FIELDS},
         "imageKey": item.get("imageKey"),
         "alcohol": item.get("alcohol") is True,
-        "serving": serving,
+        "availability": availability,
+        "availableNow": served,
         **image_focus.view(item),
         **options,
     }
@@ -341,20 +348,42 @@ def _query_items(location_id, item_converter):
         request["ExclusiveStartKey"] = last_key
 
 
-def _get_categories(location_id):
+def _categories_row(location_id):
     response = table(MENU_TABLE_NAME).get_item(
         Key=menu.categories_key(location_id), ConsistentRead=True
     )
     if not isinstance(response, dict):
         raise _MenuServiceFailure
-    return menu.categories_view(response.get("Item"))
+    return response.get("Item")
 
 
-def _list_public_items(location_id, timezone_name):
-    """(dishes orderable now, dishes outside their serving periods right now)."""
-    now = datetime.now(timezone.utc)
-    found = _query_items(location_id, partial(_public_item, now=now, timezone_name=timezone_name))
-    return [d for served, d in found if served], [d for served, d in found if not served]
+def _categories_view(row):
+    try:
+        return menu.categories_view(row)
+    except (KeyError, TypeError, ValueError, AttributeError):
+        raise _MenuServiceFailure from None
+
+
+def _public_category(category):
+    """The guest shape: description and availability always, never ``serving``."""
+    return {
+        **{field: value for field, value in category.items() if field != "serving"},
+        "description": category.get("description"),
+        "availability": menu.availability(category.get("serving")),
+    }
+
+
+def _public_menu(location_id, timezone_name, include_unavailable):
+    row = _categories_row(location_id)
+    categories = [_public_category(c) for c in _categories_view(row)["categories"]]
+    convert = partial(
+        _public_item,
+        categories_row=row,
+        now=datetime.now(timezone.utc),
+        timezone_name=timezone_name,
+        include_unavailable=include_unavailable,
+    )
+    return {"items": _query_items(location_id, convert), "categories": categories}
 
 
 def _list_management_items(location_id):
@@ -393,10 +422,12 @@ def _handle_public(event):
     except ValueError as exc:
         return _menu_error(HTTPStatus.BAD_REQUEST.value, str(exc))
 
+    query = event.get("queryStringParameters") or {}
+    include_unavailable = query.get("includeUnavailable") == "true"
+
     try:
         ctx = tenant.for_public(location_id)
-        items, later = _list_public_items(location_id, ctx.location.get("timezone"))
-        categories = _get_categories(location_id)["categories"]
+        body = _public_menu(location_id, ctx.location.get("timezone"), include_unavailable)
     except tenant.TenantError as exc:
         return exc.response()
     except (BotoCoreError, ClientError, _MenuServiceFailure):
@@ -405,9 +436,7 @@ def _handle_public(event):
             "menu service unavailable",
         )
 
-    return _menu_response(
-        HTTPStatus.OK.value, {"items": items, "notServedNow": later, "categories": categories}
-    )
+    return _menu_response(HTTPStatus.OK.value, body)
 
 
 def _handle_protected(event):
@@ -451,7 +480,7 @@ def _handle_protected(event):
                 {"items": _list_management_items(location_id)},
             )
         if route_name == "categories":
-            return _menu_response(HTTPStatus.OK.value, _get_categories(location_id))
+            return _menu_response(HTTPStatus.OK.value, _categories_view(_categories_row(location_id)))
 
         menu_item_id = _path_value(
             {

@@ -1474,6 +1474,25 @@ def test_a_dish_is_ordered_only_inside_its_serving_periods(env, period, status):
         assert body_of(response) == err("menu_item_unavailable") and env["stripe"].calls == []
 
 
+@pytest.mark.parametrize("category_period, own, status", [
+    ({"days": [Decimal(3)], "from": "11:00", "to": "22:00"}, None, 400),   # the category is closed today
+    ({"days": [Decimal(2)], "from": "11:00", "to": "22:00"}, None, 201),
+    ({"days": [Decimal(3)], "from": "11:00", "to": "22:00"},
+     {"days": [Decimal(2)], "from": "11:00", "to": "22:00"}, 201),         # the dish's own wins
+    ("broken", None, 400),
+])
+def test_a_dish_follows_its_categorys_serving_periods(env, category_period, own, status):
+    table = env["res"].Table(MENU_TABLE)
+    table.put_item(Item={"PK": f"LOCATION#{LOC_A}", "SK": "CATEGORIES", "version": Decimal(1), "categories": [
+        {"categoryId": "mains", "name": "Varmrätter",
+         "serving": category_period if isinstance(category_period, str) else [category_period]}]})
+    table.put_item(Item={**menu_item(LOC_A, "pizza", "Margherita", "125"), **({"serving": [own]} if own else {})})
+    response = post_order(env)
+    assert response["statusCode"] == status, response["body"]
+    if status == 400:
+        assert body_of(response) == err("menu_item_unavailable") and env["stripe"].calls == []
+
+
 def test_serving_periods_use_the_locations_time_zone(env):
     set_location(env, timezone="UTC")  # 12:00 there, 14:00 in Stockholm
     env["res"].Table(MENU_TABLE).put_item(Item={**menu_item(LOC_A, "pizza", "Margherita", "125"),

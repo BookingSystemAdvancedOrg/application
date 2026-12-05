@@ -811,6 +811,25 @@ def test_serving_periods_limit_ordering_but_not_the_open_tab(env):
     assert status == 200
 
 
+def test_category_serving_periods_limit_the_staff_menu_and_new_lines(env):
+    # NOW is Thursday 18:00 in Stockholm.
+    env.res.Table(MENU).put_item(Item={"PK": f"LOCATION#{LOC_A}", "SK": "CATEGORIES", "version": Decimal(1),
+                                       "categories": [{"categoryId": "mains", "name": "Lunch", "serving": [
+                                           {"days": [Decimal(4)], "from": "11:00", "to": "14:00"}]}]})
+    env.res.Table(MENU).put_item(Item=dish("lunch", "Dagens", "119", "mains"))
+    env.res.Table(MENU).put_item(Item=dish("sen", "Sen rätt", "99", "mains", serving=[
+        {"days": [Decimal(4)], "from": "17:00", "to": "19:00"}]))
+    status, menu = call(env, "GET", "menu")
+    ids = {i["menuItemId"] for i in menu["items"]}
+    assert status == 200 and "sen" in ids and "lunch" not in ids
+    status, refused = call(env, "POST", body={"requestId": rid(), "tableId": "t1",
+                                              "items": [{"menuItemId": "lunch", "quantity": 1}]})
+    assert status == 409 and refused["error"] == "menu_item_unavailable"
+    status, _ = call(env, "POST", body={"requestId": rid(), "tableId": "t1",
+                                        "items": [{"menuItemId": "sen", "quantity": 1}]})
+    assert status == 201
+
+
 # --- paid and gone (shared/departure.py) --------------------------------------------
 
 BOOKED = "b" * 32  # Åsa, arrived at t3, 17:30-19:30

@@ -25,6 +25,9 @@ Stores each restaurant's menu items, including the S3 key path to the item's foo
 | `createdAt` | String (ISO8601) |
 | `updatedBy` | String |
 | `updatedAt` | String (ISO8601) |
+| `serving` | List, optional: 1-6 weekly periods `{days: [1-7, 1 = Monday], from, to}` in the location's local time (`shared/menu.py`) |
+
+The location's own categories are one row, `SK` = `CATEGORIES`: `categories` (list in display order of `{categoryId, name, course?, description?, serving?}`, the last two stored only when set; `description` 1-200 characters, `serving` as on a dish and used by every dish of the category without its own), `version` (optimistic lock), `updatedBy`, `updatedAt`.
 
 After the direct S3 PUT succeeds, store the returned `imageKey` exactly as provided, including the leading `menu-images/` prefix. CloudFront forwards that full path to S3, so stripping or reconstructing the prefix points at a different object and produces a `404`. Legacy rows may contain older key shapes and remain readable; this change does not migrate their DynamoDB values or S3 objects.
 

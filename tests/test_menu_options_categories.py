@@ -194,7 +194,8 @@ def test_create_rename_reorder_and_delete_categories(app_and_table):
     public = json.loads(_get_menu_app().handler(
         {"requestContext": {"http": {"method": "GET"}}, "pathParameters": {"locationId": LOCATION_ID}}, None)["body"])
     assert public["items"][0]["category"] == pizza_id
-    assert public["categories"][1] == {"categoryId": pizza_id, "name": "Pizzor"}
+    assert public["categories"][1] == {"categoryId": pizza_id, "name": "Pizzor", "description": None,
+                                       "availability": None}
 
     # deleting a category with dishes is refused
     without_pizza = [c for c in saved["categories"] if c["categoryId"] != pizza_id]
@@ -226,3 +227,76 @@ def test_dish_category_must_be_the_locations(app_and_table):
 def test_bad_category_lists_are_refused(app_and_table, body):
     app, _ = app_and_table
     assert _put_categories(app, body)["statusCode"] == 400
+
+
+# --- category text and serving hours ---------------------------------------------------
+
+LUNCH = [{"days": [1, 2, 3, 4, 5], "from": "11:00", "to": "14:30"}]
+
+
+def _save(app, version, *categories):
+    response = _put_categories(app, {"categories": list(categories), "version": version})
+    return response["statusCode"], response_body(response)
+
+
+def test_category_text_and_hours_are_stored_kept_when_absent_and_cleared(app_and_table):
+    app, table = app_and_table
+    status, saved = _save(app, 0, {"categoryId": "mains", "name": "Lunch",
+                                   "description": "  Dryck   ingår ", "serving": LUNCH})
+    assert status == 200
+    full = {"categoryId": "mains", "name": "Lunch", "description": "Dryck ingår", "serving": LUNCH}
+    assert saved == {"categories": [full], "version": 1} == _protected_categories()
+
+    # An old admin tab sends neither field: the stored values stay, also through a rename.
+    status, saved = _save(app, 1, {"categoryId": "mains", "name": "Dagens"}, {"name": "Ny"})
+    assert status == 200 and saved["categories"][0] == {**full, "name": "Dagens"}
+    assert set(saved["categories"][1]) == {"categoryId", "name"}
+
+    for version, empty in ((2, None), (4, ""), (6, [])):
+        status, saved = _save(app, version, {"categoryId": "mains", "name": "Dagens",
+                                             "description": empty, "serving": empty})
+        assert status == 200 and saved["categories"] == [{"categoryId": "mains", "name": "Dagens"}]
+        row = table.get_item(Key=menu.categories_key(LOCATION_ID))["Item"]
+        assert row["categories"] == saved["categories"]
+        assert _save(app, version + 1, {**full, "name": "Dagens"})[0] == 200
+
+
+def test_a_stale_tab_gets_the_current_text_and_hours(app_and_table):
+    app, _ = app_and_table
+    _save(app, 0, {"categoryId": "mains", "name": "Lunch", "serving": LUNCH})
+    status, body = _save(app, 0, {"categoryId": "mains", "name": "Lunch"})
+    assert status == 409 and body["code"] == "stale_categories"
+    assert body["categories"][0]["serving"] == LUNCH
+
+
+@pytest.mark.parametrize("extra", [
+    {"description": "x" * 201}, {"description": 5}, {"description": "a\nb"}, {"description": "a\x7f"},
+    {"description": ["a"]}, {"serving": "lunch"}, {"serving": LUNCH * 7},
+    {"serving": [{"days": [1], "from": "11:00", "to": "11:00"}]}, {"availability": None},
+])
+def test_bad_category_text_or_hours_are_refused(app_and_table, extra):
+    app, table = app_and_table
+    status, _ = _save(app, 0, {"categoryId": "mains", "name": "Lunch", **extra})
+    assert status == 400
+    assert "Item" not in table.get_item(Key=menu.categories_key(LOCATION_ID))
+
+
+def test_a_200_character_text_is_accepted(app_and_table):
+    app, _ = app_and_table
+    assert _save(app, 0, {"name": "A", "description": "x" * 200})[0] == 200
+
+
+def test_a_corrupt_stored_value_is_never_silently_kept_and_can_be_cleared(app_and_table):
+    app, table = app_and_table
+    row = {**menu.categories_key(LOCATION_ID), "version": 1,
+           "categories": [{"categoryId": "mains", "name": "Lunch", "serving": "broken"}]}
+    table.put_item(Item=row)
+
+    status, _ = _save(app, 1, {"categoryId": "mains", "name": "Lunch"})
+    assert status == 503
+    assert table.get_item(Key=menu.categories_key(LOCATION_ID))["Item"]["version"] == 1
+    # A dish can still be saved into the category.
+    assert app.handler(make_event(method="POST", body=valid_body(category="mains")), None)["statusCode"] == 201
+
+    status, saved = _save(app, 1, {"categoryId": "mains", "name": "Lunch", "serving": None})
+    assert status == 200 and saved["categories"] == [{"categoryId": "mains", "name": "Lunch"}]

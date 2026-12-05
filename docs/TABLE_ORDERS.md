@@ -61,7 +61,7 @@ Not dependent on online ordering being on, the pause flag or Stripe.
 | Method and path | Purpose |
 |---|---|
 | `GET ?version=N` | Open tabs, closed in the last 12 h, tables with tab and guest; `{unchanged, version}` when nothing changed |
-| `GET /menu` | Dishes that can be ordered now (schedule and serving periods, location time) with course and station |
+| `GET /menu` | Dishes that can be ordered now (schedule and serving periods, the dish's own else its category's, location time) with course and station |
 | `GET /closed?date=` | Tabs closed that local day |
 | `POST` | Open a tab (`tableId`, items, covers, guest) |
 | `GET /{tabId}` | One tab with ticket states per round |
@@ -93,7 +93,7 @@ be on alone and nobody can be marked arrived) a new tab needs no guest: it
 takes the named booking of today (`arrived`, `reserved` or `pending`), else
 the table's guest unless `upcoming`, else none.
 
-A dish outside its serving periods (shared/menu.py) can't be added
+A dish outside its serving periods (its own, else its category's, shared/menu.py) can't be added
 (`menu_item_unavailable`). Items already on a tab are not affected: they can
 be fired, moved, voided and closed, and a replayed request stays a replay.
 

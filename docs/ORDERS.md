@@ -138,10 +138,10 @@ webhook reads the PaymentIntent's.
    `lastOrderMinutes` left before closing.
 2. **Order:** `POST /order` (payment-intent). Prices, names and VAT come from
    the menu table; the request only names dishes and quantities. A dish that
-   is off, outside its schedule or outside its serving periods right now
-   (location time, shared/menu.py) answers `menu_item_unavailable`. The order is
-   written `pending_payment` with a TTL backstop, then the Checkout Session
-   is created. The site sends `embedded: true`: the session is `ui_mode:
+   is off, outside its schedule or outside its serving periods (its own,
+   else its category's) right now (location time, shared/menu.py) answers
+   `menu_item_unavailable`. The order is written `pending_payment` with a TTL
+   backstop, then the Checkout Session is created. The site sends `embedded: true`: the session is `ui_mode:
    elements` and the answer carries `clientSecret` + `stripeAccount`; the
    site's own "Betala" step shows Stripe's Payment Element (card data stays
    in Stripe's iframes, PCI SAQ A) styled with the site's tokens, and

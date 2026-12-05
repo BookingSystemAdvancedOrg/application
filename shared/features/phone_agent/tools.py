@@ -1594,7 +1594,10 @@ class Executor:
         query = str(args.get("query") or "").lower()
         items = body.get("items") or body.get("menu") or []
         words = menu_words(query)
-        hits = [i for i in items if any(w[:5] in json.dumps(i, ensure_ascii=False).lower() for w in words)] or items
+        # Not the opening hours: "monday" would match every dish that has them.
+        hits = [i for i in items
+                if any(w[:5] in json.dumps({k: v for k, v in i.items() if k not in ("availability", "availableNow")},
+                                           ensure_ascii=False).lower() for w in words)] or items
         dishes = [{"name": i.get("name"), "price": i.get("price"), "currency": "SEK"}
                   for i in hits[:5] if i.get("name")]
         self.state.setdefault("outcome", "info")

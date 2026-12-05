@@ -4162,7 +4162,12 @@ paths:
         `arrived` (from 3 h before the start; also from `no_show` when the
         guest came late), `reserved` (undo an arrival before the end),
         `no_show` (after start + the location's grace period; frees the
-        tables), `cancelled` (restaurant cancels; frees the tables). A
+        tables), `cancelled` (restaurant cancels; frees the tables), `left`
+        (an arrived guest paid and went: `leftAt` is set, the tables are free
+        at once, the status stays `arrived`; `arrived` again undoes it while
+        the table is still free and within two hours of the end, else 409
+        `table_taken` or `already_ended`; with the "ordering" feature `left` is
+        409 `leave_in_orders`: use the table-order route). A
         transition that isn't allowed answers 409 with a code such as
         `too_early`, `grace_period_not_over`, `not_cancellable`.
       security:
@@ -5469,7 +5474,8 @@ paths:
                 $ref: '#/components/schemas/TableOrderError'
         '409':
           description: table_has_open_order, table_not_found, no_tables, menu_item_unavailable, changed_retry, held_items,
-            tab_closed, reopen_expired, booking_not_found, table_not_seated or guest_moved (with `tab` where it helps).
+            tab_closed, reopen_expired, booking_not_found, table_not_seated, guest_moved, guest_has_open_order, table_taken
+            or booking_changed (with `tab` where it helps).
           content:
             application/json:
               schema:
@@ -10146,7 +10152,7 @@ components:
       properties:
         status:
           type: string
-          enum: [arrived, reserved, no_show, cancelled]
+          enum: [arrived, left, reserved, no_show, cancelled]
         reason:
           type: string
           maxLength: 300
@@ -10162,6 +10168,11 @@ components:
       type: object
       description: Staff view of a booking (includes guest contact details and history).
       properties:
+        leftAt:
+          type: string
+          format: date-time
+          description: >-
+            Set when an arrived guest has paid and gone; the booking holds no table any more.
         reservationId:
           type: string
         locationId:

@@ -27,6 +27,7 @@ TABLE = "test-table-order"
 MENU = "test-menu"
 LAYOUT = "test-layout"
 RESERVATION = "test-reservation"
+SLOTS = "test-slots"
 NOW = datetime(2026, 11, 19, 17, 0, tzinfo=timezone.utc)  # 18:00 in Stockholm
 TODAY = "2026-11-19"
 COLLECTION = "/locations/{locationId}/table-orders"
@@ -100,7 +101,7 @@ def env(monkeypatch):
                        "AWS_SESSION_TOKEN": "t", "AWS_DEFAULT_REGION": REGION, "TABLE_ORDER_TABLE_NAME": TABLE,
                        "MENU_TABLE_NAME": MENU, "PUBLISHED_LAYOUT_SNAPSHOT_TABLE_NAME": LAYOUT,
                        "RESERVATION_TABLE_NAME": RESERVATION, "PRINT_TABLE_NAME": "test-print",
-                       "USER_TABLE_NAME": "test-user"}.items():
+                       "USER_TABLE_NAME": "test-user", "SLOT_OCCUPANCY_TABLE_NAME": SLOTS}.items():
         monkeypatch.setenv(key, value)
     clock = {"now": NOW}
     monkeypatch.setattr(t, "now_utc", lambda: clock["now"])
@@ -111,7 +112,7 @@ def env(monkeypatch):
         shared_dynamo._client = None
         seed_tenancy(monkeypatch)
         ddb = boto3.client("dynamodb", region_name=REGION)
-        for name in (TABLE, MENU, LAYOUT, RESERVATION):
+        for name in (TABLE, MENU, LAYOUT, RESERVATION, SLOTS):
             ddb.create_table(**_pk_sk(name))
         res = boto3.resource("dynamodb", region_name=REGION)
         menu = res.Table(MENU)
@@ -587,6 +588,7 @@ def test_reopen_within_15_minutes_and_only_on_a_free_table(env):
     status, body = call(env, "POST", f"{tab['tabId']}/reopen", {"requestId": rid()})
     assert status == 200 and body["tab"]["status"] == "open"
     call(env, "POST", f"{tab['tabId']}/close", {"requestId": rid(), "expectedVersion": body["tab"]["version"]})
+    put_booking(env.res, "9" * 32, "t1", name="", party=0)  # the next guests sit down
     status, other = open_tab(env, items=[])
     assert status == 201
     status, body = call(env, "POST", f"{tab['tabId']}/reopen", {"requestId": rid()})
@@ -807,3 +809,176 @@ def test_serving_periods_limit_ordering_but_not_the_open_tab(env):
     # What is already on the tab can still be fired.
     status, fired = call(env, "POST", f"{tab_id}/send", {"requestId": rid(), "courses": ["mains"]})
     assert status == 200
+
+
+# --- paid and gone (shared/departure.py) --------------------------------------------
+
+BOOKED = "b" * 32  # Åsa, arrived at t3, 17:30-19:30
+
+
+def booking(env, reservation_id=BOOKED, date=TODAY):
+    return env.res.Table(RESERVATION).get_item(
+        Key={"PK": f"LOCATION#{LOC_A}", "SK": f"RESERVATION#{date}#{reservation_id}"})["Item"]
+
+
+def hold(env, table_id, reservation_id=BOOKED, start="17:30", end="19:30"):
+    env.res.Table(SLOTS).put_item(Item={
+        "PK": f"LOCATION#{LOC_A}", "SK": f"SLOT#{TODAY}#{start}-{end}#{table_id}", "reservationId": reservation_id,
+        "ttl": Decimal(int((NOW + timedelta(hours=3)).timestamp()))})
+
+
+def holds(env):
+    return sorted((x["SK"].rsplit("#", 1)[1], x["reservationId"])
+                  for x in env.res.Table(SLOTS).scan()["Items"] if x["SK"].startswith("SLOT#"))
+
+
+def guest_at(env, table_id):
+    listed = call(env, "GET")[1]
+    return next(x for x in listed["tables"] if x["tableId"] == table_id)["guest"]
+
+
+def close_tab(env, tab):
+    return call(env, "POST", f"{tab['tabId']}/close",
+                {"requestId": rid(), "expectedVersion": tab["version"], "dropHeld": True})
+
+
+def test_paying_frees_the_table_and_removes_the_guest(env):
+    hold(env, "t3")
+    tab = open_tab(env, "t3")[1]["tab"]
+    assert tab["reservationId"] == BOOKED and guest_at(env, "t3")["name"] == "Åsa Öberg"
+    status, _ = close_tab(env, tab)
+    assert status == 200
+    item = booking(env)
+    assert item["status"] == "arrived" and item["leftAt"] == t.iso(NOW) and item["holdsReleased"] is True
+    assert item["leftByTab"] == tab["tabId"] and item["history"][-1]["action"] == "left"
+    assert holds(env) == [] and guest_at(env, "t3") is None
+    # Nobody to order for any more.
+    again = open_tab(env, "t3", reservationId=BOOKED)
+    assert again[0] == 409 and again[1]["error"] == "table_not_seated"
+
+
+def test_undoing_the_close_brings_the_guest_back(env):
+    hold(env, "t3")
+    tab = open_tab(env, "t3")[1]["tab"]
+    close_tab(env, tab)
+    status, body = call(env, "POST", f"{tab['tabId']}/reopen", {"requestId": rid()})
+    assert status == 200 and body["tab"]["status"] == "open"
+    item = booking(env)
+    assert "leftAt" not in item and "holdsReleased" not in item and holds(env) == [("t3", BOOKED)]
+    assert guest_at(env, "t3")["name"] == "Åsa Öberg"
+
+
+def test_reopening_after_the_table_was_rebooked_leaves_the_booking_ended(env):
+    hold(env, "t3")
+    tab = open_tab(env, "t3")[1]["tab"]
+    close_tab(env, tab)
+    hold(env, "t3", "c" * 32, "18:30", "20:30")
+    status, body = call(env, "POST", f"{tab['tabId']}/reopen", {"requestId": rid()})
+    assert status == 200 and body["tab"]["status"] == "open"
+    assert booking(env)["leftAt"] and holds(env) == [("t3", "c" * 32)]
+
+
+def test_a_party_on_two_tables_leaves_when_the_last_order_is_paid(env):
+    item = booking(env)
+    env.res.Table(RESERVATION).put_item(Item={**item, "tableIds": ["t3", "t4"]})
+    unseat(env, "4" * 32)
+    hold(env, "t3")
+    hold(env, "t4")
+    first = open_tab(env, "t3", reservationId=BOOKED)[1]["tab"]
+    second = open_tab(env, "t4", reservationId=BOOKED)[1]["tab"]
+    assert close_tab(env, first)[0] == 200
+    assert "leftAt" not in booking(env) and len(holds(env)) == 2
+    assert close_tab(env, second)[0] == 200
+    assert booking(env)["leftAt"] and holds(env) == []
+
+
+def test_gone_without_an_order_and_back_again(env):
+    hold(env, "t3")
+    status, body = call(env, "POST", f"guests/{BOOKED}/left", {})
+    assert status == 200 and body == {"reservationId": BOOKED, "left": True}
+    assert holds(env) == [] and guest_at(env, "t3") is None
+    assert call(env, "POST", f"guests/{BOOKED}/left", {})[0] == 200  # a double tap
+    status, body = call(env, "POST", f"guests/{BOOKED}/returned", {})
+    assert status == 200 and body["left"] is False
+    assert holds(env) == [("t3", BOOKED)] and guest_at(env, "t3")["name"] == "Åsa Öberg"
+
+
+def test_gone_is_refused_with_an_open_order_and_the_undo_when_rebooked(env):
+    hold(env, "t3")
+    tab = open_tab(env, "t3")[1]["tab"]
+    status, body = call(env, "POST", f"guests/{BOOKED}/left", {})
+    assert status == 409 and body["error"] == "guest_has_open_order" and holds(env) == [("t3", BOOKED)]
+    close_tab(env, tab)
+    hold(env, "t3", "c" * 32, "19:00", "21:00")
+    status, body = call(env, "POST", f"guests/{BOOKED}/returned", {})
+    assert status == 409 and body["error"] == "table_taken" and booking(env)["leftAt"]
+
+
+def test_gone_needs_an_arrived_booking(env):
+    put_booking(env.res, "d" * 32, "t3", status="reserved")
+    status, body = call(env, "POST", f"guests/{'d' * 32}/left", {})
+    assert status == 409 and body["error"] == "table_not_seated"
+    assert call(env, "POST", f"guests/{'e' * 32}/left", {})[1]["error"] == "booking_not_found"
+    assert call(env, "GET", f"guests/{BOOKED}/left")[0] == 405
+
+
+def test_two_closes_of_one_party_at_the_same_moment_cannot_both_skip_leaving(env, monkeypatch):
+    item = booking(env)
+    env.res.Table(RESERVATION).put_item(Item={**item, "tableIds": ["t3", "t4"]})
+    unseat(env, "4" * 32)
+    hold(env, "t3")
+    hold(env, "t4")
+    first = open_tab(env, "t3", reservationId=BOOKED)[1]["tab"]
+    second = open_tab(env, "t4", reservationId=BOOKED)[1]["tab"]
+    real, raced = t.open_tab_of, []
+
+    def look_then_lose(*args, **kwargs):
+        seen = real(*args, **kwargs)
+        if not raced:  # the other waiter commits between our look and our write
+            raced.append(True)
+            assert close_tab(env, second)[0] == 200
+        return seen
+
+    monkeypatch.setattr(t, "open_tab_of", look_then_lose)
+    status, body = close_tab(env, first)
+    assert status == 409 and body["error"] == "changed_retry"
+    assert close_tab(env, body["tab"])[0] == 200
+    assert booking(env)["leftAt"] and holds(env) == []
+
+
+def two_tables(env):
+    item = booking(env)
+    env.res.Table(RESERVATION).put_item(Item={**item, "tableIds": ["t3", "t4"]})
+    unseat(env, "4" * 32)
+    hold(env, "t3")
+    hold(env, "t4")
+
+
+def test_an_order_opened_while_the_party_is_leaving_keeps_the_tables(env, monkeypatch):
+    two_tables(env)
+    first = open_tab(env, "t3", reservationId=BOOKED)[1]["tab"]
+    real, raced = t.open_tab_of, []
+
+    def look_then_lose(*args, **kwargs):
+        seen = real(*args, **kwargs)
+        if not raced:  # a colleague opens a second order between our look and our write
+            raced.append(True)
+            assert open_tab(env, "t4", reservationId=BOOKED)[0] == 201
+        return seen
+
+    monkeypatch.setattr(t, "open_tab_of", look_then_lose)
+    status, body = close_tab(env, first)
+    assert status == 409 and body["error"] == "changed_retry"
+    assert close_tab(env, body["tab"])[0] == 200
+    assert "leftAt" not in booking(env) and len(holds(env)) == 2
+
+
+def test_reopening_the_first_closed_order_of_a_party_also_brings_it_back(env):
+    two_tables(env)
+    first = open_tab(env, "t3", reservationId=BOOKED)[1]["tab"]
+    second = open_tab(env, "t4", reservationId=BOOKED)[1]["tab"]
+    close_tab(env, first)
+    close_tab(env, second)
+    assert booking(env)["leftAt"]
+    assert call(env, "POST", f"{first['tabId']}/reopen", {"requestId": rid()})[0] == 200
+    assert "leftAt" not in booking(env) and len(holds(env)) == 2

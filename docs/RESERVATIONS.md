@@ -193,6 +193,7 @@ extension can never both commit for overlapping times.
 | `pending` | `reserved` / `expired` | guest / Stripe / sweep | card confirmed / not within 20 min |
 | `reserved` | `arrived` | staff | from 3 h before the start |
 | `arrived` | `reserved` | staff | undo, before the end |
+| `arrived` | `arrived` + `leftAt` | staff | paid and gone; frees the tables (see "Leaving early") |
 | `reserved` | `no_show` | staff | after start + `gracePeriodHours`; frees the tables |
 | `no_show` | `arrived` | staff | the guest came late after all |
 | `reserved`/`pending` | `cancelled_no_charge` | guest | before the start; frees the tables |
@@ -201,6 +202,22 @@ extension can never both commit for overlapping times.
 Charged outcomes (`cancelled_charged`, `no_show_charged`, ...) are written by
 the payment functions (M4). Every change appends `{action, by, at, ...}` to
 `history` and bumps `version` (edits are optimistic on it).
+
+## Leaving early
+
+A guest who has paid and left no longer occupies the table, whatever time was
+booked. `leftAt` is set on the arrived booking (the status stays `arrived`: it
+was a visit) and its holds are released in one transaction
+(`shared/departure.py`), so online, phone and drop-in bookings can take the
+table for the rest of that time under the usual rules. It happens when the
+booking's order is closed (docs/TABLE_ORDERS.md "Paid and gone"), with
+"Har gått" on the table or in Bokningar. Restaurants with the "ordering"
+feature always go through table-order, which refuses while an order is open
+(`mark-arrived` answers status `left` with `409 leave_in_orders` for them);
+the others use status `left`. Undo (status
+`arrived` again) works while the table is still free, else `409 table_taken`.
+A booking whose guest has left cannot be moved, resized or extended
+(`409 guest_left`).
 
 ## Errors
 

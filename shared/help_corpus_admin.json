@@ -1410,7 +1410,7 @@
     "Öppna Beställningar och fliken Bord.",
     "Tryck Stäng på bordets kort.",
     "Slå in raderna under Att slå in i er kassa.",
-    "Tryck Betald i kassan, stäng. Ångra går i 15 minuter."
+    "Tryck Betald i kassan, stäng. Gästen försvinner från bordet och tiden går att boka igen. Ångra går i 15 minuter."
    ],
    "actions": [
     {
@@ -4342,6 +4342,20 @@
    "area": "bestallningar"
   },
   {
+   "id": "features-bestallningar-table-order-SeatConfirm:har-gatt:button",
+   "kind": "element",
+   "route": "/bestallningar",
+   "title": "Har gått",
+   "where": "Beställningar",
+   "text": "",
+   "highlight": [
+    "text:Har gått"
+   ],
+   "audience": "all",
+   "feature": "ordering",
+   "area": "bestallningar"
+  },
+  {
    "id": "features-bestallningar-table-order-SeatConfirm:fel-bord:button",
    "kind": "element",
    "route": "/bestallningar",
@@ -4616,6 +4630,20 @@
    "text": "",
    "highlight": [
     "text:Ny bokning"
+   ],
+   "audience": "all",
+   "feature": "reservations",
+   "area": "bokningar"
+  },
+  {
+   "id": "features-bokningar-ReservationModal:har-gatt:button",
+   "kind": "element",
+   "route": "/bokningar",
+   "title": "Har gått",
+   "where": "Bokningar",
+   "text": "",
+   "highlight": [
+    "text:Har gått"
    ],
    "audience": "all",
    "feature": "reservations",

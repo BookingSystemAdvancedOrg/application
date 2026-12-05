@@ -173,7 +173,8 @@ def _place(ctx, location_id, mode, data, wanted, guest, now):
     table_id = table_label = None  # pickup: no table (past table orders keep theirs)
     account = o.stripe_account(ctx.tenant, ctx.location)
     local_date = o.local_now(ctx.location, now).date()
-    lines, total = o.price_lines(location_id, wanted, mode, local_date)
+    lines, total = o.price_lines(location_id, wanted, mode, local_date,
+                                 timezone_name=ctx.location.get("timezone"))
 
     base, slug = site.base(ctx.tenant_id, ctx.tenant)
     if not base:

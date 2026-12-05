@@ -1456,3 +1456,26 @@ def test_lapsed_pause_combined_with_a_closed_window_is_refused(env):
                                                 "availableFrom": "2026-09-08T12:00:01Z"})
     response = post_order(env)
     assert response["statusCode"] == 400 and body_of(response) == err("menu_item_unavailable")
+
+
+# --- serving periods (local time of the location) ------------------------------------------
+
+@pytest.mark.parametrize("period, status", [
+    ({"days": [Decimal(2)], "from": "11:00", "to": "14:01"}, 201),   # now: Tuesday 14:00 local
+    ({"days": [Decimal(2)], "from": "11:00", "to": "14:00"}, 400),   # end exclusive
+    ({"days": [Decimal(3)], "from": "11:00", "to": "22:00"}, 400),   # another day
+])
+def test_a_dish_is_ordered_only_inside_its_serving_periods(env, period, status):
+    env["res"].Table(MENU_TABLE).put_item(Item={**menu_item(LOC_A, "pizza", "Margherita", "125"),
+                                                "serving": [period]})
+    response = post_order(env)
+    assert response["statusCode"] == status
+    if status == 400:
+        assert body_of(response) == err("menu_item_unavailable") and env["stripe"].calls == []
+
+
+def test_serving_periods_use_the_locations_time_zone(env):
+    set_location(env, timezone="UTC")  # 12:00 there, 14:00 in Stockholm
+    env["res"].Table(MENU_TABLE).put_item(Item={**menu_item(LOC_A, "pizza", "Margherita", "125"),
+                                                "serving": [{"days": [2], "from": "11:00", "to": "13:00"}]})
+    assert post_order(env)["statusCode"] == 201

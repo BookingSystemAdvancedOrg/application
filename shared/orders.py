@@ -455,9 +455,11 @@ def _price_ore(value):
     return int(ore)
 
 
-def price_lines(location_id, wanted, mode, on_date):
+def price_lines(location_id, wanted, mode, on_date, *, timezone_name):
     """Reads the dishes from the menu and prices the order. Unknown,
-    inactive or out-of-schedule dishes -> ValueError("menu_item_unavailable").
+    inactive or out-of-schedule dishes, and dishes outside their serving
+    periods now in the location's ``timezone_name``, ->
+    ValueError("menu_item_unavailable").
     The location's categories row comes in the same read: each line keeps
     its category's name, so the kitchen routing can send a category that
     sounds like drinks ("Öl") to Dryck (shared/routing.py)."""
@@ -489,7 +491,7 @@ def price_lines(location_id, wanted, mode, on_date):
         if not item or item.get("SK") != f"MENU#{item_id}":
             raise ValueError("menu_item_unavailable")
         try:
-            available = menu.is_available(item, now)
+            available = menu.is_orderable(item, now, timezone_name)
         except ValueError:
             available = False  # a corrupt stored bound is unavailable, not a 400 with its text
         if not available:

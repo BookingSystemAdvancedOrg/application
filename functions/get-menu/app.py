@@ -6,8 +6,9 @@ TRIGGER:
 
 PURPOSE:
     Read-only menu endpoints. The public route returns the dishes a guest
-    can order now (toggle on and inside the optional availableFrom /
-    availableUntil window, shared/menu.py) without requiring a JWT. Protected ``items`` and
+    can order now (toggle on, inside the optional availableFrom /
+    availableUntil window and inside the optional serving periods in the
+    location's time zone, shared/menu.py) without requiring a JWT. Protected ``items`` and
     ``items/{menuItemId}`` routes return the complete staff-facing menu-item
     representation after validating the caller's Cognito group. The
     location's categories (shared/menu.py, the four defaults until the owner
@@ -35,6 +36,7 @@ Full details: docs/LAMBDA_REFERENCE.md
 import os
 from datetime import datetime, timezone
 from decimal import Decimal
+from functools import partial
 from http import HTTPStatus
 
 from boto3.dynamodb.conditions import Key
@@ -158,7 +160,7 @@ def _valid_public_price(value):
     return exponent >= -2
 
 
-def _public_item(item, location_id):
+def _public_item(item, location_id, now, timezone_name):
     if not isinstance(item, dict):
         raise _MenuServiceFailure
 
@@ -174,7 +176,7 @@ def _public_item(item, location_id):
         raise _MenuServiceFailure
 
     try:
-        if not menu.is_available(item, datetime.now(timezone.utc)):
+        if not menu.is_orderable(item, now, timezone_name):
             return None
     except ValueError:
         raise _MenuServiceFailure from None
@@ -275,6 +277,7 @@ def _management_item(item, location_id, expected_item_id=None):
         if item.get("inactiveUntil") is not None:
             menu.parse_utc(item["inactiveUntil"])
         options = menu.options_view(item)
+        serving = menu.serving_view(item)
     except (KeyError, TypeError, ValueError, AttributeError):
         raise _MenuConflict("menu item record is inconsistent") from None
 
@@ -284,6 +287,7 @@ def _management_item(item, location_id, expected_item_id=None):
         "alcohol": item.get("alcohol") is True,
         **{field: item.get(field) for field in menu.SCHEDULE_FIELDS},
         "inactiveUntil": item.get("inactiveUntil"),
+        "serving": serving,
         **image_focus.view(item),
         **menu.routing_view(item),
         **options,
@@ -339,8 +343,9 @@ def _get_categories(location_id):
     return menu.categories_view(response.get("Item"))
 
 
-def _list_active_items(location_id):
-    return _query_items(location_id, _public_item)
+def _list_active_items(location_id, timezone_name):
+    now = datetime.now(timezone.utc)
+    return _query_items(location_id, partial(_public_item, now=now, timezone_name=timezone_name))
 
 
 def _list_management_items(location_id):
@@ -380,8 +385,8 @@ def _handle_public(event):
         return _menu_error(HTTPStatus.BAD_REQUEST.value, str(exc))
 
     try:
-        tenant.for_public(location_id)
-        items = _list_active_items(location_id)
+        ctx = tenant.for_public(location_id)
+        items = _list_active_items(location_id, ctx.location.get("timezone"))
         categories = _get_categories(location_id)["categories"]
     except tenant.TenantError as exc:
         return exc.response()

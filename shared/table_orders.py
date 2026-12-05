@@ -480,10 +480,11 @@ def _price(value):
     return int(ore)
 
 
-def price_items(location_id, wanted, now, *, resolve=None):
+def price_items(location_id, wanted, now, *, timezone_name, resolve=None):
     """NewItem lines -> priced item drafts (no ids, state or round yet).
     The same rules as orders.price_lines (menu prices and options, never the
-    browser's; unknown, inactive or out-of-schedule dishes are refused), with
+    browser's; unknown, inactive or out-of-schedule dishes and dishes outside
+    their serving periods now in ``timezone_name`` are refused), with
     alcohol allowed (served at the table) and free dishes allowed (tap
     water). ``resolve(line)`` -> (stationId, stationName) routes each line."""
     dishes, categories_row = read_menu(location_id, [w["menuItemId"] for w in wanted])
@@ -496,7 +497,7 @@ def price_items(location_id, wanted, now, *, resolve=None):
         dish = dishes.get(dish_id)
         name = (dish or {}).get("name")
         try:
-            ok = bool(dish) and menu.is_available(dish, now) and isinstance(name, str) and bool(name.strip())
+            ok = bool(dish) and menu.is_orderable(dish, now, timezone_name) and isinstance(name, str) and bool(name.strip())
             unit = _price(dish.get("price")) if ok else 0
         except ValueError:
             ok = False

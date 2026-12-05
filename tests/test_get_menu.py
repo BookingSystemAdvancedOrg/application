@@ -92,6 +92,7 @@ def management_item(item):
         "availableFrom": item.get("availableFrom"),
         "availableUntil": item.get("availableUntil"),
         "inactiveUntil": item.get("inactiveUntil"),
+        "serving": item.get("serving"),
         "station": item.get("station"),
         "components": item.get("components") or [],
         "allergens": [],
@@ -1180,3 +1181,38 @@ def test_malformed_stored_pause_is_rejected(app_and_table):
     assert app.handler(make_event(), None)["statusCode"] == 503
     response = app.handler(make_event(proxy=f"items/{ITEM_ID}", groups='["staff_user"]'), None)
     assert response["statusCode"] == 409
+
+
+# --- serving periods ------------------------------------------------------------------
+
+@pytest.mark.parametrize("now, shown", [
+    (datetime(2026, 12, 1, 10, 0, tzinfo=timezone.utc), True),    # Tuesday 11:00 in Stockholm
+    (datetime(2026, 12, 1, 13, 0, tzinfo=timezone.utc), False),   # 14:00
+    (datetime(2026, 12, 5, 11, 0, tzinfo=timezone.utc), False),   # Saturday
+])
+def test_public_menu_shows_a_dish_only_inside_its_serving_periods(app_and_table, monkeypatch, now, shown):
+    app, menu_table = app_and_table
+    item = menu_item(serving=[{"days": [Decimal(1), Decimal(2)], "from": "11:00", "to": "14:00"}])
+    menu_table.put_item(Item=item)
+
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return now
+
+    monkeypatch.setattr(app, "datetime", Clock)
+    response = app.handler(make_event(), None)
+
+    assert response["statusCode"] == 200
+    assert response_body(response)["items"] == ([public_item(item)] if shown else [])
+
+
+def test_staff_see_a_dish_with_its_serving_periods_at_any_time(app_and_table):
+    app, menu_table = app_and_table
+    serving = [{"days": [Decimal(3)], "from": "22:00", "to": "00:00"}]
+    menu_table.put_item(Item=menu_item(serving=serving))
+
+    response = app.handler(make_event(proxy="items", groups="[staff_user]"), None)
+
+    assert response["statusCode"] == 200
+    assert response_body(response)["items"][0]["serving"] == [{"days": [3], "from": "22:00", "to": "00:00"}]

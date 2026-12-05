@@ -302,21 +302,21 @@ def _menu_rows(location_id):
     return rows, categories
 
 
-def _available(rows, now):
+def _available(rows, now, timezone_name):
     out = []
     for row in rows:
         try:
-            if menu.is_available(row, now):
+            if menu.is_orderable(row, now, timezone_name):
                 out.append(row)
         except ValueError:
             continue
     return out
 
 
-def _menu(location_id):
+def _menu(location_id, ctx):
     now = t.now_utc()
     rows, categories_row = _menu_rows(location_id)
-    items = _available(rows, now)
+    items = _available(rows, now, ctx.location.get("timezone"))
     categories = t.categories_with_course(categories_row)
     tt = _tickets()
     if tt is not None:
@@ -494,7 +494,8 @@ def _open(event, location_id, ctx):
     today = t.local_date(ctx.location, now)
     reservation_id, guest_name, covers = _guest(location_id, ctx, data, table, now, today)
     actor = _actor(ctx)
-    priced = t.price_items(location_id, wanted, now, resolve=_resolver(location_id)) if wanted else []
+    priced = t.price_items(location_id, wanted, now, timezone_name=ctx.location.get("timezone"),
+                           resolve=_resolver(location_id)) if wanted else []
     tab = t.new_tab(tab_id=t.new_id(), tenant_id=ctx.tenant_id, location_id=location_id, table=table, actor=actor,
                     now=now, opened_date=today, covers=covers, guest_name=guest_name,
                     reservation_id=reservation_id, note=note)
@@ -621,7 +622,8 @@ def _add(event, location_id, ctx, tab_id):
     if tab["status"] != t.OPEN:
         raise t.TabError("tab_closed", tab=t.tab_view(tab))
     ready = _ready_courses(tab, _ticket_states(location_id, tab_id))
-    priced = t.price_items(location_id, wanted, now, resolve=_resolver(location_id))
+    priced = t.price_items(location_id, wanted, now, timezone_name=ctx.location.get("timezone"),
+                           resolve=_resolver(location_id))
     actor = _actor(ctx)
 
     def apply(tab):
@@ -796,7 +798,7 @@ def _item_route(event, method, location_id, ctx):
     proxy = ((event.get("pathParameters") or {}).get("proxy") or "").strip("/")
     parts = proxy.split("/") if proxy else []
     if parts == ["menu"]:
-        return _menu(location_id) if method == "GET" else _not_allowed("GET")
+        return _menu(location_id, ctx) if method == "GET" else _not_allowed("GET")
     if parts == ["closed"]:
         return _closed(event, location_id, ctx) if method == "GET" else _not_allowed("GET")
     if not parts or not t.valid_tab_id(parts[0]):

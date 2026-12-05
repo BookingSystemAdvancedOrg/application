@@ -12,12 +12,20 @@ active=false and now < inactiveUntil the dish is unavailable; once it has
 lapsed the stored flag is ignored and the window still applies. A missing
 value means paused until someone switches the dish on. Nothing writes back;
 every reader goes through is_available.
+
+``serving`` (optional) limits a dish to weekly periods in the location's
+local time (see "serving periods" below). It is separate from is_available:
+whoever shows or sells a dish to be eaten now uses is_orderable (both
+checks); catering for a later date and marketing use is_available only.
+The window above is the validity of the whole setting: no availableUntil
+means "tills vidare".
 """
 
 import re
 import secrets
 from decimal import Decimal
 from datetime import datetime, timedelta, timezone
+from zoneinfo import ZoneInfo
 
 SCHEDULE_FIELDS = ("availableFrom", "availableUntil")
 PAUSE_FIELD = "inactiveUntil"
@@ -119,6 +127,95 @@ def validate_pause(body, stored, now):
     if until <= now or until > now + timedelta(days=PAUSE_MAX_DAYS):
         raise ValueError(message)
     return {PAUSE_FIELD: _format(until)}
+
+
+# --- serving periods ------------------------------------------------------------
+# ``serving``: missing = served whenever the dish is otherwise available.
+# Else 1-6 periods {days: [ISO weekdays, 1 = Monday], from: "HH:MM",
+# to: "HH:MM"}, wall clock of the location. Start inclusive, end exclusive.
+# to < from runs past midnight and belongs to the day it starts ("00:00" as
+# ``to`` = until midnight). Comparing wall clock time makes DST follow the
+# clock on the wall: a skipped hour is never served, a repeated hour is
+# served both times.
+
+SERVING_FIELD = "serving"
+SERVING_MAX = 6
+DEFAULT_TIMEZONE = "Europe/Stockholm"
+_CLOCK = re.compile(r"([01][0-9]|2[0-3]):[0-5][0-9]")
+
+
+def _minutes(value, field):
+    if not isinstance(value, str) or not _CLOCK.fullmatch(value):
+        raise ValueError(f"serving {field} must be a time HH:MM (00:00-23:59)")
+    return int(value[:2]) * 60 + int(value[3:])
+
+
+def _serving_period(raw):
+    if not isinstance(raw, dict) or set(raw) != {"days", "from", "to"}:
+        raise ValueError("each serving period needs days, from and to")
+    days = raw["days"]
+    if not isinstance(days, list) or not 1 <= len(days) <= 7:
+        raise ValueError("serving days must be a list of 1-7 weekdays (1 = Monday)")
+    days = [_whole(d, 1, 7, "serving day") for d in days]
+    if len(set(days)) != len(days):
+        raise ValueError("serving days must be unique")
+    if _minutes(raw["from"], "from") == _minutes(raw["to"], "to"):
+        raise ValueError("serving from and to must differ")
+    return {"days": sorted(days), "from": raw["from"], "to": raw["to"]}
+
+
+def _periods(raw):
+    if not isinstance(raw, list) or len(raw) > SERVING_MAX:
+        raise ValueError(f"serving must be a list of at most {SERVING_MAX} periods")
+    return [_serving_period(p) for p in raw]
+
+
+def validate_serving(body):
+    """The ``serving`` field when present in ``body``; null or an empty list
+    clears it."""
+    if SERVING_FIELD not in body:
+        return {}
+    raw = body[SERVING_FIELD]
+    return {SERVING_FIELD: (None if raw is None else _periods(raw) or None)}
+
+
+def serving_view(item):
+    """The stored periods with plain ints, or None. Malformed -> ValueError."""
+    raw = item.get(SERVING_FIELD)
+    return None if raw is None else _periods(raw) or None
+
+
+def _zone(name):
+    try:
+        return ZoneInfo(name or DEFAULT_TIMEZONE)
+    except Exception:  # noqa: BLE001 - a broken stored zone falls back to Sweden
+        return ZoneInfo(DEFAULT_TIMEZONE)
+
+
+def is_served(item, now, timezone_name):
+    """True when ``now`` (aware) is inside one of the dish's serving periods
+    in the location's time zone, or the dish has none. A malformed stored
+    value raises ValueError."""
+    periods = serving_view(item)
+    if periods is None:
+        return True
+    local = now.astimezone(_zone(timezone_name))
+    today, minute = local.isoweekday(), local.hour * 60 + local.minute
+    yesterday = (today - 2) % 7 + 1
+    for period in periods:
+        start, end = _minutes(period["from"], "from"), _minutes(period["to"], "to")
+        if start < end:
+            if today in period["days"] and start <= minute < end:
+                return True
+        elif (today in period["days"] and minute >= start) or (yesterday in period["days"] and minute < end):
+            return True
+    return False
+
+
+def is_orderable(item, now, timezone_name):
+    """True when the dish may be shown and sold to be had now: is_available
+    and inside its serving periods."""
+    return is_available(item, now) and is_served(item, now, timezone_name)
 
 
 # --- kitchen ticket routing (shared/routing.py) ----------------------------------

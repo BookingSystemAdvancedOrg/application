@@ -137,7 +137,9 @@ webhook reads the PaymentIntent's.
    location is open (business hours / special days) with more than
    `lastOrderMinutes` left before closing.
 2. **Order:** `POST /order` (payment-intent). Prices, names and VAT come from
-   the menu table; the request only names dishes and quantities. The order is
+   the menu table; the request only names dishes and quantities. A dish that
+   is off, outside its schedule or outside its serving periods right now
+   (location time, shared/menu.py) answers `menu_item_unavailable`. The order is
    written `pending_payment` with a TTL backstop, then the Checkout Session
    is created. The site sends `embedded: true`: the session is `ui_mode:
    elements` and the answer carries `clientSecret` + `stripeAccount`; the

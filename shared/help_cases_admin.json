@@ -793,5 +793,13 @@
    "source": "bord-ratt-per-kategori",
    "route": "/meny"
   }
+ },
+ {
+  "question": "hur gör jag så att buffén bara serveras vid lunch",
+  "role": "staff_user",
+  "features": "all",
+  "expect": {
+   "source": "meny-serveringstider"
+  }
  }
 ]

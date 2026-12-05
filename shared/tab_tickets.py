@@ -96,7 +96,7 @@ def _options(item):
 def menu_view(location_id, items, categories):
     """Available menu for staff order taking: dishes with resolved
     stationId, stationName and course. items = raw MENU# rows already
-    filtered with menu.is_available; categories = categories_view list
+    filtered with menu.is_orderable; categories = categories_view list
     (with optional course). Prices in öre (options too)."""
     _, config = _config(location_id)
     by_id = {c["categoryId"]: c for c in categories or []}

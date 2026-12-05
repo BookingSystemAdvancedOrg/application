@@ -64,6 +64,8 @@ _EDITABLE_FIELDS = {
     # Optional UTC end of a pause while active=false (shared/menu.py); null =
     # until someone switches the dish on. Different from the window above.
     "inactiveUntil",
+    # Optional weekly serving periods, local time (shared/menu.py); null or [] clears.
+    "serving",
     # Optional photo focal point (shared/image_focus.py); null = centre.
     "imageFocus",
     # Optional kitchen ticket routing (shared/menu.py): station, combo parts.
@@ -272,6 +274,7 @@ def _menu_fields(event, *, partial):
     elif "inactiveUntil" in body:
         # Checked in _update_item against the stored dish.
         fields["inactiveUntil"] = body["inactiveUntil"]
+    fields.update(menu.validate_serving(body))
     fields.update(image_focus.validate(body))
     fields.update(menu.validate_routing(body))
     fields.update(menu.validate_options(body))
@@ -350,6 +353,7 @@ def _public_item(item):
             menu.parse_utc(item["inactiveUntil"])
         menu.validate_routing({f: item[f] for f in menu.ROUTING_FIELDS if f in item})
         menu.options_view(item)
+        serving = menu.serving_view(item)
     except (OverflowError, TypeError, ValueError):
         raise _MenuConflict("menu item record is inconsistent") from None
 
@@ -359,6 +363,7 @@ def _public_item(item):
         "alcohol": item.get("alcohol") is True,
         **{field: item.get(field) for field in menu.SCHEDULE_FIELDS},
         "inactiveUntil": item.get("inactiveUntil"),
+        "serving": serving,
         **image_focus.view(item),
         **menu.routing_view(item),
         **menu.options_view(item),

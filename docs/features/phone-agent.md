@@ -58,7 +58,8 @@ location and forwards the restaurant's number.
   `get_restaurant_info` and `get_menu`): the prompt's grounding rule says names as stored, descriptions
   translated, every time, day, price and party from a tool result or the caller. `get_menu` asks for
   Swedish search words and also maps common food words in the line's languages to the Swedish stem
-  (`tools.MENU_WORDS`). Fixed sentences exist for every language in `copy.LINE_LANGUAGES` (the 12 target
+  (`tools.MENU_WORDS`). It reads the public menu, so a dish
+  outside its serving periods (shared/menu.py, location time) is not listed at that moment. Fixed sentences exist for every language in `copy.LINE_LANGUAGES` (the 12 target
   languages plus every Connect language) [NEEDS YOUR OK: native review of the lines added 2026-11-20].
 - **Hesitation guard (no model call, `hesitation.py`).** An utterance that ends in a pause filler
   ("ehm", "öh", "um"), an open comma or a word that cannot end a sentence in the call's or the hinted

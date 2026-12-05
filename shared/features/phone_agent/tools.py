@@ -85,8 +85,9 @@ TOOLS = [
      "description": "Cancel a booking found by find_reservations, only after a read-back and a clear yes.",
      "input_schema": {"type": "object", "required": ["reservationId", "confirmed"], "properties": {
          "reservationId": {"type": "string"}, "reason": {"type": "string"}, "confirmed": _CONFIRMED}}},
-    {"name": "get_menu", "description": "Dishes on today's menu matching a question, with prices. A dish that is "
-                                        "not listed is not available today. The menu is stored in Swedish: say "
+    {"name": "get_menu", "description": "Dishes served right now matching a question, with prices. A dish that "
+                                        "is not listed is not served at this moment (some only on certain days "
+                                        "and hours). The menu is stored in Swedish: say "
                                         "dish names exactly as returned.",
      "input_schema": {"type": "object", "properties": {"query": {
          "type": "string", "description": "search words in Swedish (translate the caller's words, for example "

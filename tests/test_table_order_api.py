@@ -781,3 +781,29 @@ def test_a_tab_of_another_location_of_the_same_tenant_is_not_found(env):
     status, body = call(env, "POST", f"{tab['tabId']}/close",
                         {"requestId": rid(), "expectedVersion": tab["version"]}, location=LOC_A2)
     assert status == 404
+
+
+# --- serving periods ------------------------------------------------------------------
+
+def test_serving_periods_limit_ordering_but_not_the_open_tab(env):
+    # NOW is Thursday 18:00 in Stockholm.
+    env.res.Table(MENU).put_item(Item=dish("buffe", "Buffé", "199", "mains", serving=[
+        {"days": [Decimal(4)], "from": "17:00", "to": "19:00"}]))
+    status, menu = call(env, "GET", "menu")
+    assert status == 200 and "buffe" in {i["menuItemId"] for i in menu["items"]}
+    body = {"requestId": rid(), "tableId": "t1", "items": [{"menuItemId": "buffe", "quantity": 1}]}
+    status, opened = call(env, "POST", body=body)
+    assert status == 201
+    tab_id = opened["tab"]["tabId"]
+
+    env.clock["now"] = NOW + timedelta(hours=1)  # 19:00: over
+    status, menu = call(env, "GET", "menu")
+    assert "buffe" not in {i["menuItemId"] for i in menu["items"]}
+    status, refused = call(env, "POST", f"{tab_id}/items",
+                           {"requestId": rid(), "items": [{"menuItemId": "buffe", "quantity": 1}]})
+    assert status == 409 and refused["error"] == "menu_item_unavailable"
+    status, replayed = call(env, "POST", body=body)
+    assert status == 200 and replayed["replayed"] is True
+    # What is already on the tab can still be fired.
+    status, fired = call(env, "POST", f"{tab_id}/send", {"requestId": rid(), "courses": ["mains"]})
+    assert status == 200

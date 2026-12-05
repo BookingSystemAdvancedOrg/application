@@ -168,6 +168,7 @@ def public_item(item):
         "availableFrom": item.get("availableFrom"),
         "availableUntil": item.get("availableUntil"),
         "inactiveUntil": item.get("inactiveUntil"),
+        "serving": item.get("serving"),
         "station": item.get("station"),
         "components": item.get("components") or [],
         "allergens": [],
@@ -1926,3 +1927,39 @@ def test_a_lapsed_stored_pause_is_still_returned_as_stored(app_and_table):
     response = app.handler(make_event(method="PUT", proxy=f"items/{ITEM_ID}", body={"name": "Nytt namn"}), None)
     assert response["statusCode"] == 200
     assert response_body(response)["inactiveUntil"] == lapsed and response_body(response)["active"] is False
+
+
+# --- serving periods ------------------------------------------------------------------
+
+SERVING = [{"days": [1, 2], "from": "11:00", "to": "14:00"}, {"days": [5], "from": "17:00", "to": "01:00"}]
+
+
+def test_serving_is_stored_returned_kept_and_cleared(app_and_table):
+    app, menu_table = app_and_table
+    created = response_body(app.handler(make_event(method="POST", body={**valid_body(), "serving": SERVING}), None))
+    assert created["serving"] == SERVING
+    proxy = f"items/{created['menuItemId']}"
+
+    kept = app.handler(make_event(method="PUT", proxy=proxy, body={"name": "Buffé", "expectedUpdatedAt":
+                                                                   created["updatedAt"]}), None)
+    assert kept["statusCode"] == 200 and response_body(kept)["serving"] == SERVING
+
+    for empty in ([], None):
+        app.handler(make_event(method="PUT", proxy=proxy, body={"serving": SERVING}), None)
+        cleared = response_body(app.handler(make_event(method="PUT", proxy=proxy, body={"serving": empty}), None))
+        assert cleared["serving"] is None
+        assert "serving" not in menu_table.scan()["Items"][0]
+
+
+def test_create_without_serving_returns_null(app_and_table):
+    app, menu_table = app_and_table
+    body = response_body(app.handler(make_event(method="POST", body=valid_body()), None))
+    assert body["serving"] is None and "serving" not in menu_table.scan()["Items"][0]
+
+
+def test_bad_serving_is_400_and_nothing_is_written(app_and_table):
+    app, menu_table = app_and_table
+    bad = [{"days": [1], "from": "11:00", "to": "11:00"}]
+    response = app.handler(make_event(method="POST", body={**valid_body(), "serving": bad}), None)
+    assert response["statusCode"] == 400 and "serving" in response["body"]
+    assert menu_table.scan()["Items"] == []

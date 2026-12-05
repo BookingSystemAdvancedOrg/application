@@ -70,8 +70,10 @@ Not dependent on online ordering being on, the pause flag or Stripe.
 | `POST /{tabId}/send` | Fire held courses or items |
 | `POST /{tabId}/void` | Void sent items, whole or part (`expectedVersion`) |
 | `POST /{tabId}/move` | Another table (`expectedVersion`) |
-| `POST /{tabId}/close` | Paid in the restaurant's till (`expectedVersion`, `dropHeld`) |
+| `POST /{tabId}/close` | Paid in the restaurant's till (`expectedVersion`, `dropHeld`); the guest has left |
 | `POST /{tabId}/reopen` | Undo a close within 15 minutes |
+| `POST /guests/{reservationId}/left` | "Har gått": a seated guest without an open order leaves |
+| `POST /guests/{reservationId}/returned` | Undo it, while the table is still free |
 | `POST /{tabId}/rounds/{n}/dispatch` | Tickets for a round that was not dispatched |
 
 With the plan feature `reservations`, a new tab opens only where a guest has
@@ -100,7 +102,8 @@ client should show the fresh tab. Codes: `invalid_request`,
 `option_required`, `option_invalid`, `not_found`, `table_has_open_order`,
 `table_not_found`, `no_tables`, `menu_item_unavailable`, `changed_retry`,
 `held_items`, `tab_closed`, `reopen_expired`, `booking_not_found`,
-`table_not_seated`, `guest_moved`, `tab_full` (413), `internal` (500, "Booqys fel."). Print problems never fail
+`table_not_seated`, `guest_moved`, `guest_has_open_order`, `table_taken`,
+`booking_changed`, `tab_full` (413), `internal` (500, "Booqys fel."). Print problems never fail
 a request: they come back as `warnings` (`station_no_printer`,
 `dispatch_failed`) with a text that says who acts.
 
@@ -151,6 +154,18 @@ arrived guest on the same table always wins (naming yesterday's booking
 then answers `409 guest_moved`). Yesterday's bookings with any other status never count; naming
 one, or one past the two hours, answers `409 booking_not_found`.
 
+## Paid and gone
+
+Closing a booking's last open order means the guest has left: the booking
+gets `leftAt` and gives its table holds back in the same transaction, so the
+table disappears from the guest list and the rest of the booked time can be
+booked again (`shared/departure.py`, docs/RESERVATIONS.md "Leaving early").
+With another order of the same booking still open (a party on two tables)
+nothing is released until that one is closed too. Reopening the order within
+15 minutes brings the guest back; if the table has been booked meanwhile the
+order reopens and the booking stays ended. A seated guest without an order
+leaves with `POST /guests/{reservationId}/left`.
+
 ## Live updates
 
 Every write bumps the location's `STATE.version`. Screens poll
@@ -176,5 +191,6 @@ restaurant's tabs within 14 days (accepted trade-off).
 
 Lambda `table-order` (image, alias `live`) with its own role: table-order
 table (item actions), menu (read), print table (read and write for tickets),
-published layout snapshot (GetItem), reservation table (read), and the
+published layout snapshot (GetItem), reservation table (read and UpdateItem for `leftAt`),
+slot occupancy (release and retake table holds), and the
 tenant, location and user reads every staff-checking function has.

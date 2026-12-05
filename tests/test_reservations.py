@@ -1475,3 +1475,74 @@ def test_guest_view_of_an_old_booking_has_no_labels_but_keeps_table_ids():
     assert "tableLabels" not in view and view["tableIds"] == ["table-b"]
     view = shared_r.guest_view({**item, "tableLabels": ["2"]}, now=NOW)
     assert view["tableLabels"] == ["2"]
+
+
+# --- paid and gone early (shared/departure.py) -----------------------------------
+
+def without_table_orders(env):
+    """"Har gått" from Bokningar is for restaurants without table orders."""
+    row = tenant_row(TENANT_A)
+    row["entitlements"]["features"]["ordering"] = False
+    env["res"].Table(TENANT_TABLE).put_item(Item=row)
+    shared_tenant.reset_caches()
+
+
+def test_a_guest_who_leaves_early_frees_the_rest_of_the_booking(env):
+    without_table_orders(env)
+    env["clock"].value = datetime(2026, 9, 20, 10, 0, tzinfo=timezone.utc)
+    rid = body_of(guest_booking(env, start="17:00", tables=("table-b",)))["reservationId"]  # 17:00-19:00
+    local_clock(env, 17, 5)
+    assert set_status(env, rid, "arrived")["statusCode"] == 200
+    local_clock(env, 17, 50)
+    assert "table-b" not in drop_in_tables(env) and "table-b" not in free_tables_at(env, "18:30")
+
+    gone = set_status(env, rid, "left", who=STAFF_A)
+    assert gone["statusCode"] == 200, gone
+    assert body_of(gone)["status"] == "arrived" and body_of(gone)["leftAt"] == "2026-09-20T15:50:00Z"
+    assert "table-b" in drop_in_tables(env) and "table-b" in free_tables_at(env, "18:30")
+    assert guest_booking(env, start="18:30", tables=("table-b",))["statusCode"] == 201
+
+    for refused, error in ((set_status(env, rid, "left"), "not_seated"),
+                           (set_status(env, rid, "reserved"), "cannot_undo"),
+                           (set_status(env, rid, "arrived"), "table_taken"),
+                           (edit(env, rid, {"endTime": "19:30"}), "guest_left"),
+                           (edit(env, rid, {"tableIds": ["table-c"]}), "guest_left")):
+        assert refused["statusCode"] == 409 and body_of(refused) == err(error), (error, refused)
+
+
+def test_leaving_can_be_undone_while_the_table_is_free(env):
+    without_table_orders(env)
+    local_clock(env, 17, 40)
+    rid = body_of(staff_drop_in(env, start="17:40"))["reservationId"]
+    assert set_status(env, rid, "left")["statusCode"] == 200
+    back = set_status(env, rid, "arrived")
+    assert back["statusCode"] == 200 and "leftAt" not in body_of(back), back
+    assert "table-a" not in drop_in_tables(env)
+    item = stored_item(env, rid)
+    assert "holdsReleased" not in item and [h["action"] for h in item["history"]][-2:] == ["left", "returned"]
+
+
+def test_only_an_arrived_guest_can_leave(env):
+    without_table_orders(env)
+    env["clock"].value = datetime(2026, 9, 20, 10, 0, tzinfo=timezone.utc)
+    rid = body_of(guest_booking(env, start="17:00", tables=("table-b",)))["reservationId"]
+    refused = set_status(env, rid, "left")
+    assert refused["statusCode"] == 409 and body_of(refused) == err("not_seated")
+
+
+def test_where_tables_take_orders_leaving_goes_through_table_order(env):
+    local_clock(env, 17, 40)
+    rid = body_of(staff_drop_in(env, start="17:40"))["reservationId"]
+    refused = set_status(env, rid, "left")
+    assert refused["statusCode"] == 409 and body_of(refused) == err("leave_in_orders"), refused
+    assert "leftAt" not in stored_item(env, rid)
+
+
+def test_a_departure_cannot_be_undone_long_after_the_booking_ended(env):
+    without_table_orders(env)
+    local_clock(env, 17, 40)
+    rid = body_of(staff_drop_in(env, start="17:40"))["reservationId"]  # until 19:40
+    assert set_status(env, rid, "left")["statusCode"] == 200
+    local_clock(env, 21, 41)
+    refused = set_status(env, rid, "arrived")
+    assert refused["statusCode"] == 409 and body_of(refused) == err("already_ended"), refused

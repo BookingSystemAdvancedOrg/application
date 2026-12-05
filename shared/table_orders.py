@@ -111,6 +111,9 @@ MESSAGES = {
     "reopen_expired": "Det går bara att ångra inom 15 minuter.",
     "booking_not_found": "Bokningen finns inte längre. Välj bord igen.",
     "table_not_seated": "Ingen gäst har kommit till bordet. Markera Anlänt i Bokningar eller lägg in en drop-in.",
+    "guest_has_open_order": "Gästen har en öppen beställning. Stäng den först.",
+    "table_taken": "Bordet har bokats av någon annan, så gästen kan inte flyttas tillbaka. Välj ett annat bord.",
+    "booking_changed": "Någon annan ändrade bokningen. Försök igen.",
     "guest_moved": "Gästen sitter vid ett annat bord nu. Välj bord igen.",
     "tab_full": "Beställningen är full. Stäng den och öppna en ny för bordet.",
     "internal": "Booqys fel.",
@@ -118,7 +121,7 @@ MESSAGES = {
 STATUS_OF = {"invalid_request": 400, "option_required": 400, "option_invalid": 400, "not_found": 404,
              "table_has_open_order": 409, "table_not_found": 409, "no_tables": 409, "menu_item_unavailable": 409,
              "changed_retry": 409, "held_items": 409, "tab_closed": 409, "reopen_expired": 409,
-             "booking_not_found": 409, "table_not_seated": 409, "guest_moved": 409, "tab_full": 413, "internal": 500}
+             "booking_not_found": 409, "table_not_seated": 409, "guest_moved": 409, "guest_has_open_order": 409, "table_taken": 409, "booking_changed": 409, "tab_full": 413, "internal": 500}
 
 
 class TabError(Exception):
@@ -980,6 +983,13 @@ def open_locks(location_id, now):
     return out
 
 
+def open_tab_of(location_id, reservation_id, now, *, ignore_tab_id=None):
+    """An open order of this booking (a party may have one per table), or None."""
+    tabs = load_by_locks(location_id, open_locks(location_id, now))
+    return next((x for x in tabs if x.get("reservationId") == reservation_id
+                 and x["tabId"] != ignore_tab_id and x.get("status") == OPEN), None)
+
+
 def tabs_between(location_id, first_date, last_date):
     rows = _query(location_id, f"TAB#{first_date}#", f"TAB#{last_date}#~")
     return [strip_keys(r) for r in rows]
@@ -1075,9 +1085,10 @@ def late_night_date(location, now):
 
 
 def still_seated(reservation, now, location=None):
-    """An arrived booking whose end is less than ARRIVED_GRACE_MINUTES ago."""
+    """An arrived booking whose end is less than ARRIVED_GRACE_MINUTES ago and
+    whose guest has not left (shared/departure.py)."""
     window = _window(reservation, location)
-    return bool(window) and reservation.get("status") == "arrived" \
+    return bool(window) and reservation.get("status") == "arrived" and not reservation.get("leftAt") \
         and now < window[1] + timedelta(minutes=ARRIVED_GRACE_MINUTES)
 
 

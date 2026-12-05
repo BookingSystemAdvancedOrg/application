@@ -3,7 +3,7 @@
 TRIGGER:
     API Gateway -- Auth: JWT (owner_user, staff_user)
     POST  /locations/{locationId}/reservations/{reservationId}/status
-          {"status": "arrived" | "reserved" | "no_show" | "cancelled",
+          {"status": "arrived" | "left" | "reserved" | "no_show" | "cancelled",
            "reason": "..."}
     PATCH /locations/{locationId}/reservations/{reservationId}
           guest details, party size, notes, and/or a move:
@@ -27,6 +27,13 @@ TRIGGER:
 PURPOSE:
     Everything the restaurant does with a booking after it exists:
       reserved  -> arrived            guest showed up (from 3 h before)
+      arrived   -> left               paid and gone: leftAt, tables released
+                                      at once (shared/departure.py); the
+                                      status stays arrived. Restaurants with
+                                      the "ordering" feature do this through
+                                      table-order instead (409
+                                      leave_in_orders)
+      left      -> arrived            undo, if the table is still free
       arrived   -> reserved           undo a mis-tap (before the end)
       reserved  -> no_show            after start + the location's grace
                                       period; frees the tables
@@ -86,7 +93,7 @@ from decimal import Decimal
 
 from botocore.exceptions import BotoCoreError, ClientError
 
-from shared import availability, booking_rules, card_link, guarantee, http, refunds, table_names, tenant
+from shared import availability, booking_rules, card_link, departure, guarantee, http, refunds, table_names, tenant
 from shared import reservations as r
 from shared import stripe_client as stripe
 
@@ -105,30 +112,6 @@ def _grace(location):
         return timedelta(hours=float(Decimal(str(location.get("gracePeriodHours", 0)))))
     except (ArithmeticError, TypeError, ValueError):
         return timedelta(0)
-
-
-def _retake_holds(item, ctx):
-    """Transaction items that put a released booking's table holds back
-    (a no-show guest arrived after all). Conflict if a table was given to
-    someone else for an overlapping time meanwhile."""
-    location_id, date_str = item["locationId"], item["date"]
-    tables = item.get("tableIds") or []
-    versions = r.read_lock_versions(location_id, date_str, tables)
-    availability.set_tenant(ctx.tenant_id)
-    start = availability.minute_of_day(item["startTime"])
-    end = availability.minute_of_day(item["endTime"])
-    for occupancy in availability.query_occupancies(location_id, date_str):
-        details = availability.validate_occupancy(occupancy, location_id, date_str)
-        if (
-            details["tableId"] in tables
-            and occupancy.get("reservationId") != item["reservationId"]
-            and availability.intervals_overlap(start, end, details["startMinute"], details["endMinute"])
-        ):
-            raise r.Conflict("table_taken")
-    return r.lock_updates(location_id, date_str, versions) + r.hold_items(
-        location_id, date_str, item["startTime"], item["endTime"], tables,
-        item["reservationId"], r.parse_iso(item["endsAt"]),
-    )
 
 
 def _status_update(item, new_status, actor, now, *, release=False, retake=None, reason=None,
@@ -200,6 +183,22 @@ def _set_status(event, ctx, item):
     current = item["status"]
     starts, ends = r.parse_iso(item["bookedFor"]), r.parse_iso(item["endsAt"])
 
+    if wanted == "left":
+        # Where tables take orders, only table-order may do this: it can see
+        # whether an order is still open (this function cannot, on purpose).
+        if ((ctx.tenant.get("entitlements") or {}).get("features") or {}).get("ordering"):
+            raise r.InvalidState("leave_in_orders")
+        ops, updated = departure.leave(item, ctx.sub, now)
+        try:
+            r.transact(ops)
+        except r.Conflict:
+            raise r.Conflict("changed_retry") from None
+        return updated
+    if wanted == "arrived" and current == r.ARRIVED and departure.has_left(item):
+        # Pressed "Har gått" by mistake: back at the table, if it is still free.
+        ops, updated = departure.come_back(item, ctx.tenant_id, ctx.sub, now)
+        r.transact(ops)
+        return updated
     if wanted == "arrived":
         if current not in (r.RESERVED, r.NO_SHOW):
             raise r.InvalidState("not_arrivable")
@@ -210,11 +209,11 @@ def _set_status(event, ctx, item):
             # tables weren't given away meanwhile - the holds come back.
             if now >= ends:
                 raise r.InvalidState("already_ended")
-            retake = _retake_holds(item, ctx) if item.get("holdsReleased") else None
+            retake = departure.retake_holds(item, ctx.tenant_id) if item.get("holdsReleased") else None
             return _status_update(item, r.ARRIVED, ctx.sub, now, retake=retake, reason=reason)
         return _status_update(item, r.ARRIVED, ctx.sub, now, reason=reason)
     if wanted == "reserved":
-        if current != r.ARRIVED or now >= ends:
+        if current != r.ARRIVED or now >= ends or departure.has_left(item):
             raise r.InvalidState("cannot_undo")
         return _status_update(item, r.RESERVED, ctx.sub, now, reason=reason)
     if wanted == "no_show":
@@ -240,7 +239,7 @@ def _set_status(event, ctx, item):
                   if notify and current != r.PENDING and r.can_be_notified(item) else None)
         return _status_update(item, r.CANCELLED_BY_RESTAURANT, ctx.sub, now, release=True,
                               reason=reason, notice=notice)
-    raise ValueError("status must be arrived, reserved, no_show or cancelled")
+    raise ValueError("status must be arrived, left, reserved, no_show or cancelled")
 
 
 def _payment(event, ctx, item):
@@ -293,6 +292,8 @@ def _extend(ctx, item, end_time, override, now):
     on any of its tables; the slot rows are swapped in one transaction."""
     if item["status"] not in (r.RESERVED, r.ARRIVED):
         raise r.InvalidState("not_extendable")
+    if departure.has_left(item):
+        raise r.InvalidState("guest_left")
     location_id, date_str = item["locationId"], item["date"]
     start = availability.minute_of_day(item["startTime"])
     end = availability.minute_of_day(r.validate_time(end_time, "endTime"))
@@ -567,6 +568,10 @@ def _edit(event, ctx, item, lambda_context=None):
     ops = []
     new_item = dict(item)
     restamp, table_labels = False, None
+
+    # Gone home: the tables are free again, nothing may take them back by edit.
+    if departure.has_left(item) and (moving or party != item.get("partySize")):
+        raise r.InvalidState("guest_left")
 
     if moving or (party != item.get("partySize") and party > int(item.get("seats", 0))):
         # A drop-in is arrived from the start and can still change tables.

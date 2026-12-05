@@ -21,6 +21,9 @@ TRIGGER:
     POST  /locations/{locationId}/table-orders/{tabId}/void       void sent items (Makulera)
     POST  /locations/{locationId}/table-orders/{tabId}/move       another table (Flytta)
     POST  /locations/{locationId}/table-orders/{tabId}/close      paid in the restaurant's own till
+                                                                  (the guest has left: leftAt, tables free)
+    POST  /locations/{locationId}/table-orders/guests/{reservationId}/left      "Har gått" without an order
+    POST  /locations/{locationId}/table-orders/guests/{reservationId}/returned  undo it
     POST  /locations/{locationId}/table-orders/{tabId}/reopen     within 15 minutes of close
     POST  /locations/{locationId}/table-orders/{tabId}/rounds/{n}/dispatch   tickets again
 
@@ -56,7 +59,7 @@ from datetime import date, timedelta
 from boto3.dynamodb.conditions import Key
 from botocore.exceptions import BotoCoreError, ClientError
 
-from shared import dynamo, http, menu, reservations, tenant
+from shared import availability, departure, dynamo, http, menu, reservations, tenant
 from shared import table_orders as t
 
 logger = logging.getLogger()
@@ -441,6 +444,9 @@ def _guest(location_id, ctx, data, table, now, today):
             item = reservations.load(location_id, reservation_id)
         except reservations.NotFound:
             raise t.TabError("booking_not_found") from None
+        if departure.has_left(item) and needs_arrival:
+            # Paid and gone: the table is free for someone else.
+            raise t.TabError("table_not_seated")
         seated_here = item.get("status") == reservations.ARRIVED and table["tableId"] in (item.get("tableIds") or [])
         if item.get("date") == today and item.get("status") in ("arrived", "reserved", "pending"):
             if seated_here or not needs_arrival:
@@ -510,7 +516,7 @@ def _open(event, location_id, ctx):
            t.state_op(location_id)]
     for attempt in range(3):
         try:
-            t.transact(ops)
+            t.transact([*ops, *_seat_ops(location_id, ctx, reservation_id)])
             break
         except t.TransactionFailed as exc:
             existing = t.get_request(location_id, request_id)
@@ -726,6 +732,84 @@ def _move(event, location_id, ctx, tab_id):
     return _finish(ctx, location_id, outcome, now)
 
 
+# --- paid and gone (shared/departure.py) ------------------------------------------
+
+def _booking(location_id, reservation_id):
+    if not reservation_id or not reservations.valid_reservation_id(reservation_id):
+        return None
+    try:
+        return reservations.load(location_id, reservation_id)
+    except reservations.NotFound:
+        return None
+
+
+def _seat_ops(location_id, ctx, reservation_id):
+    """Opening an order for a seated booking writes the booking too, so the
+    guest cannot be marked as gone at the same moment (departure.touch)."""
+    item = _booking(location_id, reservation_id)
+    if not item or item.get("status") != reservations.ARRIVED:
+        return []
+    if departure.has_left(item):
+        if _needs_arrival(ctx):
+            raise t.TabError("table_not_seated")
+        return []
+    return [departure.touch(item)]
+
+
+def _departure_ops(location_id, ctx, tab, now):
+    """Closing the booking's last open order: the guest has left."""
+    item = _booking(location_id, tab.get("reservationId"))
+    if not item or item.get("status") != reservations.ARRIVED or departure.has_left(item):
+        return []
+    # Booking read first, orders second: see departure.touch.
+    if t.open_tab_of(location_id, item["reservationId"], now, ignore_tab_id=tab["tabId"]):
+        return [departure.touch(item)]
+    return departure.leave(item, ctx.sub, now, tab_id=tab["tabId"])[0]
+
+
+def _return_ops(location_id, ctx, tab, now):
+    """Undoing that close brings the guest back. If the table has been booked
+    again meanwhile the order still reopens and the booking stays ended."""
+    item = _booking(location_id, tab.get("reservationId"))
+    # Any order of a party that left by paying brings it back, not only the last closed one.
+    if not item or item.get("status") != reservations.ARRIVED or not item.get(departure.LEFT_BY_TAB):
+        return []
+    try:
+        return departure.come_back(item, ctx.tenant_id, ctx.sub, now)[0]
+    except (reservations.Conflict, reservations.InvalidState,
+            availability.AvailabilityConflict, availability.AvailabilityServiceFailure):
+        logger.warning(json.dumps({"tableOrder": "reopen_without_guest", "tabId": tab["tabId"]}), exc_info=True)
+        return []
+
+
+def _guest_move(event, location_id, ctx, reservation_id, action):
+    """"Har gått" on a table without an open order, and its undo."""
+    http.body(event, allowed=set(), required=False)
+    item = _booking(location_id, reservation_id)
+    if not item:
+        raise t.TabError("booking_not_found")
+    now = t.now_utc()
+    leaving = action == "left"
+    if departure.has_left(item) == leaving and item.get("status") == reservations.ARRIVED:
+        return http.respond(200, {"reservationId": reservation_id, "left": leaving})
+    if leaving and t.open_tab_of(location_id, reservation_id, now):
+        raise t.TabError("guest_has_open_order")
+    try:
+        if leaving:
+            ops = departure.leave(item, ctx.sub, now)[0]
+        else:
+            ops = departure.come_back(item, ctx.tenant_id, ctx.sub, now)[0]
+        reservations.transact([*ops, t.state_op(location_id)])
+    except reservations.InvalidState:
+        raise t.TabError("table_not_seated") from None
+    except reservations.Conflict as exc:
+        # Leaving never "takes" a table: any collision there is just "try again".
+        taken = not leaving and exc.code == "table_taken"
+        raise t.TabError("table_taken" if taken else "booking_changed") from None
+    logger.info(json.dumps({"tableOrder": f"guest_{action}", "reservationId": reservation_id}))
+    return http.respond(200, {"reservationId": reservation_id, "left": leaving})
+
+
 def _close(event, location_id, ctx, tab_id):
     data, request_id, now, existing = _start(event, location_id, ctx, {"expectedVersion", "dropHeld"}, tab_id,
                                              "close")
@@ -742,7 +826,10 @@ def _close(event, location_id, ctx, tab_id):
         return None
 
     def locks(original, tab):
-        return [t.lock_delete_op(location_id, original["tableId"], tab["tabId"])]
+        # Paid: the guests have left, so their booking gives the tables back
+        # in the same transaction.
+        return [t.lock_delete_op(location_id, original["tableId"], tab["tabId"]),
+                *_departure_ops(location_id, ctx, tab, now)]
     outcome = _mutate(location_id, ctx, tab_id, request_id, "close", apply, now, expected=expected, extra_ops=locks)
     if outcome[0] != "replay":
         logger.info(json.dumps({"tableOrder": "closed", "tabId": tab_id}))
@@ -759,7 +846,7 @@ def _reopen(event, location_id, ctx, tab_id):
         return None if t.reopen(tab, actor, now) else _NO_CHANGE
 
     def locks(original, tab):
-        return [t.lock_put_op(location_id, tab, now)]
+        return [t.lock_put_op(location_id, tab, now), *_return_ops(location_id, ctx, tab, now)]
     try:
         outcome = _mutate(location_id, ctx, tab_id, request_id, "reopen", apply, now, extra_ops=locks, attempts=1)
     except _LockConflict as exc:
@@ -801,6 +888,10 @@ def _item_route(event, method, location_id, ctx):
         return _menu(location_id, ctx) if method == "GET" else _not_allowed("GET")
     if parts == ["closed"]:
         return _closed(event, location_id, ctx) if method == "GET" else _not_allowed("GET")
+    if len(parts) == 3 and parts[0] == "guests" and parts[2] in ("left", "returned"):
+        if method != "POST":
+            return _not_allowed("POST")
+        return _guest_move(event, location_id, ctx, parts[1], parts[2])
     if not parts or not t.valid_tab_id(parts[0]):
         raise t.TabError("not_found")
     tab_id = parts[0]
@@ -846,6 +937,7 @@ def handler(event, context):
     except ValueError as exc:
         return http.respond(400, {"error": "invalid_request", "message": t.MESSAGES["invalid_request"],
                                   "detail": str(exc)[:200]})
-    except (BotoCoreError, ClientError, t.TransactionFailed):
+    except (BotoCoreError, ClientError, t.TransactionFailed,
+            availability.AvailabilityConflict, availability.AvailabilityServiceFailure):
         logger.exception("table order service failed")
         return http.respond(500, {"error": "internal", "message": t.MESSAGES["internal"]})

@@ -2891,7 +2891,7 @@ def _bookings_on_removed_tables(
         ),
         "ProjectionExpression": (
             "reservationId, #date, startTime, bookedFor, endsAt, "
-            "tableIds, #status, holdOnly"
+            "tableIds, #status, holdOnly, leftAt"
         ),
         "ExpressionAttributeNames": {"#date": "date", "#status": "status"},
         "ConsistentRead": True,
@@ -2904,6 +2904,7 @@ def _bookings_on_removed_tables(
             if (
                 item.get("status") not in _BOOKING_STATUSES_ON_TABLES
                 or item.get("holdOnly")
+                or item.get("leftAt")  # paid and gone: no longer on a table
             ):
                 continue
             ends_at = item.get("endsAt")

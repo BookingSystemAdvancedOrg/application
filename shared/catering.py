@@ -63,7 +63,7 @@ from boto3.dynamodb.conditions import Key
 from boto3.dynamodb.types import TypeDeserializer, TypeSerializer
 from botocore.exceptions import ClientError
 
-from shared import dynamo, geo, orders, safe_compare
+from shared import booking_rules, dynamo, geo, orders, safe_compare
 from shared import image_focus
 from shared import menu as menu_rules
 from shared.menu_image import own_image_key
@@ -966,8 +966,22 @@ def check_date(settings, location, day, now, guests):
 
 
 def closed_day(location, day):
-    specials = (location or {}).get("specialDays") or []
-    return any(isinstance(s, dict) and s.get("date") == str(day) and s.get("kind") == "closed" for s in specials)
+    """A special day without opening hours: `closed`, or closed periods that
+    leave nothing of the weekday's hours (what guests are told is closed)."""
+    location = location or {}
+    for special in location.get("specialDays") or []:
+        if not isinstance(special, dict) or special.get("date") != str(day):
+            continue
+        if special.get("kind") == "closed":
+            return True
+        if special.get("kind") == "closed_hours":
+            try:
+                weekday = booking_rules.WEEKDAYS[date.fromisoformat(str(day)).weekday()]
+                hours = {weekday: (location.get("businessHours") or {}).get(weekday) or []}
+                return not booking_rules.day_intervals(hours, weekday, special)
+            except (AttributeError, KeyError, TypeError, ValueError):
+                return True     # unreadable: /site-config tells guests closed too
+    return False
 
 
 def _tz(location):

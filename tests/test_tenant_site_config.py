@@ -207,6 +207,29 @@ def test_upcoming_special_days_are_public(site, monkeypatch):
     assert other["specialDays"] == []
 
 
+def test_closed_periods_are_published_as_remaining_hours(site):
+    from datetime import datetime as _dt, timedelta
+    from zoneinfo import ZoneInfo
+    module, _ = site
+    day = _dt.now(ZoneInfo("Europe/Stockholm")).date() + timedelta(days=2)
+    week = ("monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday")
+    periods = [{"opensAt": "17:00", "closesAt": "22:00"}]
+    boto3.resource("dynamodb", region_name=REGION).Table(LOCATION_TABLE_DEFAULT).update_item(
+        Key={"PK": f"TENANT#{TENANT_A}", "SK": f"LOCATION#{LOC_A}"},
+        UpdateExpression="SET specialDays = :d, businessHours = :h",
+        ExpressionAttributeValues={
+            ":d": [{"date": day.isoformat(), "kind": "closed_hours", "intervals": periods}],
+            ":h": {d: [{"opensAt": "11:00", "closesAt": "22:00"}] for d in week}})
+    shared_tenant.reset_caches()
+
+    body = json.loads(call(module, {"host": "www.roma.se"})["body"])
+
+    hagastan = next(loc for loc in body["locations"] if loc["name"] == "Hagastan")
+    assert hagastan["specialDays"] == [{
+        "date": day.isoformat(), "kind": "hours", "intervals": [{"opensAt": "11:00", "closesAt": "17:00"}],
+        "closedIntervals": periods}]
+
+
 def test_a_malformed_special_day_never_breaks_the_site(site):
     module, _ = site
     boto3.resource("dynamodb", region_name=REGION).Table(LOCATION_TABLE_DEFAULT).update_item(

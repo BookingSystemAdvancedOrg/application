@@ -147,14 +147,15 @@ def _minutes(hours):
 
 def _special_days(row):
     """Closed days, special hours and days without online booking from
-    today (the location's date) through the next 60 days. A malformed stored
-    value is left out rather than breaking the site."""
+    today (the location's date) through the next 60 days, in their public
+    form (closed periods become the remaining opening hours). A malformed
+    stored value is left out rather than breaking the site."""
     try:
         days = booking_rules.validate_special_days(row.get("specialDays"))
         today = datetime.now(ZoneInfo(row.get("timezone") or "Europe/Stockholm")).date()
-    except (ValueError, KeyError):
+        return booking_rules.public_special_days(days, today, row.get("businessHours"))
+    except (AttributeError, KeyError, TypeError, ValueError):
         return []
-    return booking_rules.public_special_days(days, today)
 
 
 def _ordering(row, tenant_row):

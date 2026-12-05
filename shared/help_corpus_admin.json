@@ -2889,10 +2889,10 @@
     "stänga onlinebokningen",
     "stäng onlinebokningen"
    ],
-   "answer": "Helgdagar, stängda dagar och andra öppettider lägger ägaren in under Inställningar, Restaurangen, Öppettider och avvikande dagar.",
+   "answer": "Helgdagar, stängda dagar eller tider och andra öppettider lägger ägaren in under Inställningar, Restaurangen, Öppettider och avvikande dagar.",
    "steps": [
     "Öppna Inställningar, välj Restaurangen och sedan Öppettider och avvikande dagar.",
-    "Tryck Lägg till dag, välj datum och typ (Stängt, Andra öppettider eller Ingen onlinebokning).",
+    "Tryck Lägg till dag, välj datum och typ (Stängt, Stängt vissa tider, Andra öppettider eller Ingen onlinebokning). Stängt vissa tider: skriv Stängt från och Stängt till.",
     "Skriv gärna en anteckning till gästerna och tryck Lägg till.",
     "Tryck Spara dagar.",
     "Behöver ni stänga direkt: Stäng onlinebokning idag."
@@ -6355,6 +6355,32 @@
    "text": "",
    "highlight": [
     "text:Typ"
+   ],
+   "audience": "owner"
+  },
+  {
+   "id": "features-installningar-SpecialDaysCard:stangt-fran:field",
+   "kind": "element",
+   "route": "/installningar",
+   "hash": "dagar",
+   "title": "Stängt från",
+   "where": "Inställningar, Restaurangen, Öppettider och avvikande dagar",
+   "text": "",
+   "highlight": [
+    "text:Stängt från"
+   ],
+   "audience": "owner"
+  },
+  {
+   "id": "features-installningar-SpecialDaysCard:stangt-till:field",
+   "kind": "element",
+   "route": "/installningar",
+   "hash": "dagar",
+   "title": "Stängt till",
+   "where": "Inställningar, Restaurangen, Öppettider och avvikande dagar",
+   "text": "",
+   "highlight": [
+    "text:Stängt till"
    ],
    "audience": "owner"
   },

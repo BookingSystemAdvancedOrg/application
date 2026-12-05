@@ -17,7 +17,7 @@ from shared import tenant as shared_tenant
 from test_guarantee import START, confirmed_booking, g  # noqa: F401 (fixture)
 from test_reservations import (DAY, LOC_A, LOCATION_TABLE, NOW, OCCUPANCY_TABLE, OWNER_A,  # noqa: F401
                                RESERVATION_TABLE, TENANT_A, body_of, edit, env, event, free_tables_at,
-                               guest_booking, guest_cancel, guest_get, load, location_item)
+                               guest_booking, guest_cancel, guest_get, load, location_item, set_location)
 from tenant_support import tenant_row
 
 BASE = "/locations/{locationId}/reservations/{reservationId}/change"
@@ -160,6 +160,18 @@ def test_options_count_the_bookings_own_table_as_free(env):
     slot = next(s for s in body["slots"] if s["startTime"] == "18:30")
     assert ["table-b"] in [o["tableIds"] for o in slot["options"]] and body["cardRequired"] is False
     assert options(env, rid, "x" * 43)[0]["statusCode"] == 404
+
+
+def test_a_change_cannot_land_in_a_closed_period_and_sees_the_public_day(env):
+    rid, token = booked(env, start="12:00")
+    periods = [{"opensAt": "17:00", "closesAt": "22:00"}]
+    set_location(env, specialDays=[{"date": DAY, "kind": "closed_hours", "intervals": periods}])
+    response, body = options(env, rid, token)
+    assert response["statusCode"] == 200
+    assert body["day"] == {"kind": "hours", "intervals": [{"opensAt": "10:00", "closesAt": "17:00"}],
+                           "closedIntervals": periods}
+    assert max(s["startTime"] for s in body["slots"]) == "15:00"
+    assert pick(env, rid, token, startTime="18:00")[0]["statusCode"] == 400
 
 
 # --- abandon, expiry, replace ----------------------------------------------------------------

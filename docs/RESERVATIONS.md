@@ -600,13 +600,34 @@ tables with enough seats, and combine any tables.
 
 ## Special days
 
-`specialDays` on the location: `closed` (no bookings at all), `hours`
+`specialDays` on the location: `closed` (no bookings at all),
+`closed_hours` (`intervals` are CLOSED periods, taken out of the weekday's
+normal hours, for everyone; see below), `hours`
 (special opening hours replace the weekday's, for everyone) and
 `no_online` (normal hours, but only staff can book - online bookings get
 400 `online booking is closed for this date`). An optional `note` (80
 characters) is shown to guests. Days before today are dropped on every save;
 at most two years ahead. Existing bookings on a day that is closed later are
 kept - the admin warns how many there are and staff decide.
+
+Closed periods (`closed_hours`): same date, `opensAt` before `closesAt`,
+not overlapping, at least one. A booking, last seating included, must fit
+completely outside them, as before closing time. Hours past midnight keep
+working (22:00-02:00 remains after closing 17:00-22:00); a period ending
+23:59 also closes the hours after midnight of that evening, and a date's
+periods also apply to the previous evening's hours after midnight.
+
+Rollback: application releases before `closed_hours` reject a stored list
+that has one (availability and table blocks fail for every date of that
+location, online ordering ignores all its special days). Fix forward; before
+reverting past this release, convert or remove every stored `closed_hours`
+entry. Catering refuses a `closed_hours` date only when nothing remains open.
+
+Guests never see the kind `closed_hours` (live sites only know `closed`,
+`hours`, `no_online`): `/site-config` and `day` publish `kind: "hours"`
+with the remaining opening `intervals`, or `kind: "closed"` when nothing
+remains, both with `closedIntervals`. Authenticated routes return the
+stored form.
 
 Availability and table blocks follow the special day; `/site-config` lists
 the next 60 days of them for the guest site (date list, opening hours), and

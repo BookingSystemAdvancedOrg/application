@@ -40,7 +40,7 @@ def test_no_special_days_is_none():
 
 @pytest.mark.parametrize("value, message", [
     ("2026-12-24", "must be a list"),
-    ([{"date": "2026-12-24"}], "kind must be closed, hours or no_online"),
+    ([{"date": "2026-12-24"}], "kind must be closed, closed_hours, hours or no_online"),
     ([{"date": "24/12", "kind": "closed"}], "YYYY-MM-DD"),
     ([{"date": "2026-02-30", "kind": "closed"}], "real calendar dates"),
     ([{"date": "2026-12-24", "kind": "closed"}, {"date": "2026-12-24", "kind": "hours"}], "more than once"),

@@ -587,7 +587,9 @@ class SimulatedAgentModel(external_client.Simulated, AgentModel):
             summary = "; ".join(str(result[k]) for k in ("name", "address") if result.get(k))
             hours = ", ".join(f"{h.get('weekday')} {h.get('open')}-{h.get('close')}" for h in result.get("hours") or [])
             special = "; ".join(" ".join(str(x) for x in (d.get("date"), d.get("kind"), d.get("note")) if x) + (
-                " " + ", ".join(f"{h.get('open')}-{h.get('close')}" for h in d["hours"]) if d.get("hours") else "")
+                " " + ", ".join(f"{h.get('open')}-{h.get('close')}" for h in d["hours"]) if d.get("hours") else "") + (
+                " closed " + ", ".join(f"{h.get('from')}-{h.get('to')}" for h in d["closedBetween"])
+                if d.get("closedBetween") else "")
                 for d in result.get("specialDays") or [])
             return self._say(name, lang, summary="; ".join(x for x in (summary, hours, special) if x))
         if name in ("get_restaurant_info", "get_menu"):

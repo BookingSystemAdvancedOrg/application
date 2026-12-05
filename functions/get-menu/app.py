@@ -8,7 +8,10 @@ PURPOSE:
     Read-only menu endpoints. The public route returns the dishes a guest
     can order now (toggle on, inside the optional availableFrom /
     availableUntil window and inside the optional serving periods in the
-    location's time zone, shared/menu.py) without requiring a JWT. Protected ``items`` and
+    location's time zone, shared/menu.py) without requiring a JWT, each with
+    its ``serving`` periods. Dishes that are only outside those periods right
+    now come separately in ``notServedNow``, so a site can print opening
+    times for lunch or dinner at any hour without offering them. Protected ``items`` and
     ``items/{menuItemId}`` routes return the complete staff-facing menu-item
     representation after validating the caller's Cognito group. The
     location's categories (shared/menu.py, the four defaults until the owner
@@ -161,6 +164,7 @@ def _valid_public_price(value):
 
 
 def _public_item(item, location_id, now, timezone_name):
+    """(served now, the guest shape), or None for a dish guests must not see."""
     if not isinstance(item, dict):
         raise _MenuServiceFailure
 
@@ -176,8 +180,10 @@ def _public_item(item, location_id, now, timezone_name):
         raise _MenuServiceFailure
 
     try:
-        if not menu.is_orderable(item, now, timezone_name):
+        if not menu.is_available(item, now):
             return None
+        served = menu.is_served(item, now, timezone_name)
+        serving = menu.serving_view(item)
     except ValueError:
         raise _MenuServiceFailure from None
 
@@ -195,10 +201,11 @@ def _public_item(item, location_id, now, timezone_name):
         options = menu.options_view(item)
     except (KeyError, TypeError, ValueError, AttributeError):
         raise _MenuServiceFailure from None
-    return {
+    return served, {
         **{field: item[field] for field in _CUSTOMER_FIELDS},
         "imageKey": item.get("imageKey"),
         "alcohol": item.get("alcohol") is True,
+        "serving": serving,
         **image_focus.view(item),
         **options,
     }
@@ -343,9 +350,11 @@ def _get_categories(location_id):
     return menu.categories_view(response.get("Item"))
 
 
-def _list_active_items(location_id, timezone_name):
+def _list_public_items(location_id, timezone_name):
+    """(dishes orderable now, dishes outside their serving periods right now)."""
     now = datetime.now(timezone.utc)
-    return _query_items(location_id, partial(_public_item, now=now, timezone_name=timezone_name))
+    found = _query_items(location_id, partial(_public_item, now=now, timezone_name=timezone_name))
+    return [d for served, d in found if served], [d for served, d in found if not served]
 
 
 def _list_management_items(location_id):
@@ -386,7 +395,7 @@ def _handle_public(event):
 
     try:
         ctx = tenant.for_public(location_id)
-        items = _list_active_items(location_id, ctx.location.get("timezone"))
+        items, later = _list_public_items(location_id, ctx.location.get("timezone"))
         categories = _get_categories(location_id)["categories"]
     except tenant.TenantError as exc:
         return exc.response()
@@ -396,7 +405,9 @@ def _handle_public(event):
             "menu service unavailable",
         )
 
-    return _menu_response(HTTPStatus.OK.value, {"items": items, "categories": categories})
+    return _menu_response(
+        HTTPStatus.OK.value, {"items": items, "notServedNow": later, "categories": categories}
+    )
 
 
 def _handle_protected(event):

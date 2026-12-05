@@ -76,7 +76,7 @@ def public_item(item):
             "category",
             "imageKey",
         )
-    } | {"alcohol": item.get("alcohol") is True, "allergens": [], "options": []}
+    } | {"alcohol": item.get("alcohol") is True, "serving": item.get("serving"), "allergens": [], "options": []}
 
 
 DEFAULT_CATEGORIES = [
@@ -192,7 +192,7 @@ def test_public_request_returns_only_active_customer_fields(app_and_table):
         "Content-Type": "application/json",
         "Cache-Control": "no-store",
     }
-    assert response_body(response) == {"items": [public_item(active_item)], "categories": DEFAULT_CATEGORIES}
+    assert response_body(response) == {"items": [public_item(active_item)], "notServedNow": [], "categories": DEFAULT_CATEGORIES}
     returned_item = response_body(response)["items"][0]
     for private_field in (
         "PK",
@@ -235,7 +235,7 @@ def test_location_without_menu_returns_an_empty_list(app_and_table):
     response = app.handler(make_event(location_id=OTHER_LOCATION_ID), None)
 
     assert response["statusCode"] == 200
-    assert response_body(response) == {"items": [], "categories": DEFAULT_CATEGORIES}
+    assert response_body(response) == {"items": [], "notServedNow": [], "categories": DEFAULT_CATEGORIES}
 
 
 def test_unknown_location_returns_404(app_and_table):
@@ -287,7 +287,7 @@ def test_inactive_item_does_not_need_customer_fields(app_and_table):
     response = app.handler(make_event(), None)
 
     assert response["statusCode"] == 200
-    assert response_body(response) == {"items": [], "categories": DEFAULT_CATEGORIES}
+    assert response_body(response) == {"items": [], "notServedNow": [], "categories": DEFAULT_CATEGORIES}
 
 
 @pytest.mark.parametrize(
@@ -416,6 +416,7 @@ def test_query_follows_every_page_and_filters_each_page(
     assert response["statusCode"] == 200
     assert response_body(response) == {
         "items": [public_item(first), public_item(second)],
+        "notServedNow": [],
         "categories": DEFAULT_CATEGORIES,
     }
     assert menu_table.query.call_count == 2
@@ -570,6 +571,7 @@ def test_bare_public_route_stays_public_when_jwt_claims_are_present(
     assert response["statusCode"] == 200
     assert response_body(response) == {
         "items": [public_item(active_item)],
+        "notServedNow": [],
         "categories": DEFAULT_CATEGORIES,
     }
     assert "active" not in response["body"]
@@ -1097,7 +1099,7 @@ def test_public_menu_hides_scheduled_and_expired_dishes(app_and_table):
         menu_table.put_item(Item=item)
 
     body = response_body(app.handler(make_event(), None))
-    assert body == {"items": [public_item(visible)], "categories": DEFAULT_CATEGORIES}
+    assert body == {"items": [public_item(visible)], "notServedNow": [], "categories": DEFAULT_CATEGORIES}
     assert "availableFrom" not in body["items"][0]
 
     staff = response_body(app.handler(make_event(proxy="items", groups='["staff_user"]'), None))
@@ -1204,7 +1206,20 @@ def test_public_menu_shows_a_dish_only_inside_its_serving_periods(app_and_table,
     response = app.handler(make_event(), None)
 
     assert response["statusCode"] == 200
-    assert response_body(response)["items"] == ([public_item(item)] if shown else [])
+    body = response_body(response)
+    expected = public_item(item) | {"serving": [{"days": [1, 2], "from": "11:00", "to": "14:00"}]}
+    assert body["items"] == ([expected] if shown else [])
+    assert body["notServedNow"] == ([] if shown else [expected])
+
+
+def test_a_paused_or_ended_dish_is_in_neither_public_list(app_and_table):
+    app, menu_table = app_and_table
+    serving = [{"days": [Decimal(1)], "from": "11:00", "to": "14:00"}]
+    menu_table.put_item(Item=menu_item(serving=serving, active=False))
+
+    body = response_body(app.handler(make_event(), None))
+
+    assert body["items"] == [] and body["notServedNow"] == []
 
 
 def test_staff_see_a_dish_with_its_serving_periods_at_any_time(app_and_table):

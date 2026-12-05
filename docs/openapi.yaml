@@ -1383,7 +1383,7 @@ paths:
       summary: Get the public menu for a location
       operationId: getPublicMenu
       description: |
-        Returns only the menu items a guest can order now (`active`,
+        `items` holds only the menu items a guest can order now (`active`,
         inside the optional availableFrom/availableUntil window and inside
         one of the optional `serving` periods in the location's time zone,
         evaluated per request; a dish switched off with a timed `inactiveUntil` returns
@@ -1396,6 +1396,10 @@ paths:
         not permitted to read the Location table. Item ordering is not
         guaranteed. This exact route is intentionally public; protected menu
         reads use the `/menu/items` paths below.
+        Every dish carries its `serving` periods (null without any).
+        `notServedNow` holds the dishes that are otherwise available but
+        outside those periods right now, in the same shape: show their times,
+        never offer them for ordering now.
       security: []
       x-required-groups: []
       responses:
@@ -13225,6 +13229,8 @@ components:
           type: boolean
         imageFocus:
           $ref: '#/components/schemas/MenuImageFocus'
+        serving:
+          $ref: '#/components/schemas/MenuServing'
 
     PublicMenuItemList:
       type: object
@@ -13235,6 +13241,11 @@ components:
       properties:
         items:
           type: array
+          items:
+            $ref: '#/components/schemas/PublicMenuItem'
+        notServedNow:
+          type: array
+          description: Dishes outside their serving periods right now; for showing times, not orderable now.
           items:
             $ref: '#/components/schemas/PublicMenuItem'
         categories:

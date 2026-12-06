@@ -76,7 +76,7 @@ def public_item(item):
             "category",
             "imageKey",
         )
-    } | {"alcohol": item.get("alcohol") is True, "allergens": [], "options": []}
+    } | {"alcohol": item.get("alcohol") is True, "availability": None, "availableNow": True, "allergens": [], "options": []}
 
 
 DEFAULT_CATEGORIES = [
@@ -85,6 +85,7 @@ DEFAULT_CATEGORIES = [
     {"categoryId": "desserts", "name": "Efterrätter"},
     {"categoryId": "drinks", "name": "Drycker"},
 ]
+PUBLIC_CATEGORIES = [{**c, "description": None, "availability": None} for c in DEFAULT_CATEGORIES]
 
 
 def management_item(item):
@@ -192,7 +193,7 @@ def test_public_request_returns_only_active_customer_fields(app_and_table):
         "Content-Type": "application/json",
         "Cache-Control": "no-store",
     }
-    assert response_body(response) == {"items": [public_item(active_item)], "categories": DEFAULT_CATEGORIES}
+    assert response_body(response) == {"items": [public_item(active_item)], "categories": PUBLIC_CATEGORIES}
     returned_item = response_body(response)["items"][0]
     for private_field in (
         "PK",
@@ -235,7 +236,7 @@ def test_location_without_menu_returns_an_empty_list(app_and_table):
     response = app.handler(make_event(location_id=OTHER_LOCATION_ID), None)
 
     assert response["statusCode"] == 200
-    assert response_body(response) == {"items": [], "categories": DEFAULT_CATEGORIES}
+    assert response_body(response) == {"items": [], "categories": PUBLIC_CATEGORIES}
 
 
 def test_unknown_location_returns_404(app_and_table):
@@ -287,7 +288,7 @@ def test_inactive_item_does_not_need_customer_fields(app_and_table):
     response = app.handler(make_event(), None)
 
     assert response["statusCode"] == 200
-    assert response_body(response) == {"items": [], "categories": DEFAULT_CATEGORIES}
+    assert response_body(response) == {"items": [], "categories": PUBLIC_CATEGORIES}
 
 
 @pytest.mark.parametrize(
@@ -416,7 +417,7 @@ def test_query_follows_every_page_and_filters_each_page(
     assert response["statusCode"] == 200
     assert response_body(response) == {
         "items": [public_item(first), public_item(second)],
-        "categories": DEFAULT_CATEGORIES,
+        "categories": PUBLIC_CATEGORIES,
     }
     assert menu_table.query.call_count == 2
     first_call, second_call = menu_table.query.call_args_list
@@ -570,7 +571,7 @@ def test_bare_public_route_stays_public_when_jwt_claims_are_present(
     assert response["statusCode"] == 200
     assert response_body(response) == {
         "items": [public_item(active_item)],
-        "categories": DEFAULT_CATEGORIES,
+        "categories": PUBLIC_CATEGORIES,
     }
     assert "active" not in response["body"]
     assert "createdBy" not in response["body"]
@@ -1097,7 +1098,7 @@ def test_public_menu_hides_scheduled_and_expired_dishes(app_and_table):
         menu_table.put_item(Item=item)
 
     body = response_body(app.handler(make_event(), None))
-    assert body == {"items": [public_item(visible)], "categories": DEFAULT_CATEGORIES}
+    assert body == {"items": [public_item(visible)], "categories": PUBLIC_CATEGORIES}
     assert "availableFrom" not in body["items"][0]
 
     staff = response_body(app.handler(make_event(proxy="items", groups='["staff_user"]'), None))
@@ -1183,28 +1184,118 @@ def test_malformed_stored_pause_is_rejected(app_and_table):
     assert response["statusCode"] == 409
 
 
-# --- serving periods ------------------------------------------------------------------
+# --- availability ---------------------------------------------------------------------
 
-@pytest.mark.parametrize("now, shown", [
-    (datetime(2026, 12, 1, 10, 0, tzinfo=timezone.utc), True),    # Tuesday 11:00 in Stockholm
-    (datetime(2026, 12, 1, 13, 0, tzinfo=timezone.utc), False),   # 14:00
-    (datetime(2026, 12, 5, 11, 0, tzinfo=timezone.utc), False),   # Saturday
-])
-def test_public_menu_shows_a_dish_only_inside_its_serving_periods(app_and_table, monkeypatch, now, shown):
-    app, menu_table = app_and_table
-    item = menu_item(serving=[{"days": [Decimal(1), Decimal(2)], "from": "11:00", "to": "14:00"}])
-    menu_table.put_item(Item=item)
+DAYS = ("monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday")
+TUESDAY_LUNCH = datetime(2026, 12, 1, 10, 0, tzinfo=timezone.utc)   # 11:00 in Stockholm
+TUESDAY_TWO = datetime(2026, 12, 1, 13, 0, tzinfo=timezone.utc)     # 14:00
+SATURDAY_NOON = datetime(2026, 12, 5, 11, 0, tzinfo=timezone.utc)
+SERVING = [{"days": [Decimal(1), Decimal(2)], "from": "11:00", "to": "14:00"}]
 
+
+def week(*days, opens="11:00", closes="14:00"):
+    return {name: [{"opensAt": opens, "closesAt": closes}] if name in days else [] for name in DAYS}
+
+
+def at(monkeypatch, app, now):
     class Clock(datetime):
         @classmethod
         def now(cls, tz=None):
             return now
 
     monkeypatch.setattr(app, "datetime", Clock)
-    response = app.handler(make_event(), None)
 
-    assert response["statusCode"] == 200
-    assert response_body(response)["items"] == ([public_item(item)] if shown else [])
+
+def public_menu(app, include=None):
+    event = make_event()
+    if include is not None:
+        event["queryStringParameters"] = {"includeUnavailable": include}
+    response = app.handler(event, None)
+    assert response["statusCode"] == 200, response["body"]
+    return response_body(response)
+
+
+def put_categories_row(menu_table, **mains):
+    menu_table.put_item(Item={
+        "PK": f"LOCATION#{LOCATION_ID}", "SK": "CATEGORIES", "version": Decimal(1),
+        "categories": [{"categoryId": "mains", "name": "Lunch", **mains},
+                       {"categoryId": "drinks", "name": "Drycker"}]})
+
+
+@pytest.mark.parametrize("now, served", [(TUESDAY_LUNCH, True), (TUESDAY_TWO, False), (SATURDAY_NOON, False)])
+def test_public_menu_lists_off_hours_dishes_only_on_request(app_and_table, monkeypatch, now, served):
+    app, menu_table = app_and_table
+    item = menu_item(serving=SERVING)
+    menu_table.put_item(Item=item)
+    at(monkeypatch, app, now)
+
+    expected = public_item(item) | {"availability": week("monday", "tuesday"), "availableNow": served}
+    assert public_menu(app)["items"] == ([expected] if served else [])
+    assert public_menu(app, "true")["items"] == [expected]
+
+
+@pytest.mark.parametrize("value", ["false", "True", "1", "", "true,true"])
+def test_only_the_exact_string_true_includes_unavailable_dishes(app_and_table, monkeypatch, value):
+    app, menu_table = app_and_table
+    menu_table.put_item(Item=menu_item(serving=SERVING))
+    at(monkeypatch, app, SATURDAY_NOON)
+
+    body = public_menu(app, value)
+
+    assert body["items"] == [] and "notServedNow" not in body
+
+
+def test_paused_not_started_and_ended_dishes_are_never_listed(app_and_table, monkeypatch):
+    app, menu_table = app_and_table
+    for item in (menu_item(item_id="off", serving=SERVING, active=False),
+                 menu_item(item_id="later", availableFrom="2027-01-01T00:00:00Z"),
+                 menu_item(item_id="ended", availableUntil="2026-12-01T00:00:00Z")):
+        menu_table.put_item(Item=item)
+    at(monkeypatch, app, SATURDAY_NOON)
+
+    assert public_menu(app, "true")["items"] == []
+
+
+def test_a_dish_follows_its_categorys_hours_unless_it_has_its_own(app_and_table, monkeypatch):
+    app, menu_table = app_and_table
+    put_categories_row(menu_table, description="Dryck ingår", serving=SERVING)
+    menu_table.put_item(Item=menu_item(item_id="inherits"))
+    menu_table.put_item(Item=menu_item(item_id="own", serving=[{"days": [Decimal(6)], "from": "11:00",
+                                                                "to": "14:00"}]))
+    menu_table.put_item(Item=menu_item(item_id="free", category="drinks"))
+    at(monkeypatch, app, SATURDAY_NOON)
+
+    now = {i["menuItemId"]: i for i in public_menu(app)["items"]}
+    assert set(now) == {"own", "free"}
+    body = public_menu(app, "true")
+    by_id = {i["menuItemId"]: i for i in body["items"]}
+    assert by_id["inherits"]["availability"] == week("monday", "tuesday")
+    assert by_id["inherits"]["availableNow"] is False
+    assert by_id["own"]["availability"] == week("saturday") and by_id["own"]["availableNow"] is True
+    assert by_id["free"]["availability"] is None and by_id["free"]["availableNow"] is True
+    assert all("serving" not in i for i in body["items"])
+    assert body["categories"] == [
+        {"categoryId": "mains", "name": "Lunch", "description": "Dryck ingår",
+         "availability": week("monday", "tuesday")},
+        {"categoryId": "drinks", "name": "Drycker", "description": None, "availability": None},
+    ]
+
+    staff = response_body(app.handler(make_event(proxy="categories", groups='["staff_user"]'), None))
+    assert staff["categories"][0] == {"categoryId": "mains", "name": "Lunch", "description": "Dryck ingår",
+                                      "serving": [{"days": [1, 2], "from": "11:00", "to": "14:00"}]}
+    assert staff["categories"][1] == {"categoryId": "drinks", "name": "Drycker"}
+    dishes = response_body(app.handler(make_event(proxy="items", groups='["staff_user"]'), None))["items"]
+    assert {i["menuItemId"]: i["serving"] for i in dishes}["inherits"] is None
+
+
+@pytest.mark.parametrize("extra", [{"serving": "lunch"}, {"serving": [{"days": [1]}]}, {"description": 5}])
+def test_a_corrupt_stored_category_value_is_503(app_and_table, extra):
+    app, menu_table = app_and_table
+    put_categories_row(menu_table, **extra)
+    menu_table.put_item(Item=menu_item())
+
+    assert app.handler(make_event(), None)["statusCode"] == 503
+    assert app.handler(make_event(proxy="categories", groups='["staff_user"]'), None)["statusCode"] == 503
 
 
 def test_staff_see_a_dish_with_its_serving_periods_at_any_time(app_and_table):

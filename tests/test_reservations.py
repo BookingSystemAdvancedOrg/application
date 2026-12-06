@@ -1287,6 +1287,41 @@ def test_a_day_without_online_booking_is_still_bookable_by_staff(env):
     assert staff_booking(env)["statusCode"] == 201
 
 
+def test_closed_periods_leave_every_other_time_bookable(env):
+    # The owner's case: closed 17:00-22:00 means every time before it, none inside it.
+    periods = [{"opensAt": "17:00", "closesAt": "22:00"}]
+    set_location(env, specialDays=[{"date": DAY, "kind": "closed_hours", "intervals": periods,
+                                    "note": "Privatfest"}])
+    expected_day = {"kind": "hours", "intervals": [{"opensAt": "10:00", "closesAt": "17:00"}],
+                    "closedIntervals": periods, "note": "Privatfest"}
+    for view in (staff_view(env), guest_view(env, 2)):
+        starts = [s["startTime"] for s in view["slots"]]
+        # last seating (two hours) counts from the start of the closed period
+        assert starts[0] == "10:00" and starts[-1] == "15:00"
+        assert view["day"] == expected_day
+    for start in ("15:30", "17:00", "20:00"):
+        assert guest_booking(env, start=start)["statusCode"] == 400
+        assert staff_booking(env, startTime=start)["statusCode"] == 400
+    rid = body_of(guest_booking(env, start="15:00"))["reservationId"]
+    assert edit(env, rid, {"startTime": "18:00"})["statusCode"] == 400
+    assert stored_item(env, rid)["startTime"] == "15:00"
+
+
+def test_a_closed_period_in_the_middle_of_the_day(env):
+    set_location(env, specialDays=[{"date": DAY, "kind": "closed_hours",
+                                    "intervals": [{"opensAt": "13:00", "closesAt": "17:00"}]}])
+    starts = [s["startTime"] for s in guest_view(env, 2)["slots"]]
+    assert "11:00" in starts and "11:30" not in starts and "16:30" not in starts and "17:00" in starts
+    assert starts[-1] == "20:00"
+
+
+def test_closed_periods_covering_the_whole_day(env):
+    periods = [{"opensAt": "00:00", "closesAt": "23:59"}]
+    set_location(env, specialDays=[{"date": DAY, "kind": "closed_hours", "intervals": periods}])
+    view = guest_view(env, 2)
+    assert view["slots"] == [] and view["day"] == {"kind": "closed", "closedIntervals": periods}
+
+
 def test_a_booking_cannot_be_moved_to_a_closed_day(env):
     rid = body_of(guest_booking(env))["reservationId"]
     set_location(env, specialDays=[{"date": "2026-09-21", "kind": "closed"}])

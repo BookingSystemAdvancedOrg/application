@@ -1574,7 +1574,9 @@ def location_rules(location, requested_date):
     and combinations, and the largest party bookable online."""
     return {
         "day": booking_rules.day_status(
-            (location.get("specialDays") or {}).get(requested_date)
+            (location.get("specialDays") or {}).get(requested_date),
+            location.get("businessHours"),
+            location.get("specialDays"),
         ),
         "tableRules": location.get("tableRules") or {},
         "tableCombinations": location.get("tableCombinations") or [],

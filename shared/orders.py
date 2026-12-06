@@ -458,7 +458,8 @@ def _price_ore(value):
 def price_lines(location_id, wanted, mode, on_date, *, timezone_name):
     """Reads the dishes from the menu and prices the order. Unknown,
     inactive or out-of-schedule dishes, and dishes outside their serving
-    periods now in the location's ``timezone_name``, ->
+    periods (own, else the category's) now in the location's
+    ``timezone_name``, ->
     ValueError("menu_item_unavailable").
     The location's categories row comes in the same read: each line keeps
     its category's name, so the kitchen routing can send a category that
@@ -483,7 +484,7 @@ def price_lines(location_id, wanted, mode, on_date, *, timezone_name):
     else:
         raise ClientError({"Error": {"Code": "ProvisionedThroughputExceededException",
                                      "Message": "menu read incomplete"}}, "BatchGetItem")
-    category_names = {c["categoryId"]: c["name"] for c in menu.categories_view(categories_row)["categories"]}
+    category_names = menu.category_names(categories_row)
     now = now_utc()
     lines = []
     for item_id, quantity, *rest in wanted:
@@ -491,7 +492,7 @@ def price_lines(location_id, wanted, mode, on_date, *, timezone_name):
         if not item or item.get("SK") != f"MENU#{item_id}":
             raise ValueError("menu_item_unavailable")
         try:
-            available = menu.is_orderable(item, now, timezone_name)
+            available = menu.is_orderable(item, categories_row, now, timezone_name)
         except ValueError:
             available = False  # a corrupt stored bound is unavailable, not a 400 with its text
         if not available:

@@ -592,13 +592,21 @@ def _require_own_image(fields, tenant_id, location_id, previous=None):
         raise ValueError("imageKey must be an image uploaded for this location")
 
 
-def _load_categories(location_id):
+def _load_categories_row(location_id):
     response = table(MENU_TABLE_NAME).get_item(
         Key=menu.categories_key(location_id), ConsistentRead=True
     )
     if not isinstance(response, dict):
         raise _MenuServiceFailure
-    return menu.categories_view(response.get("Item"))
+    return response.get("Item")
+
+
+def _load_categories(location_id):
+    row = _load_categories_row(location_id)
+    try:
+        return menu.categories_view(row)
+    except (KeyError, TypeError, ValueError, AttributeError):
+        raise _MenuServiceFailure from None
 
 
 def _require_category(fields, location_id, previous=None):
@@ -606,8 +614,8 @@ def _require_category(fields, location_id, previous=None):
     category = fields.get("category")
     if category is None or (previous is not None and previous.get("category") == category):
         return
-    ids = {c["categoryId"] for c in _load_categories(location_id)["categories"]}
-    if category not in ids:
+    # Names only: a malformed category text or hours must not stop a dish save.
+    if category not in menu.category_names(_load_categories_row(location_id)):
         raise ValueError("category must be one of the location's categories")
 
 
@@ -700,15 +708,21 @@ def _dish_categories(location_id):
 
 
 def _put_categories(event, location_id, caller_sub):
-    """Replaces the location's categories (order = display order). A removed
+    """Replaces the location's categories (order = display order; an absent
+    description or serving keeps the stored one). A removed
     category that still has dishes -> 409 category_in_use; a version that is
     not the stored one -> 409 stale_categories."""
-    categories, version = menu.validate_categories(_parse_json_body(event))
-    current = _load_categories(location_id)
-    if version != current["version"]:
+    body = _parse_json_body(event)
+    row = _load_categories_row(location_id)
+    try:
+        categories, version = menu.validate_categories(body, row)
+    except menu.CorruptCategory:
+        raise _MenuServiceFailure from None
+    if version != menu.categories_version(row):
         return _menu_response(
             HTTPStatus.CONFLICT.value,
-            {"error": "categories were changed by someone else", "code": "stale_categories", **current},
+            {"error": "categories were changed by someone else", "code": "stale_categories",
+             **_load_categories(location_id)},
         )
     kept = {c["categoryId"] for c in categories}
     in_use = sorted(cid for cid, n in _dish_categories(location_id).items() if n and cid not in kept)

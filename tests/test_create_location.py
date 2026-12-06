@@ -1419,6 +1419,7 @@ def test_owner_sets_special_days_table_rules_and_combinations(app_and_table):
     ({"specialDays": [{"date": "2026-13-01", "kind": "closed"}]}, "real calendar dates"),
     ({"specialDays": [{"date": "2099-12-24", "kind": "closed"}]}, "within two years"),
     ({"specialDays": [{"date": "2099-12-24", "kind": "open"}]}, "kind must be"),
+    ({"specialDays": [{"date": "2099-12-24", "kind": "closed_hours"}]}, "at least one"),
     ({"tableRules": {"t1": {"minParty": 4, "maxParty": 2, "online": True}}}, "must not be larger"),
     ({"tableCombinations": [{"tableIds": ["t1"], "minParty": 1, "maxParty": 2}]}, "2 to 6 tables"),
 ])
@@ -1428,6 +1429,17 @@ def test_rejects_invalid_special_days_and_table_rules(app_and_table, body, error
     response = app.handler(make_event(body, method="PUT", location_id="location-id"), None)
     assert response["statusCode"] == 400 and error in json.loads(response["body"])["error"]
     assert "specialDays" not in get_location(location_table)
+
+
+def test_closed_periods_are_saved_and_returned_in_the_stored_form(app_and_table):
+    app, location_table = app_and_table
+    put_location(location_table, location_item())
+    entry = {"date": _local_today().isoformat(), "kind": "closed_hours",
+             "intervals": [{"opensAt": "17:00", "closesAt": "22:00"}]}
+    response = app.handler(make_event({"specialDays": [entry]}, method="PUT", location_id="location-id"), None)
+    assert response["statusCode"] == 200, response
+    assert json.loads(response["body"])["specialDays"] == [entry]
+    assert get_location(location_table)["specialDays"] == [entry]
 
 
 def test_other_updates_keep_the_rules_and_drop_passed_days(app_and_table):

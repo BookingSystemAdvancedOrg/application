@@ -305,11 +305,11 @@ def _menu_rows(location_id):
     return rows, categories
 
 
-def _available(rows, now, timezone_name):
+def _available(rows, categories_row, now, timezone_name):
     out = []
     for row in rows:
         try:
-            if menu.is_orderable(row, now, timezone_name):
+            if menu.is_orderable(row, categories_row, now, timezone_name):
                 out.append(row)
         except ValueError:
             continue
@@ -319,7 +319,7 @@ def _available(rows, now, timezone_name):
 def _menu(location_id, ctx):
     now = t.now_utc()
     rows, categories_row = _menu_rows(location_id)
-    items = _available(rows, now, ctx.location.get("timezone"))
+    items = _available(rows, categories_row, now, ctx.location.get("timezone"))
     categories = t.categories_with_course(categories_row)
     tt = _tickets()
     if tt is not None:

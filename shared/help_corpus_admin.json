@@ -1635,7 +1635,7 @@
   {
    "id": "meny-serveringstider",
    "route": "/meny",
-   "title": "Servera en rätt bara vissa dagar och tider (buffé, lunch, middag)",
+   "title": "Servera en rätt eller kategori bara vissa dagar och tider (buffé, lunch, middag)",
    "audience": "all",
    "keywords": [
     "serveringstid",
@@ -1652,15 +1652,20 @@
     "inte nu",
     "visas till",
     "startdatum",
-    "schemalägga rätt"
+    "schemalägga rätt",
+    "kategoritider",
+    "tider för kategori",
+    "text under rubriken",
+    "dryck ingår"
    ],
-   "answer": "Under Meny väljer du för varje rätt, till exempel en buffé, vilka dagar och tider den serveras. Utanför tiderna syns den inte för gästerna och går inte att beställa. Under Gäller är Tills vidare valt tills du väljer ett slutdatum.",
+   "answer": "Under Meny väljer du vilka dagar och tider en hel kategori eller en enskild rätt, till exempel en buffé, serveras. En rätt utan egna tider följer kategorins. Utanför tiderna går rätten inte att beställa. Under Gäller är Tills vidare valt tills du väljer ett slutdatum.",
    "steps": [
-    "Öppna Meny och tryck Redigera på rätten.",
+    "För en hel kategori: öppna Meny, tryck Kategorier och sedan Text och tider på kategorin. Där skriver du också texten under rubriken, till exempel Dryck ingår.",
+    "För en enskild rätt: tryck Redigera på rätten. Utan egna tider följer den kategorins.",
     "Välj Valda dagar och tider under Serveringstider.",
     "Tryck Lunch (mån-fre 11:00 till 14:00), Middag (alla dagar 17:00 till 22:00) eller Egen tid, och ändra dagar och klockslag så de stämmer.",
     "Under Gäller låter du Tills vidare vara valt, eller väljer Till datum och fyller i när rätten ska sluta visas.",
-    "Tryck Spara ändringar. Står det Inte nu i listan är rätten utanför sina tider."
+    "Tryck Spara kategorier eller Spara ändringar. Står det Inte nu i listan är rätten utanför sina tider."
    ],
    "actions": [
     {
@@ -2884,10 +2889,10 @@
     "stänga onlinebokningen",
     "stäng onlinebokningen"
    ],
-   "answer": "Helgdagar, stängda dagar och andra öppettider lägger ägaren in under Inställningar, Restaurangen, Öppettider och avvikande dagar.",
+   "answer": "Helgdagar, stängda dagar eller tider och andra öppettider lägger ägaren in under Inställningar, Restaurangen, Öppettider och avvikande dagar.",
    "steps": [
     "Öppna Inställningar, välj Restaurangen och sedan Öppettider och avvikande dagar.",
-    "Tryck Lägg till dag, välj datum och typ (Stängt, Andra öppettider eller Ingen onlinebokning).",
+    "Tryck Lägg till dag, välj datum och typ (Stängt, Stängt vissa tider, Andra öppettider eller Ingen onlinebokning). Stängt vissa tider: skriv Stängt från och Stängt till.",
     "Skriv gärna en anteckning till gästerna och tryck Lägg till.",
     "Tryck Spara dagar.",
     "Behöver ni stänga direkt: Stäng onlinebokning idag."
@@ -6354,6 +6359,32 @@
    "audience": "owner"
   },
   {
+   "id": "features-installningar-SpecialDaysCard:stangt-fran:field",
+   "kind": "element",
+   "route": "/installningar",
+   "hash": "dagar",
+   "title": "Stängt från",
+   "where": "Inställningar, Restaurangen, Öppettider och avvikande dagar",
+   "text": "",
+   "highlight": [
+    "text:Stängt från"
+   ],
+   "audience": "owner"
+  },
+  {
+   "id": "features-installningar-SpecialDaysCard:stangt-till:field",
+   "kind": "element",
+   "route": "/installningar",
+   "hash": "dagar",
+   "title": "Stängt till",
+   "where": "Inställningar, Restaurangen, Öppettider och avvikande dagar",
+   "text": "",
+   "highlight": [
+    "text:Stängt till"
+   ],
+   "audience": "owner"
+  },
+  {
    "id": "features-installningar-SpecialDaysCard:anteckning-till-gasterna-valfritt:field",
    "kind": "element",
    "route": "/installningar",
@@ -7296,6 +7327,19 @@
     "text:Börja från en färdig mall"
    ],
    "audience": "all"
+  },
+  {
+   "id": "features-meny-CategoriesModal:text-under-rubriken:field",
+   "kind": "element",
+   "route": "/meny",
+   "title": "Text under rubriken",
+   "where": "Meny",
+   "text": "Gäller alla rätter i kategorin som inte har egna tider. Utanför tiderna går de inte att beställa.",
+   "highlight": [
+    "text:Text under rubriken"
+   ],
+   "audience": "all",
+   "area": "meny"
   },
   {
    "id": "features-meny-CategoriesModal:kategorier:heading",

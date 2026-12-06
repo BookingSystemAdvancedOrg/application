@@ -284,13 +284,18 @@ def _past_midnight(hours):
 
 
 def _special_day(day):
-    """A special day as the site-config answers it ({date, kind, intervals?, note?})."""
+    """A special day as the site-config answers it ({date, kind, intervals?,
+    closedIntervals?, note?}; intervals are the open hours)."""
     if not isinstance(day, dict) or not day.get("date"):
         return None
     kind = day.get("kind")
+    closed = day.get("closedIntervals") or []
     out = {"date": day["date"], "weekday": _weekday(day["date"]),
-           "kind": {"closed": "closed", "hours": "special hours", "no_online": "no online booking"}.get(
+           "kind": "closed part of the day" if closed and kind == "hours" else
+           {"closed": "closed", "hours": "special hours", "no_online": "no online booking"}.get(
                kind, str(kind or ""))}
+    if closed and kind == "hours":
+        out["closedBetween"] = [{"from": i.get("opensAt"), "to": i.get("closesAt")} for i in closed]
     if kind == "hours":
         out["hours"] = [{"open": i.get("opensAt"), "close": i.get("closesAt")} for i in day.get("intervals") or []]
     if day.get("note"):
@@ -933,6 +938,17 @@ class Executor:
             return False
         key = ("mon", "tue", "wed", "thu", "fri", "sat", "sun")[self.today.weekday()]
         spans = next((v for k, v in hours.items() if _DAY_KEYS.get(str(k).lower()) == _DAY_KEYS[key]), None)
+        special = next((d for d in (self.location or {}).get("specialDays") or []
+                        if isinstance(d, dict) and d.get("date") == self.today.isoformat()), None)
+        if spans and special and special.get("kind") == "closed_hours":
+            # closed periods can end today's service early, or leave none
+            try:
+                spans = booking_rules.day_intervals({key: spans}, key, special)
+            except (AttributeError, KeyError, TypeError, ValueError):
+                pass            # unreadable: judge by the weekly hours
+            else:
+                if not spans:
+                    return True
         closes = [str(i.get("closesAt")) for i in spans or [] if isinstance(i, dict) and i.get("closesAt")
                   and i.get("opensAt") and not (str(i["closesAt"]) < str(i["opensAt"]) or i["closesAt"] == "00:00")]
         if not closes or len(closes) != len(spans or []):
@@ -1594,7 +1610,10 @@ class Executor:
         query = str(args.get("query") or "").lower()
         items = body.get("items") or body.get("menu") or []
         words = menu_words(query)
-        hits = [i for i in items if any(w[:5] in json.dumps(i, ensure_ascii=False).lower() for w in words)] or items
+        # Not the opening hours: "monday" would match every dish that has them.
+        hits = [i for i in items
+                if any(w[:5] in json.dumps({k: v for k, v in i.items() if k not in ("availability", "availableNow")},
+                                           ensure_ascii=False).lower() for w in words)] or items
         dishes = [{"name": i.get("name"), "price": i.get("price"), "currency": "SEK"}
                   for i in hits[:5] if i.get("name")]
         self.state.setdefault("outcome", "info")

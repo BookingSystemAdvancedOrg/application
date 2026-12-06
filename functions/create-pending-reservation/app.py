@@ -398,7 +398,10 @@ def _checked_slot(ctx, location_id, now, *, staff, source, date_str, start_time,
         # offers, or one up to 10 minutes older (walk_in_context).
         context = availability.walk_in_context(location_id, date_str, now, start_time=start_time)
     else:
-        context = availability.day_context(location_id, date_str, now)
+        # Fully booked periods bind online guests and the phone assistant
+        # (it books through the staff route as agent:<l>), never staff.
+        context = availability.day_context(
+            location_id, date_str, now, online=not staff or tenant.is_system_sub(ctx.sub))
     if context is None:
         raise tenant.TenantError(404, "not found")
     if walk_in and not context["slots"]:

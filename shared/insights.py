@@ -48,7 +48,6 @@ from decimal import Decimal
 from itertools import combinations
 from zoneinfo import ZoneInfo
 
-from shared import booking_rules
 
 ROW_VERSION = 1
 SOURCES = ("online", "phone", "onsite")
@@ -203,23 +202,15 @@ def tables_of_snapshots(snapshots, day):
 
 def _raw_intervals(location, day):
     """The intervals that apply on that date (YYYY-MM-DD): a special day's
-    hours, none when closed, the weekday's minus closed periods, otherwise the
-    weekday's."""
+    hours, none when closed, otherwise the weekday's (also with fully booked
+    periods, `closed_hours`: the restaurant is open)."""
     weekday = WEEKDAYS[date.fromisoformat(day).weekday()]
     special = _special(location, day)
     if isinstance(special, dict) and special.get("kind") == "closed":
         return []
     if isinstance(special, dict) and special.get("kind") == "hours":
         return special.get("intervals") or []
-    weekly = ((location or {}).get("businessHours") or {}).get(weekday) or []
-    if isinstance(special, dict) and special.get("kind") == "closed_hours":
-        usable = [iv for iv in weekly if isinstance(iv, dict)
-                  and _minute(iv.get("opensAt")) is not None and _minute(iv.get("closesAt")) is not None]
-        try:
-            return booking_rules.day_intervals({weekday: usable}, weekday, special)
-        except (KeyError, TypeError, ValueError):
-            return weekly
-    return weekly
+    return ((location or {}).get("businessHours") or {}).get(weekday) or []
 
 
 def _special(location, day):
@@ -253,13 +244,6 @@ def open_intervals(location, day):
     previous = (date.fromisoformat(day) - timedelta(days=1)).isoformat()
     out = [(0, min(b - 24 * 60, first)) for _, b in _spans(location, previous)
            if min(b - 24 * 60, first) > 0]
-    special = _special(location, day)
-    if isinstance(special, dict):
-        try:
-            closed = booking_rules.closed_periods(special)
-        except (KeyError, TypeError, ValueError):
-            closed = []
-        out = booking_rules.cut_spans(out, closed)
     out += [(a, min(b, 24 * 60)) for a, b in own]
     return sorted(out)
 

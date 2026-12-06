@@ -525,20 +525,22 @@ def _candidate_slots(details, location, now, *, earliest=None, keep_start=None, 
     return slots
 
 
-def closed_times(details, location, now, slots):
-    """Start times ("HH:MM") a `closed_hours` day takes away: the times the
-    weekly hours would offer whose booking would not fit outside the closed
-    periods. Guest sites show them as closed. ``slots`` are the day's real
-    candidate slots; empty on every other day."""
-    special = location.get("specialDays") or {}
+def split_booked(details, location, slots):
+    """The online guest's view of a day's ``slots``: (the slots that fit
+    outside the fully booked periods of a `closed_hours` day, the start times
+    ("HH:MM") of the others, which guest sites show as fully booked). The
+    slots themselves come from the normal hours, so the last seating counts
+    from the real closing; a booking may end exactly where a period begins."""
     requested = date.fromisoformat(details["date"])
-    near = (requested - timedelta(days=1), requested, requested + timedelta(days=1))
-    if not any((special.get(day.isoformat()) or {}).get("kind") == "closed_hours" for day in near):
-        return []
-    without = {day: entry for day, entry in special.items() if entry.get("kind") != "closed_hours"}
-    open_slots = _candidate_slots(details, {**location, "specialDays": without}, now)
-    offered = {slot["startTime"] for slot in slots}
-    return sorted({slot["startTime"] for slot in open_slots} - offered)
+    spans = booking_rules.date_spans(
+        location["businessHours"], location.get("specialDays") or {}, requested, online=True)
+    free, booked = [], set()
+    for slot in slots:
+        if any(opens <= slot["startMinute"] and slot["endMinute"] <= closes for opens, closes in spans):
+            free.append(slot)
+        else:
+            booked.add(slot["startTime"])
+    return free, sorted(booked)
 
 
 def _positive_integer(value):
@@ -1433,12 +1435,15 @@ def candidate_slots(details, location, now, *, include_started=False, keep_start
 
 
 def day_context(location_id, requested_date, now, *, include_started=False, keep_start=None,
-                keep_minutes=None):
+                keep_minutes=None, online=False):
     """Bookable slots of one location and date with each slot's tables, or
     None when the location doesn't exist. ``include_started`` also returns
     slots inside the lead time and the running ones (staff walk-ins, a
     booking keeping its own time); otherwise every slot starts at least
-    LEAD_TIME from now. ``keep_start`` - see candidate_slots. Raises
+    LEAD_TIME from now. ``keep_start`` - see candidate_slots. ``online``
+    (anything an online guest or the phone assistant books) leaves out the
+    slots in fully booked periods and lists their starts in ``closedTimes``
+    (split_booked); staff get every slot. Raises
     ValueError (date out of range), AvailabilityConflict,
     AvailabilityServiceFailure."""
     location = _read_location(location_id)
@@ -1448,7 +1453,9 @@ def day_context(location_id, requested_date, now, *, include_started=False, keep
     slots = candidate_slots({"date": requested_date}, location, now,
                             include_started=include_started, keep_start=keep_start,
                             keep_minutes=keep_minutes)
-    closed = closed_times({"date": requested_date}, location, now, slots)
+    closed = []
+    if online:
+        slots, closed = split_booked({"date": requested_date}, location, slots)
     if slots:
         slots, active_tables = _layout_slots(location_id, slots, now)
     else:

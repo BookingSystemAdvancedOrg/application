@@ -609,6 +609,8 @@ def _edit(event, ctx, item, lambda_context=None):
                 include_started=same_time or item.get("source") == "walk_in",
                 keep_start=item["startTime"] if same_time else None,
                 keep_minutes=_own_minutes(item) if same_time else None,
+                # The phone assistant moves a guest's booking: online rules.
+                online=tenant.is_system_sub(ctx.sub),
             )
         if context is None:
             raise r.NotFound

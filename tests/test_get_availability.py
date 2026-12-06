@@ -2802,6 +2802,26 @@ def test_a_fully_closed_day_by_periods_lists_every_time(app_and_tables, monkeypa
     assert body["closedTimes"] == half_hours("11:00", "21:00")
 
 
+@pytest.mark.parametrize("query", [
+    {"staff": "true"}, {"staff": "true", "partySize": "2"}, {"walkIn": "running"}])
+def test_staff_views_see_every_time_on_a_fully_booked_day(app_and_tables, monkeypatch, query):
+    body = closed_period_answer(app_and_tables, monkeypatch, special=CLOSED_17_TO_20,
+                                query={"date": "2026-09-10", **query})
+    assert [slot["startTime"] for slot in body["slots"]] == half_hours("11:00", "21:00")
+    assert "closedTimes" not in body
+    # `day` stays the public form
+    assert body["day"]["closedIntervals"] == CLOSED_17_TO_20[0]["intervals"]
+
+
+@pytest.mark.parametrize("value", ["false", "1", "TRUE", ""])
+def test_any_other_staff_value_is_refused(app_and_tables, value):
+    app, tables = app_and_tables
+    put_stage_two_records(tables)
+    response = app.handler(make_event(query={"date": "2026-09-20", "staff": value}), None)
+    assert response["statusCode"] == 400
+    assert response_body(response)["error"] == "staff must be true"
+
+
 @pytest.mark.parametrize("special", [
     [],
     [{"date": "2026-09-10", "kind": "closed"}],

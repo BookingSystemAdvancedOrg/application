@@ -148,7 +148,7 @@ def _minutes(hours):
 def _special_days(row):
     """Closed days, special hours and days without online booking from
     today (the location's date) through the next 60 days, in their public
-    form (closed periods become the remaining opening hours). A malformed
+    form (fully booked periods leave what online guests can book). A malformed
     stored value is left out rather than breaking the site."""
     try:
         days = booking_rules.validate_special_days(row.get("specialDays"))

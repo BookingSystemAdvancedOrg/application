@@ -209,3 +209,15 @@ def test_the_phone_assistant_knows_when_closed_periods_end_todays_service(period
     executor.today, executor.now_time = SUNDAY, "15:00"
     executor.location = {"businessHours": week(("11:00", "22:00")), "specialDays": [closed(SUNDAY, *periods)]}
     assert executor._service_over() is over
+
+
+def test_a_guest_changing_a_booking_sees_the_closed_times_too():
+    from shared import availability as engine
+    location = {"businessHours": week(("11:00", "23:00")), "durationMinutes": 120,
+                "timezone": __import__("zoneinfo").ZoneInfo("Europe/Stockholm"),
+                "specialDays": rules.special_days_by_date([closed(SUNDAY, ("17:00", "20:00"))])}
+    now = datetime(2026, 12, 1, 9, 0, tzinfo=timezone.utc)
+    slots = engine.candidate_slots({"date": SUNDAY.isoformat()}, location, now)
+    times = engine.closed_times({"date": SUNDAY.isoformat()}, location, now, slots)
+    assert times[0] == "15:30" and times[-1] == "19:30"
+    assert not set(times) & {slot["startTime"] for slot in slots}

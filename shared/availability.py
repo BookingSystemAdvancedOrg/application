@@ -525,6 +525,22 @@ def _candidate_slots(details, location, now, *, earliest=None, keep_start=None, 
     return slots
 
 
+def closed_times(details, location, now, slots):
+    """Start times ("HH:MM") a `closed_hours` day takes away: the times the
+    weekly hours would offer whose booking would not fit outside the closed
+    periods. Guest sites show them as closed. ``slots`` are the day's real
+    candidate slots; empty on every other day."""
+    special = location.get("specialDays") or {}
+    requested = date.fromisoformat(details["date"])
+    near = (requested - timedelta(days=1), requested, requested + timedelta(days=1))
+    if not any((special.get(day.isoformat()) or {}).get("kind") == "closed_hours" for day in near):
+        return []
+    without = {day: entry for day, entry in special.items() if entry.get("kind") != "closed_hours"}
+    open_slots = _candidate_slots(details, {**location, "specialDays": without}, now)
+    offered = {slot["startTime"] for slot in slots}
+    return sorted({slot["startTime"] for slot in open_slots} - offered)
+
+
 def _positive_integer(value):
     return int(_canonical_number(value, positive=True, integer=True))
 
@@ -1375,6 +1391,8 @@ def _public_availability(context, occupancies, *, party_size=None):
     }
     if day is not None:
         response["day"] = day
+    if context.get("closedTimes") and not online_closed:
+        response["closedTimes"] = context["closedTimes"]
     return response
 
 
@@ -1430,11 +1448,13 @@ def day_context(location_id, requested_date, now, *, include_started=False, keep
     slots = candidate_slots({"date": requested_date}, location, now,
                             include_started=include_started, keep_start=keep_start,
                             keep_minutes=keep_minutes)
+    closed = closed_times({"date": requested_date}, location, now, slots)
     if slots:
         slots, active_tables = _layout_slots(location_id, slots, now)
     else:
         active_tables = []
     return {
+        "closedTimes": closed,
         "locationId": location_id,
         "date": requested_date,
         "timezone": location["timezoneName"],

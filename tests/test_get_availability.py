@@ -2770,3 +2770,43 @@ def test_a_slot_after_a_scheduled_cutover_carries_the_pending_layouts_labels(app
     assert _names(slots["12:00"]) == {"shared-table": "1", "other-table": "2"}
     assert slots["16:00"]["layoutVersion"] == 2
     assert _names(slots["16:00"]) == {"other-table": "1", "shared-table": "2"}
+
+
+def closed_period_answer(app_and_tables, monkeypatch, *, special, query=None):
+    app, tables = app_and_tables
+    put_stage_two_records(tables, location=location_item(
+        hours=business_hours("11:00", "23:00"), specialDays=special))
+    monkeypatch.setattr(app, "_utc_now", lambda: datetime(2026, 9, 8, 6, 0, tzinfo=timezone.utc))
+    response = app.handler(make_event(query=query or {"date": "2026-09-10"}), None)
+    assert response["statusCode"] == 200
+    return response_body(response)
+
+
+CLOSED_17_TO_20 = [{"date": "2026-09-10", "kind": "closed_hours",
+                    "intervals": [{"opensAt": "17:00", "closesAt": "20:00"}]}]
+
+
+@pytest.mark.parametrize("query", [{"date": "2026-09-10"}, {"date": "2026-09-10", "partySize": "2"}])
+def test_closed_period_lists_the_times_it_takes_away(app_and_tables, monkeypatch, query):
+    # 2 hour bookings: 15:00 is the last start before the closure, 20:00 the first after.
+    body = closed_period_answer(app_and_tables, monkeypatch, special=CLOSED_17_TO_20, query=query)
+    assert body["closedTimes"] == half_hours("15:30", "19:30")
+    assert [slot["startTime"] for slot in body["slots"]] == (
+        half_hours("11:00", "15:00") + half_hours("20:00", "21:00"))
+
+
+def test_a_fully_closed_day_by_periods_lists_every_time(app_and_tables, monkeypatch):
+    body = closed_period_answer(app_and_tables, monkeypatch, special=[
+        {"date": "2026-09-10", "kind": "closed_hours", "intervals": [{"opensAt": "00:00", "closesAt": "23:59"}]}])
+    assert body["slots"] == []
+    assert body["closedTimes"] == half_hours("11:00", "21:00")
+
+
+@pytest.mark.parametrize("special", [
+    [],
+    [{"date": "2026-09-10", "kind": "closed"}],
+    [{"date": "2026-09-10", "kind": "hours", "intervals": [{"opensAt": "17:00", "closesAt": "22:00"}]}],
+    [{"date": "2026-09-20", "kind": "closed_hours", "intervals": [{"opensAt": "17:00", "closesAt": "20:00"}]}],
+])
+def test_other_days_have_no_closed_times(app_and_tables, monkeypatch, special):
+    assert "closedTimes" not in closed_period_answer(app_and_tables, monkeypatch, special=special)

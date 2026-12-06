@@ -10,7 +10,9 @@ PURPOSE:
     restaurant-defined table combinations that party may book online, and
     a day without online booking has no slots. ``day`` describes a special
     day (closed, special hours, no online booking) when the date has one, and
-    ``closedTimes`` lists the start times closed periods take away. Each slot includes the
+    ``closedTimes`` lists the start times that are fully booked online
+    (special day kind `closed_hours`); ``?staff=true`` (the admin's booking
+    flows) and the walk-in views ignore those periods. Each slot includes the
     layout version effective at that instant, including across a scheduled
     current-to-pending layout cutover. The implementation cross-references
     business hours, published layouts, and both reservation and manual Slot
@@ -66,7 +68,7 @@ from shared.availability import (  # noqa: F401 - re-exported for tests
 )
 from shared.responses import json_response
 
-_OPTIONAL_QUERY_FIELDS = frozenset({"walkIn", "partySize"})
+_OPTIONAL_QUERY_FIELDS = frozenset({"walkIn", "partySize", "staff"})
 _PARTY_SIZE = re.compile(r"[1-9][0-9]?")
 
 # Fail fast on a misconfigured function (the engine reads these per call).
@@ -182,6 +184,18 @@ def _party_size(event):
     return int(value)
 
 
+def _staff_view(event):
+    """?staff=true - the staff view: fully booked periods (special day kind
+    `closed_hours`) do not apply. Public like the rest of the route: it only
+    changes what is listed, the booking routes enforce the rule themselves."""
+    value = (event.get("queryStringParameters") or {}).get("staff")
+    if value is None:
+        return False
+    if value != "true":
+        raise ValueError("staff must be true")
+    return True
+
+
 def _request_details(event):
     details = {
         "locationId": _location_id(event),
@@ -189,6 +203,8 @@ def _request_details(event):
     }
     walk_in = _walk_in(event)
     party_size = _party_size(event)
+    if _staff_view(event):
+        details["staff"] = True
     if walk_in and party_size is not None:
         raise ValueError("walkIn and partySize can't be combined")
     if walk_in:
@@ -230,7 +246,10 @@ def _handle_availability(details):
         slots = engine.candidate_slots(details, location, now, include_started=True)
     else:
         slots = _candidate_slots(details, location, now)
-    closed = [] if details.get("walkIn") else engine.closed_times(details, location, now, slots)
+    closed = []
+    if not (details.get("walkIn") or details.get("staff")):
+        # The online view (guest sites, the phone assistant); walk-ins are staff.
+        slots, closed = engine.split_booked(details, location, slots)
     now = now.astimezone(timezone.utc)
     if slots:
         slots, active_tables = _layout_slots(

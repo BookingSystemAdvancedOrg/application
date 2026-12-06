@@ -162,7 +162,7 @@ def test_options_count_the_bookings_own_table_as_free(env):
     assert options(env, rid, "x" * 43)[0]["statusCode"] == 404
 
 
-def test_a_change_cannot_land_in_a_closed_period_and_sees_the_public_day(env):
+def test_a_change_cannot_land_in_a_booked_period_and_sees_the_public_day(env):
     rid, token = booked(env, start="12:00")
     periods = [{"opensAt": "17:00", "closesAt": "22:00"}]
     set_location(env, specialDays=[{"date": DAY, "kind": "closed_hours", "intervals": periods}])
@@ -171,6 +171,7 @@ def test_a_change_cannot_land_in_a_closed_period_and_sees_the_public_day(env):
     assert body["day"] == {"kind": "hours", "intervals": [{"opensAt": "10:00", "closesAt": "17:00"}],
                            "closedIntervals": periods}
     assert max(s["startTime"] for s in body["slots"]) == "15:00"
+    assert body["closedTimes"][0] == "15:30"
     assert pick(env, rid, token, startTime="18:00")[0]["statusCode"] == 400
 
 

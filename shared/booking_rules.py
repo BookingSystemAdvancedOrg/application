@@ -1,6 +1,6 @@
 """Per-location booking rules that sit next to the opening hours.
 
-specialDays        Closed days, closed periods within a day, special
+specialDays        Closed days, periods fully booked online, special
                    opening hours and days without online booking, each with
                    an optional public note.
 tableRules         Per table: who may book it online (party size range,
@@ -28,7 +28,8 @@ from datetime import date, timedelta
 from decimal import Decimal
 
 # `hours`: intervals are the day's opening hours; `closed_hours`: intervals are
-# the CLOSED periods, taken out of the weekday's normal hours.
+# FULLY BOOKED periods: the restaurant is open its normal hours, but online
+# guests cannot book into them (staff can; `online=True` below takes them out).
 SPECIAL_KINDS = ("closed", "closed_hours", "hours", "no_online")
 _KINDS_WITH_INTERVALS = ("closed_hours", "hours")
 MAX_SPECIAL_DAYS = 366
@@ -173,29 +174,29 @@ def special_days_by_date(days):
     return {entry["date"]: entry for entry in days or ()}
 
 
-def day_intervals(business_hours, weekday, special):
+def day_intervals(business_hours, weekday, special, online=False):
     """The opening intervals that apply on one date: a special day's hours,
-    none when closed, the weekday's hours minus the closed periods, otherwise
-    the weekday's hours (also on a day without online booking - staff still
-    book it)."""
+    none when closed, otherwise the weekday's hours (also on a day without
+    online booking - staff still book it). ``online`` (the online guest's
+    view) takes a `closed_hours` day's fully booked periods out of them."""
     if special is None:
         return business_hours[weekday]
     if special["kind"] == "closed":
         return []
     if special["kind"] == "hours":
         return special["intervals"]
-    if special["kind"] == "closed_hours":
+    if online and special["kind"] == "closed_hours":
         weekly = [_interval_span(interval) for interval in business_hours[weekday]]
         return _span_intervals(cut_spans(sorted(weekly), closed_periods(special)))
     return business_hours[weekday]
 
 
-# --- closed periods -------------------------------------------------------------
+# --- fully booked periods (`closed_hours`) --------------------------------------
 
 def closed_periods(special):
-    """The (from, to) minutes of a date that a `closed_hours` day closes
-    (none for other days). A period ending 23:59 closes the rest of the
-    evening, also the hours after midnight."""
+    """The (from, to) minutes of a date that a `closed_hours` day closes to
+    online guests (none for other days). A period ending 23:59 covers the rest
+    of the evening, also the hours after midnight."""
     if special is None or special.get("kind") != "closed_hours":
         return []
     periods = []
@@ -224,8 +225,8 @@ def cut_spans(spans, periods):
 # ("00:00" closes at midnight). It is stored exactly as written, so every
 # existing same-day interval keeps its meaning. Only the last interval of a
 # day can do this, and what runs into the next day must end before that
-# day's first opening. Special days' own intervals stay within their date; the
-# remainder of a `closed_hours` day keeps the weekday's hours past midnight.
+# day's first opening. Special days' own intervals stay within their date; a
+# `closed_hours` day keeps the weekday's hours past midnight.
 
 WEEKDAYS = ("monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday")
 DAY_END = "24:00"  # sorts after every HH:MM: the end of an interval that runs past midnight
@@ -284,17 +285,18 @@ def _span_intervals(spans):
     return [{"opensAt": _clock(opens), "closesAt": _clock(closes % 1440)} for opens, closes in spans]
 
 
-def _day_spans(business_hours, special_by_date, day):
+def _day_spans(business_hours, special_by_date, day, online=False):
     return [_interval_span(interval) for interval in day_intervals(
-        business_hours, WEEKDAYS[day.weekday()], special_by_date.get(day.isoformat()))]
+        business_hours, WEEKDAYS[day.weekday()], special_by_date.get(day.isoformat()), online)]
 
 
-def own_spans(business_hours, special_by_date, day):
+def own_spans(business_hours, special_by_date, day, online=False):
     """The opening spans that START on ``day`` as (opens, closes) minutes
-    from its midnight (closes above 1440 past midnight). Closed periods of
-    the next date end the evening where they begin."""
-    spans = _day_spans(business_hours, special_by_date, day)
-    if not any(closes > 1440 for _, closes in spans):
+    from its midnight (closes above 1440 past midnight). ``online``: without
+    the fully booked periods; those of the next date end the evening where
+    they begin."""
+    spans = _day_spans(business_hours, special_by_date, day, online)
+    if not online or not any(closes > 1440 for _, closes in spans):
         return spans
     following = closed_periods(special_by_date.get((day + timedelta(days=1)).isoformat()))
     # What would reopen after such a period belongs to the next date.
@@ -302,24 +304,25 @@ def own_spans(business_hours, special_by_date, day):
             if piece[0] < 1440]
 
 
-def date_spans(business_hours, special_by_date, day):
+def date_spans(business_hours, special_by_date, day, online=False):
     """The opening spans that cover ``day`` (a date) as (opens, closes)
     minutes from its midnight, sorted: the previous date's hours that run
     past midnight (opens below 0) and this date's own (closes above 1440
     when they run past midnight). ``special_by_date`` is {iso date: special
     day}. This date's own hours win: the previous evening ends at this
     date's first opening at the latest (a special day's hours may start
-    before the weekly evening would have closed). This date's closed periods
-    also apply to the previous evening's hours after midnight."""
-    own = own_spans(business_hours, special_by_date, day)
+    before the weekly evening would have closed). ``online``: without the
+    fully booked periods; this date's also apply to the previous evening's
+    hours after midnight."""
+    own = own_spans(business_hours, special_by_date, day, online)
     first = min((opens for opens, _ in own), default=1440)
     previous = []
-    for opens, closes in _day_spans(business_hours, special_by_date, day - timedelta(days=1)):
+    for opens, closes in _day_spans(business_hours, special_by_date, day - timedelta(days=1), online):
         closes = min(closes - 1440, first)
         if closes > 0:
             previous.append((opens - 1440, closes))
-    spans = [piece for piece in cut_spans(previous, closed_periods(special_by_date.get(day.isoformat())))
-             if piece[1] > 0]
+    periods = closed_periods(special_by_date.get(day.isoformat())) if online else []
+    spans = [piece for piece in cut_spans(previous, periods) if piece[1] > 0]
     merged = []
     for opens, closes in sorted(spans + own):
         if merged and merged[-1][0] < 0 and merged[-1][1] == opens:
@@ -342,19 +345,19 @@ def date_intervals(business_hours, special_by_date, day):
     return out
 
 
-def own_intervals(business_hours, special_by_date, day):
+def own_intervals(business_hours, special_by_date, day, online=False):
     """``own_spans`` as HH:MM intervals (a closing after midnight reads as in
     the weekly hours)."""
-    return _span_intervals(sorted(own_spans(business_hours, special_by_date, day)))
+    return _span_intervals(sorted(own_spans(business_hours, special_by_date, day, online)))
 
 
 def day_status(special, business_hours=None, special_by_date=None):
     """What guests and clients are told about a special day (None on a normal
     day). A `closed_hours` day is told in the kinds every guest site knows:
-    `hours` with the remaining opening intervals, or `closed` when nothing
-    remains, both with the closed periods as ``closedIntervals``. It needs
-    the weekly ``business_hours`` (and the other special days, whose closed
-    periods may end its evening)."""
+    `hours` with the intervals online guests can book, or `closed` when
+    nothing remains, both with the fully booked periods as
+    ``closedIntervals``. It needs the weekly ``business_hours`` (and the other
+    special days, whose booked periods may end its evening)."""
     if special is None:
         return None
     kind, intervals = special["kind"], None
@@ -364,7 +367,8 @@ def day_status(special, business_hours=None, special_by_date=None):
         day = date.fromisoformat(special["date"])
         weekday = WEEKDAYS[day.weekday()]
         hours = {weekday: (business_hours or {}).get(weekday) or []}
-        intervals = own_intervals(hours, {**(special_by_date or {}), special["date"]: special}, day)
+        intervals = own_intervals(hours, {**(special_by_date or {}), special["date"]: special}, day,
+                                  online=True)
         kind = "hours" if intervals else "closed"
     status = {"kind": kind}
     if intervals:
@@ -389,7 +393,7 @@ def public_special_days(days, today, business_hours=None, *, ahead=PUBLIC_SPECIA
             try:
                 status = day_status(entry, business_hours, by_date)
             except (AttributeError, KeyError, TypeError, ValueError):
-                # only closed_hours reads the weekly hours; never show a closed period as open
+                # only closed_hours reads the weekly hours; never show a booked period as free
                 status = day_status({**entry, "kind": "closed"})
                 status["closedIntervals"] = [dict(interval) for interval in entry["intervals"]]
             upcoming.append({"date": entry["date"], **status})

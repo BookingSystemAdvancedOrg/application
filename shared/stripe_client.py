@@ -28,7 +28,7 @@ import urllib.request
 import boto3
 from botocore.exceptions import BotoCoreError, ClientError
 
-from shared import stripe_mode
+from shared import stripe_mode, super_context
 
 _API = "https://api.stripe.com"
 _TIMEOUT = 20
@@ -56,6 +56,7 @@ def reset_cache():
 
 
 def _api_key():
+    super_context.refuse_money("Stripe")
     if _key_cache["key"] is None:
         arn = os.environ.get("STRIPE_SECRET_ARN")
         if not arn:
@@ -112,6 +113,7 @@ def _scalar(value):
 def request(method, path, params=None, *, account=None, idempotency_key=None, timeout=None):
     """One Stripe call. Returns the decoded JSON object. `timeout`: seconds
     (default 20) for a caller short of time."""
+    super_context.refuse_money("Stripe")
     headers = {
         "Authorization": f"Bearer {_api_key()}",
         "Stripe-Version": os.environ.get("STRIPE_API_VERSION", ""),

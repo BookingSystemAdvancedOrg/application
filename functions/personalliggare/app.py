@@ -46,6 +46,7 @@ from botocore.exceptions import BotoCoreError, ClientError
 
 from shared import dynamo, events, http, tenant
 from shared.features import personalliggare as pl
+from shared import super_access
 
 logger = logging.getLogger()
 logger.setLevel(logging.INFO)
@@ -634,6 +635,7 @@ ROUTES = {
 _NO_FEATURE_GATE = {"GET /locations/{locationId}/personalliggare/export"}
 
 
+@super_access.guard
 def handler(event, context=None):
     if isinstance(event, dict) and "requestContext" not in event:
         if "hook" in event:

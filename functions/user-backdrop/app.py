@@ -78,6 +78,7 @@ from PIL import Image, ImageOps, UnidentifiedImageError
 
 from shared import http, tenant
 from shared.dynamo import table
+from shared import super_access
 
 logger = logging.getLogger()
 logger.setLevel(logging.INFO)
@@ -518,6 +519,7 @@ ROUTES = {
 }
 
 
+@super_access.guard
 def handler(event, context=None):
     method, path = http.route(event)
     fn = ROUTES.get(f"{method} {path}")

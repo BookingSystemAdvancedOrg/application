@@ -212,8 +212,11 @@ the gate is lifted so the restaurant's own staff can book in admin
 
 **Request:** `GET /locations/{locationId}/availability?date=YYYY-MM-DD`.
 `locationId` must be nonblank, at most 128 characters, and may not contain
-`#`. `date` is the only accepted query parameter and must be a real calendar
-date in canonical form. Past dates return `400`. Bookable dates run from the
+`#`. `date` is required and must be a real calendar date in canonical form;
+optional are `partySize`, `walkIn` and `staff=true` (the staff view: fully
+booked periods, special day kind `closed_hours`, do not apply; the default
+online view leaves those slots out and lists them in `closedTimes`;
+docs/openapi.yaml). Past dates return `400`. Bookable dates run from the
 location's local today through today + 21 days (whole days: every slot of the
 last date is returned). For today, only slots starting at least 30 minutes
 from now are returned. A later date returns `400` with

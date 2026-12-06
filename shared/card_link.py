@@ -50,6 +50,7 @@ from datetime import timedelta
 from shared import dynamo, guarantee, link_sms, messages, payment_methods, short_link, site, sms
 from shared import reservations as r
 from shared import stripe_client as stripe
+from shared import super_context
 
 logger = logging.getLogger(__name__)
 
@@ -101,6 +102,8 @@ def _state_blocked(item, location, now):
 
 def blocked(item, location, now):
     """Why no card link can be sent now, or None."""
+    if super_context.active() is not None:
+        return "super_user"                    # a card page is Stripe: not in a super request
     reason = _state_blocked(item, location, now)
     if reason:
         return reason

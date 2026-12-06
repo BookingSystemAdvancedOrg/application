@@ -29,7 +29,7 @@ from botocore import UNSIGNED
 from botocore.config import Config
 from botocore.exceptions import BotoCoreError, ClientError
 
-from shared import http
+from shared import http, super_access
 
 _MAX_TOKEN_LENGTH = 8192
 _client = None
@@ -83,6 +83,8 @@ def _from_tenant_pool(token: str) -> bool:
         return False
     region = pool_id.split("_", 1)[0]
     issuer = f"https://cognito-idp.{region}.amazonaws.com/{pool_id}"
+    if super_access.is_super(claims):
+        return False                     # no session check on public routes: not staff
     return (
         claims.get("iss") == issuer
         and claims.get("token_use") == "access"

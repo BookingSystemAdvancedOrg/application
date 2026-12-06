@@ -86,6 +86,7 @@ EXPECTED_OPERATIONS = {
     "/tenant/dpa/accept": frozenset({"post"}),
     "/tenant/terms/accept": frozenset({"post"}),
     "/tenant/billing": frozenset({"get"}),
+    "/tenant/booqy-access": frozenset({"get"}),
     "/tenant/billing/card-session": frozenset({"post"}),
     "/site-config": frozenset({"get"}),
     "/translate": frozenset({"post"}),
@@ -768,6 +769,16 @@ def test_get_availability_contract_matches_handler(openapi_document):
             ),
             "schema": {"type": "integer", "minimum": 1, "maximum": 50},
         },
+        {
+            "name": "staff",
+            "in": "query",
+            "required": False,
+            "description": (
+                "Staff view - fully booked periods (special day kind `closed_hours`) do not apply. "
+                "Any other value is a 400."
+            ),
+            "schema": {"type": "string", "enum": ["true"]},
+        },
     ]
     assert "at least 30 minutes after the request time" in description
     assert set(operation["responses"]) == {
@@ -803,7 +814,7 @@ def test_get_availability_contract_matches_handler(openapi_document):
     slot = document["components"]["schemas"]["AvailabilitySlot"]
     table = document["components"]["schemas"]["AvailabilityTable"]
     # Everything is always present except `day` (only on a special day),
-    # `closedTimes` (only when closed periods take times away) and
+    # `closedTimes` (only when fully booked periods take times away) and
     # a slot's `options` / `unavailable` (only in the partySize guest view);
     # a table's `label` is additive (older responses lack it).
     for schema, optional in ((availability, {"day", "closedTimes"}), (slot, {"options", "unavailable"}), (table, {"label"})):

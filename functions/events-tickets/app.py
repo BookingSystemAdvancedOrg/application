@@ -95,6 +95,7 @@ from shared import payment_methods as pm
 from shared import stripe_client as stripe
 from shared.features import events_tickets as et
 from shared.features.events_tickets import media, passes, qr, series
+from shared import super_access
 
 logger = logging.getLogger()
 logger.setLevel(logging.INFO)
@@ -358,6 +359,10 @@ def create_event(event, ctx):
         raise et.EventsError(400, "invalid_window", "occurrences")
     fields = _event_fields(body, at=at, first_start=et.parse_iso(min(o["startAt"] for o in occs)))
     fields.update(media.clean_image(body, ctx.tenant_id, ctx.location_id) or {})
+    if ctx.super:                       # resale and refund terms are the restaurant's
+        if fields["settings"].get("resaleAllowed"):
+            super_access.refuse("ticket resale")
+        fields["settings"] = super_access.keep_hidden({}, fields["settings"])
     if fields["series"] and len(occs) != 1:
         raise et.EventsError(400, "invalid_series", "series")
     raw_types = body.get("ticketTypes") or []
@@ -387,7 +392,7 @@ def create_event(event, ctx):
 def get_event(event, ctx):
     ev = _event_or_404(ctx, event)
     occs, types = et.event_parts(ctx.tenant_id, ev["eventId"])
-    view = et.event_view(ev, occs, types, money=ctx.is_owner)
+    view = et.event_view(ev, occs, types, money=ctx.sees_money)
     if (ev.get("settings") or {}).get("resaleAllowed"):
         # tickets other guests have put up for sale (the admin "view of resales"): one query for the event,
         # only occurrences that can still sell (a done or cancelled one has no live listing to count)
@@ -408,6 +413,11 @@ def update_event(event, ctx):
     occs, types = et.event_parts(ctx.tenant_id, ev["eventId"])
     first = et.parse_iso(occs[0]["startAt"]) if occs else et.now()
     fields = _event_fields(body, at=et.now(), first_start=first)
+    if ctx.super:
+        stored = et.plain(ev.get("settings") or {})
+        if bool(fields["settings"].get("resaleAllowed")) != bool(stored.get("resaleAllowed")):
+            super_access.refuse("ticket resale")
+        fields["settings"] = super_access.keep_hidden(stored, fields["settings"])
     image = media.clean_image(body, ctx.tenant_id, ctx.location_id)  # PUT: no imageKey removes the image
     if ev["status"] != "draft" and fields["series"] != ev.get("series"):
         raise et.EventsError(400, "invalid_series", "series")  # a published series is edited per occurrence
@@ -2527,6 +2537,7 @@ TWIN_ROUTES = frozenset({
 })
 
 
+@super_access.guard
 @console_invoke.dev_twin_entry(routes=TWIN_ROUTES)
 def handler(event, context=None):
     if isinstance(event, dict) and "requestContext" not in event:

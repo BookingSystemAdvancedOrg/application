@@ -57,6 +57,7 @@ from botocore.exceptions import BotoCoreError, ClientError
 
 from shared import http, request_guard, tenant
 from shared.dynamo import table
+from shared import super_access
 
 logger = logging.getLogger()
 logger.setLevel(logging.INFO)
@@ -340,6 +341,7 @@ ROUTES = {
 }
 
 
+@super_access.guard
 def handler(event, context=None):
     method, path = http.route(event)
     fn = ROUTES.get(f"{method} {path}")

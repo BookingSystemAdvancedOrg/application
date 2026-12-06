@@ -1248,7 +1248,7 @@ def test_notify_flag_alone_is_not_an_edit(env):
 def staff_view(env, day=DAY, location=LOC_A):
     response = env["m"]["avail"].handler(
         {"requestContext": {"http": {"method": "GET"}}, "pathParameters": {"locationId": location},
-         "queryStringParameters": {"date": day}}, None)
+         "queryStringParameters": {"date": day, "staff": "true"}}, None)
     assert response["statusCode"] == 200, response
     return body_of(response)
 
@@ -1287,24 +1287,59 @@ def test_a_day_without_online_booking_is_still_bookable_by_staff(env):
     assert staff_booking(env)["statusCode"] == 201
 
 
-def test_closed_periods_leave_every_other_time_bookable(env):
-    # The owner's case: closed 17:00-22:00 means every time before it, none inside it.
-    periods = [{"opensAt": "17:00", "closesAt": "22:00"}]
+def test_a_fully_booked_period_binds_online_guests_only(env):
+    periods = [{"opensAt": "17:00", "closesAt": "20:00"}]
     set_location(env, specialDays=[{"date": DAY, "kind": "closed_hours", "intervals": periods,
-                                    "note": "Privatfest"}])
-    expected_day = {"kind": "hours", "intervals": [{"opensAt": "10:00", "closesAt": "17:00"}],
-                    "closedIntervals": periods, "note": "Privatfest"}
-    for view in (staff_view(env), guest_view(env, 2)):
-        starts = [s["startTime"] for s in view["slots"]]
-        # last seating (two hours) counts from the start of the closed period
-        assert starts[0] == "10:00" and starts[-1] == "15:00"
-        assert view["day"] == expected_day
-    for start in ("15:30", "17:00", "20:00"):
+                                    "note": "After work"}])
+    expected_day = {"kind": "hours", "note": "After work", "closedIntervals": periods,
+                    "intervals": [{"opensAt": "10:00", "closesAt": "17:00"}, {"opensAt": "20:00", "closesAt": "22:00"}]}
+    guest, staff = guest_view(env, 2), staff_view(env)
+    assert guest["day"] == staff["day"] == expected_day
+    online = [s["startTime"] for s in guest["slots"]]
+    assert "15:00" in online and "20:00" in online and not [s for s in online if "15:00" < s < "20:00"]
+    assert guest["closedTimes"][0] == "15:30" and guest["closedTimes"][-1] == "19:30"
+    assert {"15:30", "18:00", "19:30"} <= {s["startTime"] for s in staff["slots"]} and "closedTimes" not in staff
+    for start in ("15:30", "18:00", "19:30"):
         assert guest_booking(env, start=start)["statusCode"] == 400
-        assert staff_booking(env, startTime=start)["statusCode"] == 400
-    rid = body_of(guest_booking(env, start="15:00"))["reservationId"]
-    assert edit(env, rid, {"startTime": "18:00"})["statusCode"] == 400
+    assert env["m"]["create"].handler(event(
+        "POST", "/locations/{locationId}/holds",
+        body={"date": DAY, "startTime": "18:00", "tableIds": ["table-b"], "partySize": 3}), None)["statusCode"] == 400
+    # The group itself: the restaurant enters it the normal way, and may move bookings in.
+    assert staff_booking(env)["statusCode"] == 201
+    rid = body_of(guest_booking(env, start="15:00", tables=("table-c",), party=4))["reservationId"]
+    assert edit(env, rid, {"startTime": "18:00"})["statusCode"] == 200
+    assert stored_item(env, rid)["startTime"] == "18:00"
+
+
+def test_the_phone_assistant_is_bound_like_an_online_guest(env):
+    agent = f"agent:{LOC_A}"
+    env["res"].Table(USER_TABLE_DEFAULT).put_item(Item={
+        "PK": f"USER#{agent}", "SK": "PROFILE", "tenantId": TENANT_A, "role": "staff", "locationId": LOC_A,
+        "status": "system"})
+    set_location(env, specialDays=[{"date": DAY, "kind": "closed_hours",
+                                    "intervals": [{"opensAt": "17:00", "closesAt": "20:00"}]}])
+
+    def call(function, method, path, body, reservation=None):
+        e = event(method, path, reservation=reservation, body=body)
+        with_tenant_claims(e, TENANT_A, "staff_user", agent)
+        return env["m"][function].handler(e, None)
+
+    def book(start):
+        return call("create", "POST", "/locations/{locationId}/reservations/manual", {
+            "date": DAY, "startTime": start, "tableIds": ["table-b"], "partySize": 2, "name": "Telefon",
+            "source": "phone"})
+
+    def move(rid, start):
+        return call("staff", "PATCH", "/locations/{locationId}/reservations/{reservationId}",
+                    {"date": DAY, "startTime": start}, reservation=rid)
+
+    assert book("18:00")["statusCode"] == 400
+    booked = book("15:00")
+    assert booked["statusCode"] == 201, booked
+    rid = body_of(booked)["reservationId"]
+    assert move(rid, "18:00")["statusCode"] == 400
     assert stored_item(env, rid)["startTime"] == "15:00"
+    assert move(rid, "20:00")["statusCode"] == 200
 
 
 def test_a_closed_period_in_the_middle_of_the_day(env):
@@ -1312,6 +1347,7 @@ def test_a_closed_period_in_the_middle_of_the_day(env):
                                     "intervals": [{"opensAt": "13:00", "closesAt": "17:00"}]}])
     starts = [s["startTime"] for s in guest_view(env, 2)["slots"]]
     assert "11:00" in starts and "11:30" not in starts and "16:30" not in starts and "17:00" in starts
+    assert "13:00" in [s["startTime"] for s in staff_view(env)["slots"]]
     assert starts[-1] == "20:00"
 
 

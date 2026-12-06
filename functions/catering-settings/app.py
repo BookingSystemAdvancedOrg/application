@@ -55,6 +55,7 @@ from botocore.exceptions import BotoCoreError, ClientError
 from shared import catering as c
 from shared import console_invoke, dynamo, geo, http, tenant
 from shared.reservations import normalize_phone
+from shared import super_access
 
 _PATH = "/locations/{locationId}/catering/settings"
 _MENU = "/locations/{locationId}/catering/menu"
@@ -75,6 +76,10 @@ def _put(event):
     location_id = http.path_id(event, "locationId")
     ctx = tenant.for_jwt(event, location_id=location_id, feature="catering", owner_only=True)
     data = http.body(event)
+    if ctx.super:       # money and delivery pricing stay exactly as stored
+        data = {k: v for k, v in data.items()
+                if not (super_access.is_money_key(k)
+                        or k in ("deliveryBands", "terms", "allowSimpleAcceptance", "defaultServiceIncluded"))}
     current = ctx.location.get("cateringSettings")
     merged = {**(current if isinstance(current, dict) else {}), **data}
     settings = c.validate_settings(merged, phone_normalizer=normalize_phone)
@@ -188,6 +193,7 @@ TWIN_ROUTES = frozenset({
 })
 
 
+@super_access.guard
 @console_invoke.dev_twin_entry(routes=TWIN_ROUTES)
 def handler(event, context):
     method, path = http.route(event)

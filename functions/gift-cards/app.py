@@ -52,6 +52,7 @@ from shared import bot_check, console_invoke, dynamo, events, http, orders, requ
 from shared import payment_methods as pm
 from shared import stripe_client as stripe
 from shared.features import gift_cards as gc
+from shared import super_access
 
 logger = logging.getLogger()
 logger.setLevel(logging.INFO)
@@ -908,6 +909,7 @@ TWIN_ROUTES = frozenset({
 })
 
 
+@super_access.guard
 @console_invoke.dev_twin_entry(routes=TWIN_ROUTES)
 def handler(event, context=None):
     if isinstance(event, dict) and "requestContext" not in event:

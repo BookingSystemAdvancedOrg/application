@@ -61,6 +61,7 @@ from botocore.exceptions import BotoCoreError, ClientError
 
 from shared import availability, departure, dynamo, http, menu, reservations, tenant
 from shared import table_orders as t
+from shared import super_access
 
 logger = logging.getLogger()
 logger.setLevel(logging.INFO)
@@ -911,6 +912,7 @@ def _item_route(event, method, location_id, ctx):
     raise t.TabError("not_found")
 
 
+@super_access.guard
 def handler(event, context):
     method, path = http.route(event)
     try:

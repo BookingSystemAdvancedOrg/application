@@ -1,6 +1,6 @@
-"""Special day kind `closed_hours`: the weekday's hours minus closed periods
-(shared/booking_rules.py), its public form and the consumers that read it.
-End-to-end booking behaviour is in test_reservations.py."""
+"""Special day kind `closed_hours`: periods that are fully booked online
+(shared/booking_rules.py), their public form and the consumers that ignore or
+tell them. End-to-end booking behaviour is in test_reservations.py."""
 
 from datetime import date, datetime, timezone
 
@@ -31,7 +31,8 @@ def closed(day, *periods, **extra):
 
 
 def spans(hours, day, *special):
-    return rules.date_spans(hours, rules.special_days_by_date(special), day)
+    """The online guest's view."""
+    return rules.date_spans(hours, rules.special_days_by_date(special), day, online=True)
 
 
 def test_closed_periods_are_validated_like_opening_hours():
@@ -65,6 +66,15 @@ def test_invalid_closed_periods_are_refused(periods, message):
 def test_closed_periods_are_taken_out_of_the_weekday_hours(hours, periods, expected):
     # Saturday night is closed, so only Sunday's own hours remain
     assert spans(week(hours, saturday=[]), SUNDAY, closed(SUNDAY, *periods)) == expected
+
+
+@pytest.mark.parametrize("hours", [("11:00", "22:00"), ("18:00", "02:00")])
+def test_staff_see_the_normal_hours_on_a_day_with_booked_periods(hours):
+    weekly, entry = week(hours), closed(SUNDAY, ("00:00", "23:59"))
+    for day in (SATURDAY, SUNDAY, MONDAY):
+        assert rules.date_spans(weekly, rules.special_days_by_date([entry]), day) == rules.date_spans(weekly, {}, day)
+    assert rules.day_intervals(weekly, "sunday", entry) == weekly["sunday"]
+    assert rules.day_intervals(weekly, "sunday", entry, online=True) == []
 
 
 def test_closed_periods_cut_the_previous_evenings_hours_after_midnight():
@@ -104,62 +114,52 @@ def test_a_weekday_that_is_closed_anyway_is_published_closed():
         "kind": "closed", "closedIntervals": entry["intervals"]}
 
 
-def test_ordering_follows_the_closed_periods():
+def test_ordering_ignores_the_booked_periods():
     location = {"businessHours": week(("11:00", "22:00")), "timezone": "Europe/Stockholm",
                 "specialDays": [closed(SUNDAY, ("17:00", "22:00"))]}
     local = datetime(2026, 12, 6, 12, 0, tzinfo=timezone.utc)
-    assert orders._spans_today(location, local) == [(660, 1020)]
+    assert orders._spans_today(location, local) == [(660, 1320)]
 
 
-def test_insights_open_minutes_follow_the_closed_periods():
+def test_insights_open_minutes_ignore_the_booked_periods():
     location = {"businessHours": week(("18:00", "02:00")),
                 "specialDays": [closed(SUNDAY, ("00:00", "01:00"), ("20:00", "23:59"))]}
-    assert ins.open_intervals(location, SUNDAY.isoformat()) == [(60, 120), (1080, 1200)]
-    # closed until midnight and after: Sunday evening leaves nothing behind on Monday
-    assert ins.open_intervals(location, MONDAY.isoformat()) == [(1080, 1440)]
+    for day in (SUNDAY, MONDAY):
+        assert ins.open_intervals(location, day.isoformat()) == [(0, 120), (1080, 1440)]
 
 
-def test_google_gets_the_remaining_hours():
-    location = {"businessHours": week(("11:00", "22:00")), "specialDays": [
-        closed(SUNDAY, ("17:00", "22:00"), note="Privatfest"), closed(MONDAY, ("00:00", "23:59"))]}
-    special = gbp.map_hours(location, SATURDAY)["specialHours"]["specialHourPeriods"]
-    assert [(p["startDate"]["day"], p["closed"], p.get("openTime"), p.get("closeTime")) for p in special] == [
-        (6, False, {"hours": 11}, {"hours": 17}), (7, True, None, None)]
+@pytest.mark.parametrize("weekly, periods", [
+    (("11:00", "22:00"), [("17:00", "22:00")]),
+    (("11:00", "22:00"), [("00:00", "23:59")]),
+    (("18:00", "02:00"), [("00:00", "17:00")]),
+])
+def test_google_never_hears_of_booked_periods(weekly, periods):
+    plain = {"businessHours": week(weekly), "specialDays": [{"date": SATURDAY.isoformat(), "kind": "no_online"}]}
+    booked = {**plain, "specialDays": plain["specialDays"] + [closed(SUNDAY, *periods, note="Privatfest")]}
+    assert gbp.map_hours(booked, SATURDAY) == gbp.map_hours(plain, SATURDAY)
+    assert gbp.map_hours(booked, SATURDAY)["specialHours"]["specialHourPeriods"] == []
 
 
-def test_google_also_gets_the_evening_the_next_dates_closure_ends_early():
-    location = {"businessHours": week(("18:00", "02:00")), "specialDays": [closed(SUNDAY, ("00:00", "17:00"))]}
-    special = gbp.map_hours(location, SATURDAY)["specialHours"]["specialHourPeriods"]
-    assert [(p["startDate"]["day"], p["openTime"], p["closeTime"]) for p in special] == [
-        (5, {"hours": 18}, {"hours": 0}), (6, {"hours": 18}, {"hours": 2})]
-
-
-def test_the_phone_assistant_hears_the_closed_periods():
-    entry = closed(SUNDAY, ("17:00", "22:00"))
+@pytest.mark.parametrize("periods, told", [
+    ([("17:00", "22:00")], "fully booked part of the day"),
+    ([("00:00", "23:59")], "fully booked"),
+])
+def test_the_phone_assistant_hears_fully_booked_not_closed(periods, told):
+    entry = closed(SUNDAY, *periods)
     public = rules.public_special_days([entry], SUNDAY, week(("11:00", "22:00")))[0]
     assert phone._special_day(public) == {
-        "date": "2026-12-06", "weekday": "Sunday", "kind": "closed part of the day",
-        "closedBetween": [{"from": "17:00", "to": "22:00"}],
-        "hours": [{"open": "11:00", "close": "17:00"}]}
+        "date": "2026-12-06", "weekday": "Sunday", "kind": told,
+        "fullyBookedBetween": [{"from": periods[0][0], "to": periods[0][1]}]}
 
 
-@pytest.mark.parametrize("weekly, periods, refused", [
-    (("11:00", "22:00"), [("00:00", "23:59")], True),
-    (("11:00", "22:00"), [("11:00", "22:00")], True),
-    (("11:00", "22:00"), [("17:00", "22:00")], False),
-    (("18:00", "02:00"), [("17:00", "23:59")], True),
-])
-def test_catering_refuses_a_date_the_closed_periods_leave_nothing_of(weekly, periods, refused):
-    location = {"businessHours": week(weekly), "timezone": "Europe/Stockholm",
+@pytest.mark.parametrize("periods", [[("00:00", "23:59")], [("11:00", "22:00")]])
+def test_catering_ignores_booked_periods(periods):
+    location = {"businessHours": week(("11:00", "22:00")), "timezone": "Europe/Stockholm",
                 "specialDays": [closed(SUNDAY, *periods)]}
-    assert catering.closed_day(location, SUNDAY.isoformat()) is refused
+    assert catering.closed_day(location, SUNDAY.isoformat()) is False
     settings = catering.validate_settings({"advanceDays": 1})
     now = datetime(2026, 12, 1, 12, 0, tzinfo=timezone.utc)
-    if refused:
-        with pytest.raises(catering.Unavailable, match="catering_closed_day"):
-            catering.check_date(settings, location, SUNDAY.isoformat(), now, 20)
-    else:
-        assert catering.check_date(settings, location, SUNDAY.isoformat(), now, 20) == SUNDAY
+    assert catering.check_date(settings, location, SUNDAY.isoformat(), now, 20) == SUNDAY
 
 
 @pytest.mark.parametrize("odd", [{"opensAt": "11:00"}, "11:00-22:00", {"opensAt": None, "closesAt": "22:00"}])
@@ -171,53 +171,40 @@ def test_odd_weekly_hours_never_hide_the_other_special_days(odd):
     assert rules.public_special_days([entry, other], SUNDAY, hours) == [
         {"date": SUNDAY.isoformat(), "kind": "closed", "closedIntervals": entry["intervals"], "note": "Privatfest"},
         {"date": MONDAY.isoformat(), "kind": "closed"}]
-    assert catering.closed_day({"businessHours": hours, "specialDays": [entry]}, SUNDAY.isoformat())
 
 
-def _google(location, today=SATURDAY):
-    """The special periods as the real client sends them."""
-    special = real.special_periods(gbp.map_hours(location, today)["specialHours"])
-    return [(p["startDate"]["day"], p["endDate"]["day"], p.get("openTime"), p.get("closeTime")) for p in special]
-
-
-def test_google_ends_an_overnight_remainder_on_the_next_date():
-    location = {"businessHours": week(("18:00", "02:00")),
-                "specialDays": [closed(SUNDAY, ("19:00", "20:00"))]}
-    assert _google(location) == [(6, 6, {"hours": 18}, {"hours": 19}), (6, 7, {"hours": 20}, {"hours": 2})]
-
-
-@pytest.mark.parametrize("first_closed, end", [("00:00", {"hours": 0}), ("01:00", {"hours": 1})])
-def test_google_cuts_the_evening_of_a_no_online_date_too(first_closed, end):
-    location = {"businessHours": week(("18:00", "02:00")), "specialDays": [
-        {"date": SATURDAY.isoformat(), "kind": "no_online"}, closed(SUNDAY, (first_closed, "17:00"))]}
-    assert _google(location)[0] == (5, 6, {"hours": 18}, end)
-
-
-def test_google_still_sends_nothing_for_an_uncut_no_online_date():
-    location = {"businessHours": week(("18:00", "02:00")), "specialDays": [
-        {"date": SATURDAY.isoformat(), "kind": "no_online"}, closed(SUNDAY, ("19:00", "20:00"))]}
-    assert [p[0] for p in _google(location)] == [6, 6]
-
-
-@pytest.mark.parametrize("periods, over", [
-    ([("11:00", "22:00")], True),
-    ([("14:00", "23:59")], True),
-    ([("12:00", "13:00")], False),
-])
-def test_the_phone_assistant_knows_when_closed_periods_end_todays_service(periods, over):
-    executor = phone.Executor.__new__(phone.Executor)
-    executor.today, executor.now_time = SUNDAY, "15:00"
-    executor.location = {"businessHours": week(("11:00", "22:00")), "specialDays": [closed(SUNDAY, *periods)]}
-    assert executor._service_over() is over
-
-
-def test_a_guest_changing_a_booking_sees_the_closed_times_too():
+def _online(location, day=SUNDAY):
     from shared import availability as engine
-    location = {"businessHours": week(("11:00", "23:00")), "durationMinutes": 120,
-                "timezone": __import__("zoneinfo").ZoneInfo("Europe/Stockholm"),
-                "specialDays": rules.special_days_by_date([closed(SUNDAY, ("17:00", "20:00"))])}
     now = datetime(2026, 12, 1, 9, 0, tzinfo=timezone.utc)
-    slots = engine.candidate_slots({"date": SUNDAY.isoformat()}, location, now)
-    times = engine.closed_times({"date": SUNDAY.isoformat()}, location, now, slots)
-    assert times[0] == "15:30" and times[-1] == "19:30"
-    assert not set(times) & {slot["startTime"] for slot in slots}
+    slots = engine.candidate_slots({"date": day.isoformat()}, location, now)
+    free, booked = engine.split_booked({"date": day.isoformat()}, location, slots)
+    assert sorted(slot["startTime"] for slot in free + [s for s in slots if s["startTime"] in booked]) == [
+        slot["startTime"] for slot in slots]
+    return [slot["startTime"] for slot in free], booked
+
+
+def _location(minutes, *periods, **time_rules):
+    from zoneinfo import ZoneInfo
+    return {"businessHours": week(("11:00", "23:00")), "durationMinutes": minutes,
+            "bookingTimeRules": rules.validate_booking_time_rules(
+                {"defaultMinutes": minutes, "extension": {"allowed": False, "maxMinutes": 0},
+                 **time_rules}) if time_rules else None, "timezone": ZoneInfo("Europe/Stockholm"),
+            "specialDays": rules.special_days_by_date([closed(SUNDAY, *periods)])}
+
+
+def test_the_owners_after_work_group():
+    # 2 hour bookings, booked 17:00-20:00: 15:00 is the last start before, 20:00 the first after.
+    free, booked = _online(_location(120, ("17:00", "20:00")))
+    assert booked == ["15:30", "16:00", "16:30", "17:00", "17:30", "18:00", "18:30", "19:00", "19:30"]
+    assert "15:00" in free and "20:00" in free and free[-1] == "21:00"
+
+
+def test_a_shorter_table_fits_closer_to_the_booked_period():
+    free, booked = _online(_location(90, ("17:00", "20:00")))
+    assert "15:30" in free and booked[0] == "16:00" and booked[-1] == "19:30"
+
+
+def test_the_last_seating_counts_from_the_real_closing_only():
+    # No start later than 3 h before closing (23:00); the booked period is no closing.
+    free, booked = _online(_location(120, ("17:00", "20:00"), lastSeatingMinutes=180))
+    assert "15:00" in free and free[-1] == "20:00" and booked[0] == "15:30"

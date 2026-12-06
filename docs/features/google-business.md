@@ -15,12 +15,9 @@ ADR: `infrastructure/docs/adr/ADR-D-google-business-profile.md`. Contract: CONTR
 ## Rules that matter
 
 - **One way, Booqy is the source.** `businessHours` -> `regularHours`;
-  special day `closed` -> closed, `hours` -> its periods, `closed_hours` ->
-  what remains of the weekday's hours (closed when nothing does; also a
-  normal or `no_online` previous date when its hours past midnight are cut),
-  `no_online` and notes are never sent. A piece that reopens after an
-  early-morning closed period (open again 01:00-02:00 after 00:30-01:00
-  closed) is not sent for either date: Google shows less open, never more.
+  special day `closed` -> closed, `hours` -> its periods; `closed_hours`
+  (fully booked online, the restaurant is open), `no_online` and notes are
+  never sent.
   The real client moves `endDate` to the next day for a period that closes
   after midnight; only today .. +12 months. Google is called only when
   the sha256 of the mapped payload differs from `lastSyncHash`. Edits made

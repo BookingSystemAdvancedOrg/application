@@ -53,6 +53,7 @@ from botocore.exceptions import BotoCoreError, ClientError
 from shared import dish_margin, feature_hooks, http, tenant
 from shared import insights as ins
 from shared import insights_store as store
+from shared import super_access
 
 logger = logging.getLogger()
 logger.setLevel(logging.INFO)
@@ -174,7 +175,7 @@ def get_insights(event):
     ctx = tenant.for_jwt(event, location_id=None if location_param == "all" else location_param,
                          area="statistik")
 
-    money = ctx.is_owner
+    money = ctx.sees_money
     if not ctx.is_owner:
         if ctx.location is None:
             assigned = tenant.staff_location(ctx.sub, ctx.tenant_id)
@@ -237,6 +238,7 @@ def get_insights(event):
     return http.respond(200, ins.plain(body))
 
 
+@super_access.guard
 def handler(event, context):
     method, path = http.route(event)
     if path != "/insights":

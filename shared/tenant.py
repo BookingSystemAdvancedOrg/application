@@ -35,7 +35,7 @@ from typing import Callable, Optional, Union
 
 from boto3.dynamodb.conditions import Key
 
-from shared import contracts, dpa, dynamo, staff_access
+from shared import contracts, dpa, dynamo, staff_access, super_access, super_context
 from shared.responses import json_response
 
 # One line per request that resolved to a tenant. finance-rollup counts
@@ -89,10 +89,17 @@ class TenantContext:
     sub: Optional[str] = None           # caller's Cognito sub (JWT routes)
     location: Optional[dict] = None     # the checked location row, if any
     claims: dict = field(default_factory=dict, repr=False)
+    # A Booqy super user (shared/super_access.py): an owner's reach, no money.
+    super: bool = False
 
     @property
     def is_owner(self) -> bool:
         return self.role == "owner_user"
+
+    @property
+    def sees_money(self) -> bool:
+        """Owner views that carry amounts: never for a super user."""
+        return self.is_owner and not self.super
 
     def allows(self, area) -> bool:
         """May the caller open this admin area (shared/staff_access.py)?
@@ -327,10 +334,19 @@ def for_jwt(
     always passes."""
     claims = _claims(event)
     tenant_id = claims.get("tenant_id")
-    role = claims.get("role")
-    if role not in ROLES:  # older tokens: fall back to the Cognito group
-        role = next((g for g in _groups(claims) if g in ROLES), None)
     sub = claims.get("sub")
+    as_super = super_access.is_super(claims)
+    if as_super:
+        # Only inside super_access.guard, which has checked the session and the
+        # route; a function without the gate refuses. Never falls back to a group.
+        running = super_context.active()
+        if not running or running.get("sub") != sub or running.get("tenantId") != tenant_id:
+            raise TenantError(403, "super_forbidden")
+        role = "owner_user"
+    else:
+        role = claims.get("role")
+        if role not in ROLES:  # older tokens: fall back to the Cognito group
+            role = next((g for g in _groups(claims) if g in ROLES), None)
     if not isinstance(tenant_id, str) or not tenant_id or role not in ROLES or not sub:
         raise TenantError(403, "no_tenant")
     if owner_only and role != "owner_user":
@@ -361,7 +377,7 @@ def for_jwt(
             if assigned is not None and assigned != location_id:
                 raise _not_found()
     _log_request(tenant_id, "jwt", location_id)
-    return TenantContext(tenant_id, tenant_row, role, sub, location, claims)
+    return TenantContext(tenant_id, tenant_row, role, sub, location, claims, as_super)
 
 
 def for_public(

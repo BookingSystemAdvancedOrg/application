@@ -65,6 +65,8 @@ from shared.auth import (
 )
 from shared.dynamo import table
 from shared.responses import json_response
+from shared import super_context
+from shared import super_access
 
 ENVIRONMENT = os.environ["ENVIRONMENT"]
 LOCATION_TABLE_NAME = os.environ["LOCATION_TABLE_NAME"]
@@ -1151,6 +1153,10 @@ def _read_user_profile(caller_sub):
 
 
 def _authorize_location(caller_sub, caller_group, location_id):
+    if super_context.active() is not None:     # no user profile: the location must be the restaurant's
+        if not tenant.get_location(_TENANT_ID.get(), location_id):
+            raise _ForbiddenAction
+        return
     profile = _read_user_profile(caller_sub)
     if (
         profile.get("PK") != f"USER#{caller_sub}"
@@ -1601,6 +1607,7 @@ def _handle_block_request(details, caller_sub):
     return _block_response(status, _public_block(slot))
 
 
+@super_access.guard
 def handler(event, context):
     if _request_method(event) != "POST":
         return _block_response(

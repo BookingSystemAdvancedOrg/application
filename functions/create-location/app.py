@@ -45,6 +45,7 @@ from shared import booking_rules, console_invoke, dynamo, guarantee, orders, ten
 from shared.auth import Unauthorized, get_claims, get_sub
 from shared.dynamo import table
 from shared.responses import json_response
+from shared import super_access
 
 ENVIRONMENT = os.environ["ENVIRONMENT"]
 LOCATION_TABLE_NAME = os.environ["LOCATION_TABLE_NAME"]
@@ -909,6 +910,7 @@ def _delete_location(ctx):
 
 # Booqy Console's dev twin seeder may call this as the twin's owner (dev only,
 # shared/console_invoke.py); everything else is API Gateway as before.
+@super_access.guard
 @console_invoke.dev_twin_entry
 def handler(event, context):
     method = _request_method(event)

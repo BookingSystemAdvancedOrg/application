@@ -64,6 +64,7 @@ from botocore.exceptions import BotoCoreError, ClientError
 
 from shared import http, print_ticket, printing as p, routing, tenant
 from shared import orders as o
+from shared import super_access
 
 logger = logging.getLogger()
 logger.setLevel(logging.INFO)
@@ -351,6 +352,7 @@ def _api(event):
         return http.error(503, "print service unavailable")
 
 
+@super_access.guard
 def handler(event, context):
     if isinstance(event, dict) and "Records" in event:
         return _stream(event)

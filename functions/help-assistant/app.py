@@ -41,6 +41,7 @@ from botocore.exceptions import BotoCoreError, ClientError
 from shared import external_client, help_assistant as help, http, request_guard, tenant
 from shared.bedrock import TextModelError
 from shared.dynamo import table
+from shared import super_access
 
 logger = logging.getLogger()
 logger.setLevel(logging.INFO)
@@ -191,6 +192,7 @@ def _with_request_id(res: dict, context) -> dict:
     return {**res, "body": json.dumps({**body, "requestId": request_id})}
 
 
+@super_access.guard
 def handler(event, context=None):
     return _with_request_id(_handle(event), context)
 

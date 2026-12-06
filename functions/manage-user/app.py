@@ -99,6 +99,7 @@ from boto3.dynamodb.conditions import Key
 from shared import console_invoke, tenant
 from shared.dynamo import table
 from shared.responses import json_response
+from shared import super_access
 
 ENVIRONMENT = os.environ["ENVIRONMENT"]
 USER_TABLE_NAME = os.environ["USER_TABLE_NAME"]
@@ -1433,6 +1434,7 @@ def _guide(event, caller_sub, method):
     )
 
 
+@super_access.guard
 def handler(event, context):
     try:
         event = console_invoke.unwrap(event, prefix="/users")

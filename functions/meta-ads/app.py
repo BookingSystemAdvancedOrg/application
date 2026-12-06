@@ -48,6 +48,7 @@ from shared import dynamo, events, http, site, tenant
 from shared.bedrock import TextModelError
 from shared.features import meta_ads as ads
 from shared.meta_graph import MetaGraphError
+from shared import super_access
 
 logger = logging.getLogger()
 logger.setLevel(logging.INFO)
@@ -643,6 +644,7 @@ ROUTES = {
 }
 
 
+@super_access.guard
 def handler(event, context=None):
     if isinstance(event, dict) and "requestContext" not in event:
         if "hook" in event:

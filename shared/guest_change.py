@@ -132,7 +132,7 @@ def _max_online_party(location):
 def _day(ctx, item, date_str, now, *, keep):
     availability.set_tenant(ctx.tenant_id)
     context = availability.day_context(
-        item["locationId"], date_str, now,
+        item["locationId"], date_str, now, online=True,
         keep_start=item["startTime"] if keep else None, keep_minutes=_own_minutes(item) if keep else None)
     if context is None:
         raise r.NotFound

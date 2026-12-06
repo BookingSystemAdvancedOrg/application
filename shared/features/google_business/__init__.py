@@ -35,7 +35,7 @@ import boto3
 from boto3.dynamodb.conditions import Key
 from botocore.exceptions import ClientError
 
-from shared import booking_rules, dynamo
+from shared import dynamo
 from shared import google_business as gbp_port
 
 FEATURE_ID = "google-business"
@@ -272,38 +272,11 @@ def add_months(day: date, months: int) -> date:
     raise ValueError("bad date")
 
 
-def _remaining(business: dict, by_date: dict, day: date) -> list:
-    """The opening intervals that start on ``day`` once closed periods (its
-    own, and the next date's after midnight) are taken out
-    (shared/booking_rules.py)."""
-    weekday = _WEEKDAYS[day.weekday()]
-    return booking_rules.own_intervals({weekday: business.get(weekday) or []}, by_date, day)
-
-
-def _cut_evenings(business: dict, by_date: dict) -> set:
-    """Dates with the weekly hours (normal, or `no_online`) whose hours past
-    midnight a closed period of the next date ends early: Google needs special
-    hours for them too."""
-    out = set()
-    for day, entry in by_date.items():
-        if entry.get("kind") != "closed_hours":
-            continue
-        before = date.fromisoformat(day) - timedelta(days=1)
-        weekly = business.get(_WEEKDAYS[before.weekday()]) or []
-        other = by_date.get(before.isoformat())
-        if (other is None or other.get("kind") == "no_online") and _remaining(business, by_date, before) != sorted(
-                weekly, key=lambda item: item["opensAt"]):
-            out.add(before.isoformat())
-    return out
-
-
 def map_hours(location: dict, today: date) -> dict:
     """{regularHours, specialHours} for Google from a Booqy location row.
-    Special days: `closed` -> closed, `hours` -> its intervals,
-    `closed_hours` -> what remains of the weekday's hours (closed when
-    nothing does), `no_online` and notes are never sent (a normal or
-    `no_online` date gets special hours only when the next date's closed
-    period ends its evening early); only today .. today + 12 months."""
+    Special days: `closed` -> closed, `hours` -> its intervals;
+    `closed_hours` (fully booked online: the restaurant is open), `no_online`
+    and notes are never sent; only today .. today + 12 months."""
     business = location.get("businessHours") or {}
     periods = []
     for index, day in enumerate(_WEEKDAYS):
@@ -320,22 +293,19 @@ def map_hours(location: dict, today: date) -> dict:
         except (TypeError, ValueError):
             continue
     special = []
-    cut = _cut_evenings(business, by_date)
-    for day in sorted(set(by_date) | cut):
+    for day in sorted(by_date):
         parsed = date.fromisoformat(day)
         if parsed < today or parsed > last:
             continue
-        kind = (by_date.get(day) or {}).get("kind")
+        kind = by_date[day].get("kind")
         if kind == "closed":
             intervals = []
         elif kind == "hours":
             intervals = by_date[day].get("intervals") or []
             if not intervals:
                 continue
-        elif kind == "no_online" and day not in cut:
+        else:
             continue
-        else:       # closed periods on this date, or on the next one ending this evening
-            intervals = _remaining(business, by_date, parsed)
         if not intervals:
             special.append({"startDate": _date(day), "endDate": _date(day), "closed": True})
         for interval in intervals:

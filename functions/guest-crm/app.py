@@ -46,6 +46,7 @@ from botocore.exceptions import BotoCoreError, ClientError
 
 from shared import consent, dynamo, events, http, tenant
 from shared.features import guest_crm as crm
+from shared import super_access
 
 logger = logging.getLogger()
 logger.setLevel(logging.INFO)
@@ -301,6 +302,11 @@ def put_segment(event, ctx):
     if not isinstance(name, str) or not 0 < len(name.strip()) <= 60:
         raise crm.CrmError(400, "name must be 1 to 60 characters", "name")
     locations = {loc.get("locationId") for loc in tenant.list_locations(ctx.tenant_id)}
+    stored = None
+    if ctx.super:       # a spend rule the super user cannot see must survive a rename
+        stored = crm.table().get_item(Key=crm.segment_key(ctx.tenant_id, segment_id), ConsistentRead=True).get("Item")
+        if stored and isinstance(body.get("rules"), dict):
+            body = {**body, "rules": super_access.keep_hidden(crm.decimal_free(stored["rules"]), body["rules"])}
     rules = crm.validate_rules(body.get("rules"), locations)
     version = body.get("version")
     if version is not None and (not isinstance(version, int) or isinstance(version, bool)):
@@ -346,6 +352,8 @@ def delete_segment(event, ctx):
 def preview_segment(event, ctx):
     _owner(ctx)
     segment = _get_segment(ctx, _segment_id(event))
+    if ctx.super and super_access.has_money(crm.decimal_free(segment["rules"])):
+        super_access.refuse("a spend segment")      # the count would show who spent what
     matched, ids = crm.evaluate(ctx.tenant_id, crm.decimal_free(segment["rules"]))
     matched.sort(key=lambda p: p.get("lastSeenAt") or "", reverse=True)
     return http.respond(200, {"total": len(matched), "reachable": len(ids),
@@ -525,6 +533,7 @@ ROUTES = {
 }
 
 
+@super_access.guard
 def handler(event, context=None):
     if isinstance(event, dict) and "requestContext" not in event:
         if "hook" in event:

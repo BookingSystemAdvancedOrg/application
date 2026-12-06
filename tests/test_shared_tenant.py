@@ -62,12 +62,17 @@ def test_tenant_only_from_claims(aws):
 @pytest.mark.parametrize("claims", [
     {},                                                    # no tenant at all (old super_user tokens)
     {"sub": "x", "role": "owner_user"},                    # role but no tenant
-    {"sub": "x", "tenant_id": TENANT_A, "cognito:groups": ["super_user"]},  # super_user is gone
     {"sub": "x", "tenant_id": TENANT_A, "role": "admin"},  # unknown role
 ])
 def test_tokens_without_tenant_or_role_are_refused(aws, claims):
     event = {"requestContext": {"authorizer": {"jwt": {"claims": claims}}}}
     assert err(tenant.for_jwt, event) == (403, "no_tenant")
+
+
+def test_a_super_token_is_refused_without_the_gate(aws):
+    claims = {"sub": "x", "tenant_id": TENANT_A, "cognito:groups": ["super_user"]}
+    event = {"requestContext": {"authorizer": {"jwt": {"claims": claims}}}}
+    assert err(tenant.for_jwt, event) == (403, "super_forbidden")
 
 
 def test_missing_authorizer_is_401(aws):

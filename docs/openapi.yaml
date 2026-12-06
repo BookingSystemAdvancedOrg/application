@@ -1170,11 +1170,16 @@ paths:
         `maxPartySizeOnline`, the guest view has no slots. `walkIn` and
         `partySize` can't be combined.
 
-        Special days (`specialDays` on the location) apply to both views: a
-        closed day has no slots, special hours replace the weekday's opening
-        hours, closed periods are taken out of them (a booking, last seating
-        included, fits entirely outside; `closedTimes` lists the start times
-        this takes away). `day` describes the date's special
+        Special days (`specialDays` on the location): a closed day has no
+        slots and special hours replace the weekday's opening hours, in every
+        view. Fully booked periods (stored kind `closed_hours`) apply online
+        only, the default of this route (guest sites, the phone assistant): a
+        slot whose [start, end) touches one is left out and `closedTimes`
+        lists those start times (last seating still counts from the real
+        closing). `staff=true` is the staff view: the periods do not apply and
+        there is no `closedTimes`; the walk-in views are staff views too. The
+        booking routes enforce the periods themselves, so the parameter needs
+        no authentication. `day` describes the date's special
         day when it has one, in its public form. Daylight-saving-unsafe intervals are
         omitted. A local date after today + 21 days returns `400`
         with `date must not be more than 21 days ahead`. A closed day, missing
@@ -1208,6 +1213,13 @@ paths:
             type: integer
             minimum: 1
             maximum: 50
+        - name: staff
+          in: query
+          required: false
+          description: Staff view - fully booked periods (special day kind `closed_hours`) do not apply. Any other value is a 400.
+          schema:
+            type: string
+            enum: ['true']
       responses:
         '200':
           description: Bookable slots, possibly an empty list.
@@ -3644,6 +3656,68 @@ paths:
           $ref: '#/components/responses/NoStoreForbidden'
         '409':
           $ref: '#/components/responses/NoStoreConflict'
+        '503':
+          $ref: '#/components/responses/AccountServiceUnavailable'
+
+  /tenant/booqy-access:
+    get:
+      tags:
+        - Account
+      summary: Which Booqy people may open this restaurant, and what they did
+      operationId: getTenantBooqyAccess
+      description: |
+        Owner (and a Booqy super user). The Booqy operators added to this
+        restaurant, the support sessions open now and the latest 100 requests
+        made in them (docs/SUPER-ACCESS.md).
+      security:
+        - bearerAuth: []
+      x-required-groups:
+        - owner_user
+      responses:
+        '200':
+          description: Grants, open sessions and the access log, newest first.
+          headers:
+            Cache-Control:
+              $ref: '#/components/headers/CacheControlNoStore'
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required: [grants, sessions, log]
+                properties:
+                  grants:
+                    type: array
+                    items:
+                      type: object
+                      properties:
+                        name: {type: string, nullable: true}
+                        grantedAt: {type: string, nullable: true}
+                  sessions:
+                    type: array
+                    items:
+                      type: object
+                      properties:
+                        name: {type: string, nullable: true}
+                        reason: {type: string, nullable: true}
+                        openedAt: {type: string, nullable: true}
+                        expiresAt: {type: string, nullable: true}
+                  log:
+                    type: array
+                    items:
+                      type: object
+                      properties:
+                        at: {type: string}
+                        name: {type: string, nullable: true}
+                        reason: {type: string, nullable: true}
+                        method: {type: string, nullable: true}
+                        routeKey: {type: string, nullable: true}
+                        path: {type: string, nullable: true}
+                        outcome: {type: string, enum: [allowed, refused]}
+        '401':
+          $ref: '#/components/responses/GatewayUnauthorized'
+        '403':
+          $ref: '#/components/responses/NoStoreForbidden'
         '503':
           $ref: '#/components/responses/AccountServiceUnavailable'
 
@@ -9935,8 +10009,8 @@ components:
                 type: array
                 description: |
                   Special days from today through the next 60 days, in their
-                  public form: a `closed_hours` day is told as `hours` or
-                  `closed` with `closedIntervals`.
+                  public form: a `closed_hours` (fully booked) day is told as
+                  `hours` or `closed` with `closedIntervals`.
                 items:
                   $ref: '#/components/schemas/PublicSpecialDay'
               waitlist:
@@ -10736,6 +10810,12 @@ components:
         - role
         - locations
       properties:
+        support:
+          type: object
+          description: Present only in a Booqy super user session (docs/SUPER-ACCESS.md).
+          properties:
+            name: {type: string, nullable: true}
+            expiresAt: {type: string, nullable: true}
         tenantId:
           type: string
         name:
@@ -12198,7 +12278,7 @@ components:
           nullable: true
           maxItems: 366
           description: |
-            Closed days, closed periods within a day, special opening hours
+            Closed days, periods fully booked online, special opening hours
             and days without online booking (shared/booking_rules.py). Days
             before today are dropped on save; at most two years ahead. null
             or [] removes them.
@@ -12293,7 +12373,7 @@ components:
           nullable: true
           maxItems: 366
           description: |
-            Closed days, closed periods within a day, special opening hours
+            Closed days, periods fully booked online, special opening hours
             and days without online booking (shared/booking_rules.py). Days
             before today are dropped on save; at most two years ahead. null
             or [] removes them.
@@ -12700,9 +12780,11 @@ components:
           type: string
           enum: [closed, hours, no_online]
           description: |
-            `closed` - no bookings; `hours` - the day's opening hours are
-            `intervals` (special hours, or what remains after closed
-            periods); `no_online` - normal hours, but only staff can book.
+            `closed` - no bookings (with `closedIntervals`: fully booked, not
+            closed); `hours` - the day's opening hours are `intervals`
+            (special hours, or what online guests can book outside fully
+            booked periods); `no_online` - normal hours, but only staff can
+            book.
         intervals:
           type: array
           items:
@@ -12712,10 +12794,11 @@ components:
           minItems: 1
           maxItems: 6
           description: |
-            Only on a day the restaurant closes certain times (stored kind
-            `closed_hours`): the closed periods. `kind` is then `hours` with
-            the remaining opening hours in `intervals` (which may run past
+            Only on a day with fully booked periods (stored kind
+            `closed_hours`): those periods. `kind` is then `hours` with the
+            times online guests can book in `intervals` (which may run past
             midnight, like weekly hours), or `closed` when nothing remains.
+            Shown to guests as fully booked.
           items:
             $ref: '#/components/schemas/OpeningInterval'
         note:
@@ -12735,17 +12818,19 @@ components:
           type: string
           enum: [closed, closed_hours, hours, no_online]
           description: |
-            `closed` - no bookings; `closed_hours` - the weekday's normal
-            hours minus the closed periods in `intervals`; `hours` - special
-            opening hours in `intervals` replace the weekday's; `no_online` -
-            normal hours, but only staff can book.
+            `closed` - no bookings; `closed_hours` - fully booked: the
+            weekday's normal hours, but online guests cannot book into the
+            periods in `intervals` (staff can; ordering, catering and Google
+            hours are unaffected); `hours` - special opening hours in
+            `intervals` replace the weekday's; `no_online` - normal hours, but
+            only staff can book.
         intervals:
           type: array
           minItems: 1
           maxItems: 6
           description: |
-            Only with kind `hours` (opening hours) or `closed_hours` (closed
-            periods; one ending 23:59 also closes the hours after midnight of
+            Only with kind `hours` (opening hours) or `closed_hours` (fully
+            booked periods; one ending 23:59 also covers the hours after midnight of
             that evening). Non-overlapping HH:MM intervals.
           items:
             $ref: '#/components/schemas/OpeningInterval'
@@ -12779,7 +12864,7 @@ components:
           type: array
           minItems: 1
           maxItems: 6
-          description: The periods the restaurant closes on this day.
+          description: The periods that are fully booked online on this day.
           items:
             $ref: '#/components/schemas/OpeningInterval'
         note:
@@ -12872,10 +12957,10 @@ components:
         closedTimes:
           type: array
           description: |
-            Only when closed periods (stored special day kind `closed_hours`)
-            take start times away: the times the weekly hours would offer
-            whose booking does not fit outside them. Not bookable; guest
-            sites show them as closed.
+            Only in the online view, when fully booked periods (stored special
+            day kind `closed_hours`) take start times away: the times the
+            opening hours would offer whose booking touches a period. Not
+            bookable online; guest sites show them as fully booked.
           items:
             type: string
             pattern: '^\d{2}:\d{2}$'

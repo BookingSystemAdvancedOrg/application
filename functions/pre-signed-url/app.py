@@ -42,6 +42,7 @@ from shared.auth import (
     get_sub,
 )
 from shared.responses import json_response
+from shared import super_access
 
 ENVIRONMENT = os.environ["ENVIRONMENT"]
 MENU_IMAGES_BUCKET_NAME = os.environ["MENU_IMAGES_BUCKET_NAME"]
@@ -202,6 +203,7 @@ def _presigned_put_url(image_key, content_type, size=None):
 
 # Booqy Console's dev twin seeder may call this as the twin's owner (dev only,
 # shared/console_invoke.py); everything else is API Gateway as before.
+@super_access.guard
 @console_invoke.dev_twin_entry
 def handler(event, context):
     try:

@@ -481,7 +481,8 @@ def fetch_rates(days, warnings):
 
 def store_cost(day, cost, fx):
     """Writes PLATFORM / COST#<day>; returns whether the amount or the rate
-    differs from what was stored (the day is then allocated again)."""
+    differs from what was stored (the day is then allocated again). Without
+    a new rate (`fx` None) the rate already stored for the day is kept."""
     table = dynamo.table(os.environ["FINANCE_TABLE_NAME"])
     services = cost.get("services") or {}
     usd = _q(sum(services.values(), Decimal(0)), NANO)
@@ -491,6 +492,9 @@ def store_cost(day, cost, fx):
             "updatedAt": _iso(now_utc())}
     if fx:
         item.update({"usdSek": fx[0], "usdSekDate": fx[1], "usdSekSource": FX_SOURCE})
+    else:       # put_item replaces the row: carry the stored rate over
+        stored = table.get_item(Key={"PK": item["PK"], "SK": item["SK"]}, ConsistentRead=True).get("Item") or {}
+        item.update({k: stored[k] for k in ("usdSek", "usdSekDate", "usdSekSource") if k in stored})
     old = table.put_item(Item=item, ReturnValues="ALL_OLD").get("Attributes") or {}
     return (not old or "usdToSek" in old or Decimal(old.get("usd") or 0) != usd
             or (fx and Decimal(old.get("usdSek") or 0) != fx[0]))

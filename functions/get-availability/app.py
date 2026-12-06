@@ -9,7 +9,8 @@ PURPOSE:
     the online guest view: each slot's ``options`` are the tables and
     restaurant-defined table combinations that party may book online, and
     a day without online booking has no slots. ``day`` describes a special
-    day (closed, special hours, no online booking) when the date has one. Each slot includes the
+    day (closed, special hours, no online booking) when the date has one, and
+    ``closedTimes`` lists the start times closed periods take away. Each slot includes the
     layout version effective at that instant, including across a scheduled
     current-to-pending layout cutover. The implementation cross-references
     business hours, published layouts, and both reservation and manual Slot
@@ -229,6 +230,7 @@ def _handle_availability(details):
         slots = engine.candidate_slots(details, location, now, include_started=True)
     else:
         slots = _candidate_slots(details, location, now)
+    closed = [] if details.get("walkIn") else engine.closed_times(details, location, now, slots)
     now = now.astimezone(timezone.utc)
     if slots:
         slots, active_tables = _layout_slots(
@@ -247,6 +249,7 @@ def _handle_availability(details):
             "tables": active_tables,
             **engine.location_rules(location, details["date"]),
             "partySize": details.get("partySize"),
+            "closedTimes": closed,
         }
     )
 

@@ -1173,7 +1173,8 @@ paths:
         Special days (`specialDays` on the location) apply to both views: a
         closed day has no slots, special hours replace the weekday's opening
         hours, closed periods are taken out of them (a booking, last seating
-        included, fits entirely outside). `day` describes the date's special
+        included, fits entirely outside; `closedTimes` lists the start times
+        this takes away). `day` describes the date's special
         day when it has one, in its public form. Daylight-saving-unsafe intervals are
         omitted. A local date after today + 21 days returns `400`
         with `date must not be more than 21 days ahead`. A closed day, missing
@@ -12868,6 +12869,16 @@ components:
             $ref: '#/components/schemas/AvailabilitySlot'
         day:
           $ref: '#/components/schemas/DayStatus'
+        closedTimes:
+          type: array
+          description: |
+            Only when closed periods (stored special day kind `closed_hours`)
+            take start times away: the times the weekly hours would offer
+            whose booking does not fit outside them. Not bookable; guest
+            sites show them as closed.
+          items:
+            type: string
+            pattern: '^\d{2}:\d{2}$'
 
     TableBlockRequest:
       type: object

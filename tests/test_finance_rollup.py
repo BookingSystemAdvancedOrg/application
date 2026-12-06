@@ -277,6 +277,24 @@ def test_rate_falls_back_to_the_last_stored_one(env):
     assert "usdSek" not in _row(env, "PLATFORM", "COST#2026-10-19")   # never recorded as that day's rate
 
 
+def test_a_re_pull_without_a_rate_keeps_the_stored_one(env):
+    app = env["app"]
+    app.handler({}, Context())
+    before = _row(env, "PLATFORM", "COST#2026-10-18")
+    from urllib.error import URLError
+    env["fx"]["error"] = URLError("down")
+    env["ce"].by_day["2026-10-18"] = {"AWS Lambda": "7"}       # AWS restated it
+    app.handler({}, Context())
+    after = _row(env, "PLATFORM", "COST#2026-10-18")
+    assert after["usd"] == Decimal("7")
+    for key in ("usdSek", "usdSekDate", "usdSekSource"):
+        assert after[key] == before[key]
+    # a kept rate is not a change: only a new amount allocates the day again
+    cost = {"services": {"AWS Lambda": Decimal("7")}, "recordTypes": {"Usage": Decimal("7")}}
+    assert not app.store_cost("2026-10-18", cost, None)
+    assert _row(env, "PLATFORM", "COST#2026-10-18")["usdSek"] == Decimal("10.2")
+
+
 def test_migration_recomputes_the_sek_history_in_usd_once(env):
     # a day the old code wrote in SEK at the fixed rate, older than the log retention
     t = env["t"]["finance"]

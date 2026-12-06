@@ -802,10 +802,11 @@ def test_get_availability_contract_matches_handler(openapi_document):
     availability = document["components"]["schemas"]["Availability"]
     slot = document["components"]["schemas"]["AvailabilitySlot"]
     table = document["components"]["schemas"]["AvailabilityTable"]
-    # Everything is always present except `day` (only on a special day) and
+    # Everything is always present except `day` (only on a special day),
+    # `closedTimes` (only when closed periods take times away) and
     # a slot's `options` / `unavailable` (only in the partySize guest view);
     # a table's `label` is additive (older responses lack it).
-    for schema, optional in ((availability, {"day"}), (slot, {"options", "unavailable"}), (table, {"label"})):
+    for schema, optional in ((availability, {"day", "closedTimes"}), (slot, {"options", "unavailable"}), (table, {"label"})):
         assert schema["additionalProperties"] is False
         assert set(schema["properties"]) - set(schema["required"]) == optional
     assert availability["properties"]["day"] == {"$ref": "#/components/schemas/DayStatus"}

@@ -32,6 +32,7 @@ from botocore.config import Config
 from botocore.exceptions import BotoCoreError, ClientError
 
 from shared import contracts
+from shared import super_context
 
 logger = logging.getLogger(__name__)
 
@@ -99,6 +100,8 @@ invoke = _lambda_invoke
 def call(hook: str, payload: dict, targets=None) -> dict:
     """{feature_id: response} for every deployed target of `hook`.
     `payload` must carry `tenantId`; `targets` narrows the contract's list."""
+    if hook.startswith("checkout.") or "gift" in hook or "refund" in hook:
+        super_context.refuse_money(hook)       # the called function can move money
     spec = contracts.HOOKS[hook]
     if not isinstance(payload, dict) or not payload.get("tenantId"):
         raise ValueError("hook payload needs tenantId")

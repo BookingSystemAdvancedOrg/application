@@ -3647,6 +3647,68 @@ paths:
         '503':
           $ref: '#/components/responses/AccountServiceUnavailable'
 
+  /tenant/booqy-access:
+    get:
+      tags:
+        - Account
+      summary: Which Booqy people may open this restaurant, and what they did
+      operationId: getTenantBooqyAccess
+      description: |
+        Owner (and a Booqy super user). The Booqy operators added to this
+        restaurant, the support sessions open now and the latest 100 requests
+        made in them (docs/SUPER-ACCESS.md).
+      security:
+        - bearerAuth: []
+      x-required-groups:
+        - owner_user
+      responses:
+        '200':
+          description: Grants, open sessions and the access log, newest first.
+          headers:
+            Cache-Control:
+              $ref: '#/components/headers/CacheControlNoStore'
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required: [grants, sessions, log]
+                properties:
+                  grants:
+                    type: array
+                    items:
+                      type: object
+                      properties:
+                        name: {type: string, nullable: true}
+                        grantedAt: {type: string, nullable: true}
+                  sessions:
+                    type: array
+                    items:
+                      type: object
+                      properties:
+                        name: {type: string, nullable: true}
+                        reason: {type: string, nullable: true}
+                        openedAt: {type: string, nullable: true}
+                        expiresAt: {type: string, nullable: true}
+                  log:
+                    type: array
+                    items:
+                      type: object
+                      properties:
+                        at: {type: string}
+                        name: {type: string, nullable: true}
+                        reason: {type: string, nullable: true}
+                        method: {type: string, nullable: true}
+                        routeKey: {type: string, nullable: true}
+                        path: {type: string, nullable: true}
+                        outcome: {type: string, enum: [allowed, refused]}
+        '401':
+          $ref: '#/components/responses/GatewayUnauthorized'
+        '403':
+          $ref: '#/components/responses/NoStoreForbidden'
+        '503':
+          $ref: '#/components/responses/AccountServiceUnavailable'
+
   /tenant/billing:
     get:
       tags:
@@ -10736,6 +10798,12 @@ components:
         - role
         - locations
       properties:
+        support:
+          type: object
+          description: Present only in a Booqy super user session (docs/SUPER-ACCESS.md).
+          properties:
+            name: {type: string, nullable: true}
+            expiresAt: {type: string, nullable: true}
         tenantId:
           type: string
         name:

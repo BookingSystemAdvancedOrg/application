@@ -63,6 +63,7 @@ from shared import dpa, events, http, menu, tenant
 from shared import setup_checklist as rule
 from shared.dynamo import client as ddb_client
 from shared.dynamo import table
+from shared import super_access
 
 logger = logging.getLogger()
 logger.setLevel(logging.INFO)
@@ -451,6 +452,7 @@ def sweep():
     return result
 
 
+@super_access.guard
 def handler(event, context=None):
     if isinstance(event, dict) and event.get("setupTask") == "sweep" and "routeKey" not in event:
         return sweep()

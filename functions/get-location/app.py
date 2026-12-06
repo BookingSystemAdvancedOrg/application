@@ -43,6 +43,7 @@ from shared import booking_rules, tenant
 from shared.auth import Unauthorized, get_claims, get_sub
 from shared.dynamo import table
 from shared.responses import json_response
+from shared import super_access
 
 ENVIRONMENT = os.environ["ENVIRONMENT"]
 LOCATION_TABLE_NAME = os.environ["LOCATION_TABLE_NAME"]
@@ -400,6 +401,7 @@ def _read_location_response(event, *, customer_facing):
     )
 
 
+@super_access.guard
 def handler(event, context):
     if _request_method(event) != "GET":
         return _location_response(

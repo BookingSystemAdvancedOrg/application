@@ -67,6 +67,7 @@ from botocore.exceptions import BotoCoreError, ClientError
 from shared import catering as c
 from shared import bot_check, consent, dynamo, http, marketing, request_guard, tenant
 from shared import reservations as r
+from shared import super_access
 
 logger = logging.getLogger()
 logger.setLevel(logging.INFO)
@@ -321,6 +322,7 @@ def _list(event):
     return http.respond(200, {"requests": out})
 
 
+@super_access.guard
 def handler(event, context):
     method, path = http.route(event)
     if path not in (_PATH, _QUOTE):

@@ -55,6 +55,7 @@ from botocore.exceptions import BotoCoreError, ClientError
 from shared import dynamo, feature_hooks, http, manage_link, order_payments, refunds, tenant
 from shared import orders as o
 from shared import stripe_client as stripe
+from shared import super_access
 
 logger = logging.getLogger()
 logger.setLevel(logging.INFO)
@@ -267,6 +268,7 @@ def _item_route(event, method):
     return http.error(404, "not found")
 
 
+@super_access.guard
 def handler(event, context):
     method, path = http.route(event)
     try:

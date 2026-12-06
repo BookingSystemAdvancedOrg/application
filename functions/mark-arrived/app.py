@@ -96,6 +96,7 @@ from botocore.exceptions import BotoCoreError, ClientError
 from shared import availability, booking_rules, card_link, departure, guarantee, http, refunds, table_names, tenant
 from shared import reservations as r
 from shared import stripe_client as stripe
+from shared import super_access
 
 _STATUS = "/locations/{locationId}/reservations/{reservationId}/status"
 _EDIT = "/locations/{locationId}/reservations/{reservationId}"
@@ -758,6 +759,23 @@ def _close_card_page(item):
         print(json.dumps({"cardPageOnCancel": result, "reservationId": item.get("reservationId")}))
 
 
+def _super_limits(event, path, item):
+    """A Booqy super user never touches a booking in a way that reaches the
+    guest's card: one waiting for a card is left alone (apart from arrivals),
+    and a guaranteed one keeps its party size (the fees follow it)."""
+    data = http.body(event, required=False) or {}
+    waiting = item.get("status") == r.PENDING or isinstance(item.get("cardNeeded"), dict)
+    if path == _STATUS:
+        if waiting and data.get("status") in ("cancelled", "no_show"):
+            super_access.refuse("a booking waiting for a card")
+        return
+    if waiting:
+        super_access.refuse("a booking waiting for a card")
+    if guarantee.is_guaranteed(item) and "partySize" in data and data["partySize"] != item.get("partySize"):
+        super_access.refuse("the party size of a guaranteed booking")
+
+
+@super_access.guard
 def handler(event, context):
     method, path = http.route(event)
     if path in (_STATUS, _PAYMENT):
@@ -772,6 +790,8 @@ def handler(event, context):
         location_id = http.path_id(event, "locationId")
         ctx = tenant.for_jwt(event, location_id=location_id, feature="reservations", area=("bokningar", "layout"))
         item = r.load(location_id, http.path_id(event, "reservationId"))
+        if ctx.super:
+            _super_limits(event, path, item)
         if path == _STATUS:
             updated = _set_status(event, ctx, item)
             if item.get("status") == r.PENDING and updated.get("status") == r.CANCELLED_BY_RESTAURANT:

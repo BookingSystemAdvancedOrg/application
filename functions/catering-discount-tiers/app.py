@@ -26,6 +26,7 @@ from botocore.exceptions import BotoCoreError, ClientError
 
 from shared import catering as c
 from shared import console_invoke, dynamo, http, tenant
+from shared import super_access
 
 _COLLECTION = "/locations/{locationId}/catering/discount-tiers"
 _ITEM = "/locations/{locationId}/catering/discount-tiers/{tierId}"
@@ -52,6 +53,7 @@ TWIN_ROUTES = frozenset({
 })
 
 
+@super_access.guard
 @console_invoke.dev_twin_entry(routes=TWIN_ROUTES)
 def handler(event, context):
     method, path = http.route(event)

@@ -97,6 +97,7 @@ from shared import catering_stripe as cs
 from shared import http, prices, refunds, signing, tenant
 from shared import orders as o
 from shared import stripe_client as stripe
+from shared import super_access
 
 logger = logging.getLogger()
 logger.setLevel(logging.INFO)
@@ -553,6 +554,8 @@ def _decline(event):
     item = _load(event, location_id, ctx)
     if item["status"] not in _EDITABLE:
         raise c.InvalidState("not_declinable")
+    if ctx.super and item["status"] in (c.OFFER_SENT, c.CUSTOMER_SIGNED):
+        super_access.refuse("an offer")            # voids a sent or signed offer
     reason = _reason(event, required=False)
     now = c.now_utc()
     signing.cancel((item.get("signing") or {}).get("order"))
@@ -686,6 +689,7 @@ _HANDLERS = {"view": _view, "draft": _draft, "version": _version, "send": _send,
              "restaurant_sign": _restaurant_sign, "restaurant_sign_status": _restaurant_sign_status}
 
 
+@super_access.guard
 def handler(event, context):
     method, path = http.route(event)
     action = _ROUTES.get((method, path))

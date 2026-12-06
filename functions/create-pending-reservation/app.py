@@ -211,6 +211,7 @@ from shared import bot_check, guest_change, messages, payment_domains, request_g
 from shared import table_names, tenant
 from shared import reservations as r
 from shared import stripe_client as stripe
+from shared import super_access
 
 logger = logging.getLogger()
 logger.setLevel(logging.INFO)
@@ -1149,6 +1150,7 @@ def _change_release(event):
     return http.respond(200, guest_change.release(item, http.path_id(event, "holdId"), r.now_utc()))
 
 
+@super_access.guard
 def handler(event, context):
     method, path = http.route(event)
     if path not in _METHODS:

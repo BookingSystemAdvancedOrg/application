@@ -46,6 +46,7 @@ from shared import dynamo, events, http, tenant
 from shared.features import meta_ads as ads
 from shared.features import social_posting as sp
 from shared.meta_graph import MetaGraphError
+from shared import super_access
 
 logger = logging.getLogger()
 logger.setLevel(logging.INFO)
@@ -567,6 +568,7 @@ ROUTES = {
 }
 
 
+@super_access.guard
 def handler(event, context=None):
     if isinstance(event, dict) and "requestContext" not in event:
         if event.get("hook") == "tenant.purge" and isinstance(event.get("tenantId"), str) and event["tenantId"]:

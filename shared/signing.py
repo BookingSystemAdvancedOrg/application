@@ -54,6 +54,7 @@ from shared import bankid, safe_compare
 from shared import signing_scrive as scrive
 from shared.bankid import SigningRejected, SigningUnavailable  # noqa: F401 - re-exported
 from shared.signing_scrive import EvidenceNotReady  # noqa: F401 - re-exported
+from shared import super_context
 
 ROLES = ("restaurant", "customer")
 _ROLE_TEXT = {"restaurant": "Restaurangen godkänner offerten.", "customer": "Jag godkänner offerten och villkoren."}
@@ -73,6 +74,7 @@ def _now():
 
 
 def create_order(request, offer, pdf_bytes, parties, callback_url=None):
+    super_context.refuse_money("signing")
     sha = hashlib.sha256(pdf_bytes).hexdigest()
     token = secrets.token_urlsafe(24)
     order = {

@@ -29,6 +29,7 @@ import urllib.request
 import boto3
 
 from shared.telephony import ForwardingCheck, Number, Telephony, TelephonyError, TelephonyEvent
+from shared import super_context
 
 API_BASE = "https://api.46elks.com/a1"
 WEBHOOK_ADDRESSES = ("176.10.154.199", "85.24.146.132", "185.39.146.243", "2001:9b0:2:902::199")
@@ -94,6 +95,7 @@ class RealTelephony(Telephony):
         return body or {}
 
     def provision_number(self, country="SE", label=""):
+        super_context.refuse_money("a new phone number")
         if country != "SE":
             raise TelephonyError("unsupported_country")
         got = self._api("/numbers", {"country": "se", "capabilities": "voice", "name": str(label)[:60]})

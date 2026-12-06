@@ -58,6 +58,7 @@ from botocore.exceptions import BotoCoreError, ClientError
 
 from shared import card_link, guarantee, http, manage_link, messages, short_link, tenant
 from shared import reservations as r
+from shared import super_access
 
 _LIST = "/locations/{locationId}/reservations"
 _ONE = "/locations/{locationId}/reservations/{reservationId}"
@@ -222,6 +223,7 @@ def _card_needed_link(ctx, row, item, code, now):
 _ROUTES = {_LIST: _list, _ONE: _one, _GUEST: _guest, _SHORT: _short}
 
 
+@super_access.guard
 def handler(event, context):
     method, path = http.route(event)
     action = _ROUTES.get(path)

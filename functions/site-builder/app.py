@@ -23,10 +23,12 @@ ENV_VARS:
 """
 
 from shared import http
+from shared import super_access
 
 GONE = {"error": "gone", "code": "gone"}
 
 
+@super_access.guard
 def handler(event, context=None):
     if isinstance(event, dict) and "requestContext" not in event:
         if event.get("hook") == "tenant.purge":

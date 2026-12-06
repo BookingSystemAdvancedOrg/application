@@ -48,6 +48,7 @@ from shared.features import phone_agent as pa
 from shared.features.phone_agent import calls, copy, session
 from shared.features.phone_agent import locations as locations_mod
 from shared.features.phone_agent.tools import lambda_invoker
+from shared import super_access
 
 logger = logging.getLogger()
 logger.setLevel(logging.INFO)
@@ -120,8 +121,12 @@ def put_config(event, ctx):
     _owner(ctx)
     body = http.body(event, allowed=("agentName", "tone", "languages", "recording", "minutesCapPerMonth", "version"))
     version = _version(body)
-    clean = pa.validate_config(body, ceiling=pa.platform_settings()["maxMinutesCap"])
     current = pa.get_config(ctx.tenant_id)
+    if ctx.super:       # the minutes cap is money, recording is a legal choice: both stay as stored
+        for key in ("recording", "minutesCapPerMonth"):
+            if current.get(key) is not None:
+                body = {**body, key: pa.plain(current[key])}
+    clean = pa.validate_config(body, ceiling=pa.platform_settings()["maxMinutesCap"])
     if all(pa.plain(current.get(k)) == v for k, v in clean.items()) and current:
         return http.respond(200, pa.config_view(ctx.tenant, current))
     if int(current.get("version") or 0) != version:
@@ -302,6 +307,17 @@ def put_location(event, ctx):
     loc = pa.get_loc(ctx.tenant_id, ctx.location_id)
     if int(loc.get("version") or 0) != version:
         raise pa.PhoneAgentError(409, "changed_retry")
+    if ctx.super:
+        # Calls are never redirected and money rules never changed; and only a
+        # location that already has its own number can be switched on (a new
+        # number costs money).
+        for key in ("transferTo", "phoneGuarantee"):
+            if key in clean:
+                clean[key] = pa.plain(loc.get(key)) if loc.get(key) is not None else None
+        clean.pop("shareNumberWith", None)
+        number = pa.plain(loc.get("number") or {})
+        if clean["enabled"] and (not number or number.get("shared")):
+            super_access.refuse("a new phone number")
     extra = {}
     if clean["enabled"]:
         number, agent_id = _provision(ctx, loc, clean)
@@ -745,6 +761,7 @@ ROUTES = {
 
 # Booqy Console's dev twin seeder may call this as the twin's owner (dev only,
 # shared/console_invoke.py); everything else is API Gateway as before.
+@super_access.guard
 @console_invoke.dev_twin_entry
 def handler(event, context=None):
     if isinstance(event, dict) and "requestContext" not in event:

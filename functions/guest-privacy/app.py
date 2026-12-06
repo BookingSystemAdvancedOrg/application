@@ -81,6 +81,7 @@ from shared import catering, consent, dynamo, feature_hooks, http, marketing, or
 from shared import tenant
 from shared import marketing_offer as offer
 from shared import reservations as r
+from shared import super_access
 
 logger = logging.getLogger()
 logger.setLevel(logging.INFO)
@@ -447,6 +448,7 @@ def _guests(ctx, method, path, event):
     return http.respond(200, _erase(ctx, email, phone))
 
 
+@super_access.guard
 def handler(event, context):
     method, path = http.route(event)
     try:

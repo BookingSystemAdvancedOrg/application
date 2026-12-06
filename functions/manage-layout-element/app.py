@@ -49,6 +49,7 @@ from shared import console_invoke, tenant
 from shared.auth import Unauthorized, get_claims, get_sub
 from shared.dynamo import table
 from shared.responses import json_response
+from shared import super_access
 
 ENVIRONMENT = os.environ["ENVIRONMENT"]
 LIVE_LAYOUT_ELEMENT_TABLE_NAME = os.environ[
@@ -756,6 +757,7 @@ def _delete_element(location_id, element_id):
 
 # Booqy Console's dev twin seeder may call this as the twin's owner (dev only,
 # shared/console_invoke.py); everything else is API Gateway as before.
+@super_access.guard
 @console_invoke.dev_twin_entry
 def handler(event, context):
     try:

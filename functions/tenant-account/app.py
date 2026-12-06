@@ -9,6 +9,7 @@ TRIGGER:
     POST  /tenant/terms/accept
     GET   /tenant/billing
     POST  /tenant/billing/card-session
+    GET   /tenant/booqy-access
 
 PURPOSE:
     The signed-in restaurant's own account: name, plan and what it allows,
@@ -82,6 +83,7 @@ from shared import console_invoke, dpa, staff_access, tenant, terms
 from shared import stripe_client, stripe_mode
 from shared.dynamo import table
 from shared.responses import json_response
+from shared import super_access, super_context
 
 ENVIRONMENT = os.environ["ENVIRONMENT"]
 TENANT_TABLE_NAME = os.environ["TENANT_TABLE_NAME"]
@@ -95,6 +97,7 @@ _ROUTES = {
     ("POST", "/tenant/terms/accept"),
     ("GET", "/tenant/billing"),
     ("POST", "/tenant/billing/card-session"),
+    ("GET", "/tenant/booqy-access"),
 }
 _EDITABLE = ("senderName", "replyToEmail", "branding", "notifications", "insights", "staffAccess")
 # Guest/restaurant messages (functions/notification, reservation-reminders).
@@ -210,11 +213,45 @@ def _free(row):
     return {"until": billing.get("freeUntil") or None}
 
 
+def _booqy_block(row):
+    block = row.get("booqyAccess") if isinstance(row.get("booqyAccess"), dict) else {}
+    return block.get("grants") or {}, block.get("sessions") or {}
+
+
+def _booqy_access(ctx, row):
+    """GET /tenant/booqy-access: which Booqy people may open this restaurant,
+    who is in now and what they did (docs/SUPER-ACCESS.md)."""
+    grants, sessions = _booqy_block(row)
+    now = datetime.now(timezone.utc)
+    log = table(super_access.log_table_name()).query(
+        KeyConditionExpression=Key("PK").eq(tenant.tenant_pk(ctx.tenant_id)),
+        ScanIndexForward=False, Limit=100).get("Items", [])
+    return _response(HTTPStatus.OK.value, {
+        "grants": sorted(({"name": g.get("name"), "grantedAt": g.get("grantedAt")} for g in grants.values()),
+                         key=lambda g: str(g["grantedAt"])),
+        "sessions": sorted(({"name": s.get("name"), "reason": s.get("reason"), "openedAt": s.get("openedAt"),
+                             "expiresAt": s.get("expiresAt")}
+                            for sub, s in sessions.items() if super_access.live_session(row, sub, now)),
+                           key=lambda s: str(s["openedAt"])),
+        "log": [{k: row.get(k) for k in ("at", "name", "reason", "method", "routeKey", "path", "outcome")}
+                for row in log],
+    }, headers={"Cache-Control": "no-store"})
+
+
+def _as_support(ctx, shown):
+    """What a Booqy super user gets: no subscription, no payment state."""
+    session = super_context.active() or {}
+    return {**shown, "free": None, "billing": None, "staffAccess": None,
+            "stripe": {"connected": False, "chargesEnabled": False, "payoutsEnabled": False,
+                       "detailsSubmitted": False},
+            "support": {"name": session.get("name"), "expiresAt": session.get("expiresAt")}}
+
+
 def _public_tenant(ctx, row):
     tenant_id, role = ctx.tenant_id, ctx.role
     stripe = row.get("stripe") or {}
     entitlements = row.get("entitlements") or {}
-    return {
+    shown = {
         "tenantId": tenant_id,
         "name": row.get("name"),
         "slug": row.get("slug"),
@@ -251,6 +288,7 @@ def _public_tenant(ctx, row):
         "staffAccess": staff_access.owner_view(row) if role == "owner_user" else None,
         "locations": _locations(ctx),
     }
+    return _as_support(ctx, shown) if ctx.super else shown
 
 
 def _days_until_due(name, default):
@@ -643,6 +681,7 @@ def _card_session(ctx, row):
 
 def _stripe_api_key():
     global _stripe_key
+    super_context.refuse_money("Stripe")
     if _stripe_key is None:
         secret = boto3.client("secretsmanager").get_secret_value(
             SecretId=os.environ["STRIPE_SECRET_ARN"]
@@ -697,6 +736,7 @@ def _account_link(ctx):
 
 # --- handler ------------------------------------------------------------------------
 
+@super_access.guard
 def handler(event, context):
     # Booqy Console (shared/console_invoke.py): the operator edits a staff
     # user's permissions (Users tab) with the owner's rules, nothing else.
@@ -732,6 +772,10 @@ def handler(event, context):
                 return _error(HTTPStatus.FORBIDDEN.value, "owner only")
             row = _fresh_profile(ctx.tenant_id)
             return _open_invoices(ctx, row) if method == "GET" else _card_session(ctx, row)
+        if path == "/tenant/booqy-access":
+            if not ctx.is_owner:
+                return _error(HTTPStatus.FORBIDDEN.value, "owner only")
+            return _booqy_access(ctx, _fresh_profile(ctx.tenant_id))
         if method == "GET":
             # Fresh, not the per-container cache: the owner must see a change
             # (an edit, a new location, Stripe onboarding) immediately.

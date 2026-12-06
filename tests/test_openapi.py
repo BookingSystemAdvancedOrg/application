@@ -86,6 +86,7 @@ EXPECTED_OPERATIONS = {
     "/tenant/dpa/accept": frozenset({"post"}),
     "/tenant/terms/accept": frozenset({"post"}),
     "/tenant/billing": frozenset({"get"}),
+    "/tenant/booqy-access": frozenset({"get"}),
     "/tenant/billing/card-session": frozenset({"post"}),
     "/site-config": frozenset({"get"}),
     "/translate": frozenset({"post"}),

@@ -8,6 +8,7 @@
   "/operators",
   "/mail",
   "/finance",
+  "/costs",
   "/website",
   "/reports",
   "/notifications",
@@ -869,6 +870,38 @@
    "kind": "guide"
   },
   {
+   "id": "aws-costs",
+   "route": "/costs",
+   "title": "Monthly AWS cost report",
+   "audience": "all",
+   "keywords": [
+    "visma",
+    "sie file",
+    "bookkeeping",
+    "cost report",
+    "monthly report",
+    "aws invoice",
+    "google drive"
+   ],
+   "answer": "AWS costs shows what last month's AWS bill came to and gives you the files for the bookkeeping: a SIE file for Visma, a PDF and a CSV. The report PDF can also go to Google Drive by itself every month.",
+   "steps": [
+    "Open AWS costs in the menu (on a phone, press your picture first).",
+    "Pick the month. Type the amount on the AWS invoice in kronor if you want the files to match it exactly.",
+    "Press Download for Visma and import the file in Visma, then attach the PDF and the AWS invoice."
+   ],
+   "actions": [
+    {
+     "id": "aws-costs-open",
+     "label": "Open AWS costs",
+     "to": "/costs",
+     "highlight": [
+      "help:nav:/costs"
+     ]
+    }
+   ],
+   "kind": "guide"
+  },
+  {
    "id": "finance-overview",
    "route": "/finance",
    "title": "Finance overview",
@@ -1441,6 +1474,18 @@
    "text": "Finance is in the menu.",
    "highlight": [
     "help:nav:/finance"
+   ],
+   "audience": "all"
+  },
+  {
+   "id": "nav:costs",
+   "kind": "page",
+   "route": "/costs",
+   "title": "AWS costs",
+   "where": "the menu",
+   "text": "AWS costs is in the menu.",
+   "highlight": [
+    "help:nav:/costs"
    ],
    "audience": "all"
   },
@@ -2231,6 +2276,78 @@
    "audience": "all"
   },
   {
+   "id": "components-DriveCard:google-drive:heading",
+   "kind": "element",
+   "route": "/costs",
+   "title": "Google Drive",
+   "where": "AWS costs",
+   "text": "",
+   "highlight": [
+    "help:card:google-drive"
+   ],
+   "audience": "all"
+  },
+  {
+   "id": "components-DriveCard:connect-google-drive:button",
+   "kind": "element",
+   "route": "/costs",
+   "title": "Connect Google Drive",
+   "where": "AWS costs",
+   "text": "",
+   "highlight": [
+    "text:Connect Google Drive"
+   ],
+   "audience": "all"
+  },
+  {
+   "id": "components-DriveCard:send-now:button",
+   "kind": "element",
+   "route": "/costs",
+   "title": "Send now",
+   "where": "AWS costs",
+   "text": "",
+   "highlight": [
+    "text:Send now"
+   ],
+   "audience": "all"
+  },
+  {
+   "id": "components-DriveCard:open-file:button",
+   "kind": "element",
+   "route": "/costs",
+   "title": "Open file",
+   "where": "AWS costs",
+   "text": "",
+   "highlight": [
+    "text:Open file"
+   ],
+   "audience": "all"
+  },
+  {
+   "id": "components-DriveCard:disconnect-google-drive:heading",
+   "kind": "element",
+   "route": "/costs",
+   "title": "Disconnect Google Drive?",
+   "where": "AWS costs",
+   "text": "",
+   "highlight": [
+    "text:Disconnect Google Drive?"
+   ],
+   "audience": "all"
+  },
+  {
+   "id": "components-DriveCard:disconnect:button",
+   "kind": "element",
+   "route": "/costs",
+   "title": "Disconnect",
+   "where": "AWS costs",
+   "text": "",
+   "highlight": [
+    "text:Disconnect"
+   ],
+   "audience": "all"
+  },
+  {
    "id": "components-PaymentsView:payments:outstanding:kpi",
    "kind": "element",
    "route": "/finance",
@@ -2639,6 +2756,54 @@
    "text": "",
    "highlight": [
     "text:Minutes per billing period"
+   ],
+   "audience": "all"
+  },
+  {
+   "id": "pages-CostsPage:aws-costs:page",
+   "kind": "page",
+   "route": "/costs",
+   "title": "AWS costs",
+   "where": "AWS costs",
+   "text": "",
+   "highlight": [
+    "text:AWS costs"
+   ],
+   "audience": "all"
+  },
+  {
+   "id": "pages-CostsPage:how-to-book-it:heading",
+   "kind": "element",
+   "route": "/costs",
+   "title": "How to book it",
+   "where": "AWS costs",
+   "text": "",
+   "highlight": [
+    "help:card:how-to-book-it"
+   ],
+   "audience": "all"
+  },
+  {
+   "id": "pages-CostsPage:to-pay:heading",
+   "kind": "element",
+   "route": "/costs",
+   "title": "To pay",
+   "where": "AWS costs",
+   "text": "",
+   "highlight": [
+    "help:card:to-pay"
+   ],
+   "audience": "all"
+  },
+  {
+   "id": "pages-CostsPage:amount-on-the-aws-invoice-sek:field",
+   "kind": "element",
+   "route": "/costs",
+   "title": "Amount on the AWS invoice (SEK)",
+   "where": "AWS costs",
+   "text": "",
+   "highlight": [
+    "text:Amount on the AWS invoice (SEK)"
    ],
    "audience": "all"
   },
@@ -3643,11 +3808,11 @@
    "audience": "all"
   },
   {
-   "id": "pages-TenantPage:overview:company:heading",
+   "id": "pages-TenantPage:company:heading",
    "kind": "element",
    "route": "/tenants/:tenantId",
    "title": "Company",
-   "where": "a customer's page, Overview tab",
+   "where": "a customer's page",
    "text": "",
    "highlight": [
     "help:card:company"
@@ -3655,11 +3820,11 @@
    "audience": "all"
   },
   {
-   "id": "pages-TenantPage:overview:street:field",
+   "id": "pages-TenantPage:street:field",
    "kind": "element",
    "route": "/tenants/:tenantId",
    "title": "Street",
-   "where": "a customer's page, Overview tab",
+   "where": "a customer's page",
    "text": "",
    "highlight": [
     "text:Street"
@@ -3667,11 +3832,11 @@
    "audience": "all"
   },
   {
-   "id": "pages-TenantPage:overview:postal-code:field",
+   "id": "pages-TenantPage:postal-code:field",
    "kind": "element",
    "route": "/tenants/:tenantId",
    "title": "Postal code",
-   "where": "a customer's page, Overview tab",
+   "where": "a customer's page",
    "text": "",
    "highlight": [
     "text:Postal code"
@@ -3679,11 +3844,11 @@
    "audience": "all"
   },
   {
-   "id": "pages-TenantPage:overview:city:field",
+   "id": "pages-TenantPage:city:field",
    "kind": "element",
    "route": "/tenants/:tenantId",
    "title": "City",
-   "where": "a customer's page, Overview tab",
+   "where": "a customer's page",
    "text": "",
    "highlight": [
     "text:City"
@@ -3691,11 +3856,11 @@
    "audience": "all"
   },
   {
-   "id": "pages-TenantPage:overview:internal-notes:field",
+   "id": "pages-TenantPage:internal-notes:field",
    "kind": "element",
    "route": "/tenants/:tenantId",
    "title": "Internal notes",
-   "where": "a customer's page, Overview tab",
+   "where": "a customer's page",
    "text": "",
    "highlight": [
     "text:Internal notes"
@@ -3703,11 +3868,11 @@
    "audience": "all"
   },
   {
-   "id": "pages-TenantPage:overview:at-a-glance:heading",
+   "id": "pages-TenantPage:at-a-glance:heading",
    "kind": "element",
    "route": "/tenants/:tenantId",
    "title": "At a glance",
-   "where": "a customer's page, Overview tab",
+   "where": "a customer's page",
    "text": "",
    "highlight": [
     "help:card:at-a-glance"
@@ -4083,6 +4248,18 @@
    "text": "",
    "highlight": [
     "help:card:delete-customer"
+   ],
+   "audience": "all"
+  },
+  {
+   "id": "pages-TenantPage:dismiss:button",
+   "kind": "element",
+   "route": "/tenants/:tenantId",
+   "title": "Dismiss",
+   "where": "a customer's page",
+   "text": "",
+   "highlight": [
+    "text:Dismiss"
    ],
    "audience": "all"
   },

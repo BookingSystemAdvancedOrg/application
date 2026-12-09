@@ -40,9 +40,19 @@ PURPOSE:
         a bounced/complained subscriber row loses the address but keeps the
         hashed block, like data-retention does
       * bookings, orders, catering requests: anonymised with the retention
-        rules (shared/retention.anonymise_update): receipt fields, company
-        invoice details and catering signatures stay (bokföringslagen,
-        signed contracts); S3 documents are untouched
+        rules (shared/retention.anonymise_update): receipt fields and company
+        invoice details stay (bokföringslagen); a catering signature keeps
+        its method, time, hashes and evidence key, not the guest's name or
+        masked personal number, and the signing order keeps only its reference
+      * catering signature evidence: the binding contract's locked package
+        in the documents bucket (signed/: the guest's BankID evidence with
+        name and personal number, the manifest, the signed PDF) is kept
+        until its Object Lock ends (contract and bookkeeping, BFL 7 kap. 2 §).
+        The row records it (privacyErasure {at, legalBasis, kept}) and the
+        answer lists it (keptEvidence). The unlocked files under offers/
+        (offer PDFs, a first signature's evidence of an offer never made
+        binding) are deleted, every version, when CATERING_DOCUMENTS_BUCKET_NAME
+        is set (documentsDeleted); the PDF of a signed version stays
       * still in progress (a coming booking, an open order, a catering
         request not yet delivered or closed) is kept and listed as "kept":
         the restaurant cancels it first, then erases again
@@ -59,14 +69,17 @@ ENV_VARS:
     ENVIRONMENT, TENANT_TABLE_NAME, LOCATION_TABLE_NAME, LOCATION_ID_INDEX_NAME,
     USER_TABLE_NAME, CONSENT_TABLE_NAME, MARKETING_TABLE_NAME (optional),
     RESERVATION_TABLE_NAME, ORDER_TABLE_NAME, CATERING_TABLE_NAME,
-    CATERING_REQUEST_HISTORY_TABLE_NAME (export: the guest's signing events)
+    CATERING_REQUEST_HISTORY_TABLE_NAME (export: the guest's signing events),
+    CATERING_DOCUMENTS_BUCKET_NAME (optional: erasure deletes unlocked offer files)
 
 AWS RESOURCE ACCESS:
     GetItem/UpdateItem on the tenant table (PROFILE); Query/PutItem/
     DeleteItem on the consent table (DeleteItem: erasure only); GetItem/UpdateItem/DeleteItem/Query on the marketing
     table; Query on the location table (own partition); Query/UpdateItem on
     the reservation, order and catering-requests tables; Query on the
-    catering-request-history table (export only).
+    catering-request-history table (export only); with the documents bucket:
+    s3:ListBucketVersions (prefix */offers/*) and s3:DeleteObjectVersion on
+    */offers/* (never signed/, which is locked).
 """
 
 import json
@@ -74,6 +87,7 @@ import logging
 import os
 from datetime import datetime, timedelta, timezone
 
+import boto3
 from boto3.dynamodb.conditions import Key
 from botocore.exceptions import BotoCoreError, ClientError
 
@@ -248,11 +262,81 @@ def _catering_export(item):
     IP and method)."""
     view = _no_prices({k: v for k, v in _export_view(catering.staff_view(item)).items()
                        if k not in _CATERING_INTERNAL})
+    view["signatureEvidence"] = _signature_evidence(item)
     request_id = item.get("requestId")
     if request_id and os.environ.get("CATERING_REQUEST_HISTORY_TABLE_NAME"):
         view["events"] = [{k: _plain(e[k]) for k in _GUEST_EVENT_FIELDS if e.get(k) is not None}
                           for e in catering.history(request_id) if e.get("by") in ("guest", "customer")]
     return view
+
+
+# What the guest's signature evidence file holds, per signing method (GDPR art. 15).
+_BANKID_CONTENTS = ["namn", "personnummer", "IP-adress och enhet", "den signerade texten", "BankID-signatur",
+                    "OCSP-svar"]
+_EVIDENCE_CONTENTS = {"bankid": _BANKID_CONTENTS, "simulator": _BANKID_CONTENTS,
+                      "simple_acceptance": ["namn", "roll", "IP-adress", "webbläsare", "den godkända texten"]}
+CONTRACT_BASIS = "avtal och bokföringslagen 7 kap. 2 §"
+
+
+def _signature_evidence(item):
+    """The guest's own signature evidence in the documents bucket: the file,
+    what it holds, whether it is locked and until when, the legal basis.
+    Never its contents: the full personal number stays in the locked file."""
+    s = item.get("signing") or {}
+    entry = (s.get("signatures") or {}).get("customer") or {}
+    sig = item.get("signature") or {}
+    key = entry.get("evidenceKey") or sig.get("evidenceKey")
+    if not key:
+        return []
+    method = entry.get("method") or sig.get("method")
+    out = {"file": str(key).rsplit("/", 1)[-1], "method": method,
+           "signedAt": entry.get("signedAt") or sig.get("signedAt"),
+           "contains": _EVIDENCE_CONTENTS.get(method, ["namn", "IP-adress", "underskriftsbevis"])}
+    if "/signed/" in str(key):
+        pdf = str(item.get("signedPdfKey") or "").rsplit("/", 1)[-1]
+        out.update({"locked": True, "alsoIn": [f for f in ("manifest.json", pdf) if f], "legalBasis": CONTRACT_BASIS})
+        if s.get("lockedUntil"):
+            out["lockedUntil"] = s["lockedUntil"]
+    else:
+        out["locked"] = False  # the first signature of an offer never made binding: erased with the offer files
+    return [out]
+
+
+def _erasure_note(evidence, now):
+    """privacyErasure on the row: what the erasure kept and why."""
+    locked = [e for e in evidence if e.get("locked")]
+    if not locked:
+        return None
+    return {"at": now, "legalBasis": CONTRACT_BASIS,
+            "kept": [{k: e[k] for k in ("file", "alsoIn", "lockedUntil") if e.get(k)} for e in locked]}
+
+
+def _offer_files_bucket():
+    """The documents bucket, when this function may erase unlocked offer
+    files there (CATERING_DOCUMENTS_BUCKET_NAME with ListBucketVersions and
+    DeleteObjectVersion on */offers/*); else None and S3 is left alone."""
+    return os.environ.get("CATERING_DOCUMENTS_BUCKET_NAME") or None
+
+
+def _delete_offer_files(tenant_id, item):
+    """Every version of the request's files under offers/ (offer PDFs and the
+    pending evidence of a first signature: unlocked, no legal value), except
+    the PDF of a signed version, which is kept like the locked package.
+    -> number of versions deleted."""
+    bucket = _offer_files_bucket()
+    if not bucket:
+        return 0
+    keep = (item.get("signing") or {}).get("pdfKey") if item.get("signedOfferVersion") else None
+    s3 = boto3.client("s3")
+    prefix = f"{tenant_id}/offers/{item['requestId']}/"
+    gone = []
+    for page in s3.get_paginator("list_object_versions").paginate(Bucket=bucket, Prefix=prefix):
+        for entry in (page.get("Versions") or []) + (page.get("DeleteMarkers") or []):
+            if entry["Key"] != keep:
+                gone.append({"Key": entry["Key"], "VersionId": entry["VersionId"]})
+    for start in range(0, len(gone), 1000):
+        s3.delete_objects(Bucket=bucket, Delete={"Objects": gone[start:start + 1000], "Quiet": True})
+    return len(gone)
 
 
 def _matches(item, email, phone):
@@ -348,8 +432,8 @@ def _in_progress(kind, item, today):
     return item.get("status") in _CATERING_IN_PROGRESS
 
 
-def _anonymise(name, kind, item, now):
-    expr, names, values = retention.anonymise_update(kind, item, now)
+def _anonymise(name, kind, item, now, note=None):
+    expr, names, values = retention.anonymise_update(kind, item, now, note=note)
     names["#pk"] = "PK"
     try:
         dynamo.table(name).update_item(
@@ -399,7 +483,8 @@ def _erase(ctx, email, phone):
     now = consent.now_iso()
     # A booking from yesterday (UTC) may still be today in Stockholm: one day of margin.
     today = (datetime.now(timezone.utc) - timedelta(days=1)).date().isoformat()
-    result = {"consentWithdrawn": [], "marketingRowsDeleted": 0, "anonymised": 0, "kept": []}
+    result = {"consentWithdrawn": [], "marketingRowsDeleted": 0, "anonymised": 0, "kept": [], "keptEvidence": [],
+              "documentsDeleted": 0}
     name = consent.table_name()
     if name:
         table = dynamo.table(name)
@@ -427,13 +512,24 @@ def _erase(ctx, email, phone):
                                    "date": item.get("date") or item.get("deliveryDate"),
                                    "id": item.get("reservationId") or item.get("orderId") or item.get("requestId")})
             continue
+        note = None
+        if kind == "catering":
+            # The locked contract evidence stays (contract and bookkeeping), and the
+            # row says so; the unlocked offer files go.
+            evidence = _signature_evidence(item)
+            note = _erasure_note(evidence, now)
+            if note:
+                result["keptEvidence"].append({"id": item.get("requestId"), "locationId": item["locationId"], **note})
+            result["documentsDeleted"] += _delete_offer_files(ctx.tenant_id, item)
         if item.get("anonymisedAt"):
             continue
-        result["anonymised"] += int(_anonymise(table_name, kind, item, now))
+        result["anonymised"] += int(_anonymise(table_name, kind, item, now, note))
     result["features"] = {f: {"erased": a.get("erased") or {}, "kept": a.get("kept") or {}}
                           for f, a in _hook(ctx, "privacy.erase", email, phone).items()}
     logger.info(json.dumps({"guestData": "erased", "tenantId": ctx.tenant_id, "anonymised": result["anonymised"],
-                            "kept": len(result["kept"]), "marketingRows": result["marketingRowsDeleted"],
+                            "kept": len(result["kept"]), "keptEvidence": len(result["keptEvidence"]),
+                            "documentsDeleted": result["documentsDeleted"],
+                            "marketingRows": result["marketingRowsDeleted"],
                             "channels": result["consentWithdrawn"], "features": result["features"]}))
     return result
 

@@ -1419,6 +1419,9 @@ def signing_open(item, role, now=None):
     if int(s.get("offerVersion") or 0) != int(item.get("currentOfferVersion") or 0) \
             or (s.get("signatures") or {}).get(role):
         return False
+    from shared import signing  # noqa: PLC0415 - catering stays importable without the signing modules
+    if signing.retired(s.get("order")):
+        return False  # nothing to collect: the party starts again with BankID (catering_signing.begin)
     session = ((s.get("order") or {}).get("sessions") or {}).get(role) or {}
     if session.get("signedAt"):
         return True  # a completion saved but not recorded (record() failed): a poll finishes it

@@ -55,6 +55,9 @@ def template(row, periods=None):
         "att laga, lämna ut och ta betalt för beställningen (avtal) och för bokföringen (rättslig förpliktelse).",
         "- Catering: kontaktuppgifter, eventuellt företag och leveransadress samt det du frågar efter. Vi behöver "
         "uppgifterna för att ta fram en offert på din begäran och leverera (åtgärder före avtal och avtal).",
+        "- Signering av cateringoffert med BankID: namn, personnummer, IP-adress och BankID:s signatur sparas som "
+        "bevis på avtalet (avtal och rättslig förpliktelse). Personnumret visas aldrig i offerten, i mejl eller "
+        "på webbplatsen.",
         "- Meddelanden om bokningar och beställningar: bekräftelser, kvitton, påminnelser och ändringar skickas "
         "till din e-post eller ditt telefonnummer (avtal). De påverkas inte av om du vill ha erbjudanden.",
         "- Allergier och liknande som du själv skriver i meddelandet används bara för att förbereda ditt besök.",
@@ -90,6 +93,9 @@ def template(row, periods=None):
         f"{periods['cancelledMonths']} månader.",
         f"- Kvitton och annat bokföringsunderlag sparas i {periods['accountingYears']} år enligt "
         "bokföringslagen, men utan dina kontaktuppgifter.",
+        f"- Ett signerat cateringavtal och beviset för signeringen sparas låst till och med 31 december "
+        f"{periods['accountingYears']} år efter leveransåret (bokföringslagen). Det tas inte bort tidigare, inte "
+        "heller om du ber oss radera dina uppgifter; allt annat om dig raderas då.",
         "- Samtycke till erbjudanden sparas så länge det gäller. Tar du tillbaka det sparar vi bara en "
         "anteckning om att du inte vill ha utskick, så att du inte får några av misstag.",
         "",

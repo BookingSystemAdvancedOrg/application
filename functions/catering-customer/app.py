@@ -19,8 +19,9 @@ TRIGGER:
                                        both with methods (offered card/swish/klarna) when known
     POST .../customer/change           {"message"} ask the restaurant to change the offer
     POST .../customer/reject           {"reason"} decline the offer
-    GET  .../customer/documents/{offer|signed|signature}   5-minute link to the offer PDF,
-                                       the signed copy or the signature evidence
+    GET  .../customer/documents/{offer|signed}   5-minute link to the offer PDF or the
+                                       signed copy (the signature evidence, with the
+                                       full personal number, is staff only: 404)
 
 PURPOSE:
     The guest's side. The guest signs exactly one offer version
@@ -327,9 +328,16 @@ def _reject(event):
     return http.respond(200, _view_of(ctx, c.load(item["locationId"], item["requestId"])))
 
 
+_GUEST_DOCUMENTS = ("offer", "signed")
+
+
 def _document(event):
     ctx, item = _context(event)
     doc_id = http.path_id(event, "docId")
+    if doc_id not in _GUEST_DOCUMENTS:
+        # The raw signature evidence (the full personal number) is staff only: the link
+        # token can be forwarded. The guest's own data is in the restaurant's export.
+        raise c.NotFound
     if doc_id == "offer" and not c.offer_at_customer(item):
         raise c.NotFound  # the guest sees a version only once it is sent (legacy: once the restaurant signed it)
     key, version = sign.document_ref(item, doc_id)

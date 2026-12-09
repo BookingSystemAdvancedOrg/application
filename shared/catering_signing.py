@@ -35,6 +35,20 @@ points at signed.pdf (the offer's pages unchanged plus a "Signaturer" page
 from catering-document) when it could be made, else at offer.pdf.
 (sealedPdfKey on requests signed through the former provider is still
 served as "signed".)
+
+Offers in flight on a provider that is no longer active (signing.retired):
+signatures already recorded stay; the stored order is replaced by a fresh
+one for the same document when a party starts (begin) or polls (poll:
+failed, hint cancelled, so the page offers to try again), and the webhook
+records nothing for it. Nobody meets a dead end; nothing of the old
+provider's state is trusted without BankID evidence.
+
+Retention: the package's lock (retain_until) ends with the bookkeeping
+period the repo documents for the request (docs/privacy.md section 2): 31
+December of the later of the signing and the delivery year plus 7 years in
+prod. The head keeps it as signing.lockedUntil (also in the manifest) for
+the guest export and erasure (functions/guest-privacy), which keep the
+locked evidence and erase the rest.
 """
 
 import base64
@@ -44,7 +58,7 @@ import logging
 import os
 import time
 import uuid
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta, timezone
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
 import boto3
@@ -52,7 +66,7 @@ from botocore.config import Config
 from botocore.exceptions import BotoCoreError, ClientError
 
 from shared import catering as c
-from shared import bankid, signing, site
+from shared import bankid, retention, signing, site
 
 logger = logging.getLogger()
 
@@ -122,22 +136,38 @@ def bucket():
     return os.environ["CATERING_DOCUMENTS_BUCKET_NAME"]
 
 
-def retain_until(now=None):
-    """DOCUMENT_LOCK_DAYS from now; with DOCUMENT_LOCK_YEAR_END (prod) rounded
-    up to the end of that calendar year, since Bokföringslagen counts the
-    7 years from the end of the year the record belongs to."""
-    until = (now or c.now_utc()) + timedelta(days=int(os.environ["DOCUMENT_LOCK_DAYS"]))
-    if os.environ.get("DOCUMENT_LOCK_YEAR_END") == "true":
-        until = until.replace(month=12, day=31, hour=23, minute=59, second=59, microsecond=0)
-    return until
+def retain_until(now=None, item=None):
+    """Until when a binding contract's evidence package is locked.
+
+    Dev: DOCUMENT_LOCK_DAYS from now (1 day, GOVERNANCE). Prod
+    (DOCUMENT_LOCK_YEAR_END): the bookkeeping period the repo documents for
+    the request itself (shared/retention.accounting_end, docs/privacy.md):
+    31 December of the year the contract belongs to plus DOCUMENT_LOCK_DAYS
+    in whole years (2557 = 7, Bokföringslagen 7 kap. 2 §). That year is the
+    later of the signing year and the delivery year, so a December signature
+    for a January delivery stays locked as long as the request's records."""
+    now = now or c.now_utc()
+    days = int(os.environ["DOCUMENT_LOCK_DAYS"])
+    if os.environ.get("DOCUMENT_LOCK_YEAR_END") != "true":
+        return now + timedelta(days=days)
+    year = now.year
+    delivery = retention.parse_day((item or {}).get("deliveryDate"))
+    if delivery and delivery.year > year:
+        year = delivery.year
+    end = retention.accounting_end(date(year, 1, 1), max(1, round(days / 365.25)))
+    return datetime(end.year, end.month, end.day, 23, 59, 59, tzinfo=timezone.utc)
 
 
-def put_locked(key, body, content_type):
+def lock_configured():
+    return bool(os.environ.get("DOCUMENT_LOCK_MODE") and os.environ.get("DOCUMENT_LOCK_DAYS"))
+
+
+def put_locked(key, body, content_type, until=None):
     """Writes an evidence object with its own retention (C7); -> its version id."""
     extra = {}
-    mode, days = os.environ.get("DOCUMENT_LOCK_MODE"), os.environ.get("DOCUMENT_LOCK_DAYS")
-    if mode and days:
-        extra = {"ObjectLockMode": mode, "ObjectLockRetainUntilDate": retain_until()}
+    if lock_configured():
+        extra = {"ObjectLockMode": os.environ["DOCUMENT_LOCK_MODE"],
+                 "ObjectLockRetainUntilDate": until or retain_until()}
     return _s3().put_object(Bucket=bucket(), Key=key, Body=body, ContentType=content_type,
                             ChecksumAlgorithm="SHA256", **extra).get("VersionId")
 
@@ -203,11 +233,23 @@ def _order_update(item, s, order, role):
     the role's session the caller read (its orderRef, or none), so two tabs
     can never overwrite each other's BankID order: ConditionalCheckFailed
     (a ClientError) when another request replaced it in between."""
-    prev = ((s.get("order") or {}).get("sessions") or {}).get(role) or {}
+    stored = s.get("order") or {}
+    prev = (stored.get("sessions") or {}).get(role) or {}
     names = {"#o": "order", "#r": role}
     values = {":o": order, ":v": int(s["offerVersion"])}
     condition = "signing.offerVersion = :v"
-    if prev.get("orderRef"):
+    if signing.retired(stored):
+        # Replacing a retired provider's order (whatever its sessions look like):
+        # still that order, so a renewal by another request is never overwritten.
+        names.pop("#r")
+        names["#p"] = "provider"
+        condition += " AND signing.#o.#p = :prov"
+        values[":prov"] = stored.get("provider")
+        if stored.get("ref"):
+            names["#ref"] = "ref"
+            condition += " AND signing.#o.#ref = :ref"
+            values[":ref"] = stored["ref"]
+    elif prev.get("orderRef"):
         condition += " AND signing.#o.sessions.#r.orderRef = :prev"
         values[":prev"] = prev["orderRef"]
     elif prev:  # the simulator's redirect session has no orderRef
@@ -264,7 +306,13 @@ def begin(item, role, ip, return_url=None, web=None):
     _turn(item, role)
     if (s.get("signatures") or {}).get(role):
         raise NotReady("already_signed")
-    result, order = signing.start(s["order"], role, ip, return_url, web)
+    order = s["order"]
+    renewed = signing.retired(order)
+    if renewed:
+        # An offer in flight from the retired provider: a fresh BankID order for the
+        # same document replaces it here (stored below, conditional on the old session).
+        order = _renewed(item, s)
+    result, order = signing.start(order, role, ip, return_url, web)
     if result.get("kind") == "signed":
         done = _complete(item, s, role, result, order, ip)
         if done["state"] == "busy":  # another request is recording it right now: poll status
@@ -282,8 +330,28 @@ def begin(item, role, ip, return_url=None, web=None):
         raise NotReady("signing_in_progress") from None
     now = c.now_utc()
     c.transact([c.audit_put(item["requestId"], f"signing_started_{role}", role, now,
-                            version=int(s["offerVersion"]), ip=ip, provider=order["provider"])])
+                            version=int(s["offerVersion"]), ip=ip, provider=order["provider"],
+                            replaced="provider_retired" if renewed else None)])
     return result
+
+
+def _renewed(item, s):
+    return signing.renew(s["order"], item["requestId"], s["offerVersion"], callback_url(item, s["order"]))
+
+
+def _drop_retired(item, s, role):
+    """A status poll on an order from the retired provider: the stale order
+    is replaced by a fresh one without sessions, and the page is told the
+    signing stopped (BankID's own `cancelled`: "Försök igen"), so the party
+    simply starts again with BankID instead of meeting a dead end."""
+    try:
+        _order_update(item, s, _renewed(item, s), role)
+    except ClientError as exc:
+        if not _conflict(exc):
+            raise  # a conflict: another request replaced it already
+    c.transact([c.audit_put(item["requestId"], f"signing_failed_{role}", role, c.now_utc(),
+                            hint="provider_retired")])
+    return {"state": "failed", "hint": "cancelled"}
 
 
 def poll(item, role, ip, _again=True, qr_only=False):
@@ -303,6 +371,8 @@ def poll(item, role, ip, _again=True, qr_only=False):
     s = _current(item)
     if (s.get("signatures") or {}).get(role):
         return {"state": "signed"}
+    if signing.retired(s["order"]):
+        return _drop_retired(item, s, role)
     if not ((s["order"].get("sessions") or {}).get(role)):
         raise NotReady("no_signing_started")  # e.g. a new version replaced the order being signed
     session = s["order"]["sessions"][role]
@@ -517,6 +587,7 @@ def record(item, role, signer, evidence, ip, order, run=None):
         signed_key, signed_version, signatures, manifest_version = package["result"]
         own = package["own"]
         now = package["now"]
+        until = package.get("until")
     else:
         _claim_finalize(item, s, run["ref"], now)
         try:
@@ -524,12 +595,13 @@ def record(item, role, signer, evidence, ip, order, run=None):
             own = [prefix + name for name in evidence]
             entry = _entry(signer, now, own)
             signatures = {**(s.get("signatures") or {}), role: entry}
+            until = retain_until(now, item) if lock_configured() else None
             signed_key, signed_version, signatures, manifest_version = _finalize(
-                item, s, signatures, prefix, pdf, evidence=evidence)
+                item, s, signatures, prefix, pdf, evidence=evidence, until=until)
         except Exception:
             _release_finalize(item, run["ref"])
             raise
-        run["package"] = {"version": version, "own": own, "now": now,
+        run["package"] = {"version": version, "own": own, "now": now, "until": until,
                           "result": (signed_key, signed_version, signatures, manifest_version)}
     customer = signatures[CUSTOMER]
     signature = {**{k: customer.get(k) for k in ("name", "personalNumberMasked", "role", "method", "evidenceKey")},
@@ -544,6 +616,9 @@ def record(item, role, signer, evidence, ip, order, run=None):
               ":mv": manifest_version or "-"}
     if role == RESTAURANT:
         sets.append("restaurantSignedAt = :now")
+    if until:  # the package's lock: what the guest export and an erasure report
+        sets.append("signing.lockedUntil = :lu")
+        values[":lu"] = c.iso(until)
     if cf and item.get("customerType") == c.PRIVATE:
         sets.append("payBy = :payBy")  # S4: online payment by the day before Leverans
         values[":payBy"] = c.pay_by(local_today(s, now), item.get("deliveryDate"))
@@ -600,7 +675,7 @@ def _pending_name(key):
     return key.rsplit("/", 1)[1].split("-", 1)[1]
 
 
-def _finalize(item, s, signatures, prefix, pdf, *, evidence=None):
+def _finalize(item, s, signatures, prefix, pdf, *, evidence=None, until=None):
     """The evidence package once the contract is binding: the signed PDF (a
     locked copy of the version the parties signed), the second party's
     evidence, the first party's evidence moved in from offers/ (either
@@ -622,15 +697,16 @@ def _finalize(item, s, signatures, prefix, pdf, *, evidence=None):
     pdf_version = None
     for name, body in files.items():
         version = put_locked(prefix + name, body,
-                             "application/pdf" if name.endswith(".pdf") else "application/json")
+                             "application/pdf" if name.endswith(".pdf") else "application/json", until)
         pdf_version = version if name == pdf_name else pdf_version
     manifest = {"requestId": item["requestId"], "offerVersion": int(s["offerVersion"]), "pdfSha256": s["pdfSha256"],
                 "signOrder": s.get("signOrder") or c.RESTAURANT_FIRST,
                 "files": {name: hashlib.sha256(body).hexdigest() for name, body in files.items()},
-                "signatures": signatures, "createdAt": c.iso(c.now_utc())}
+                "signatures": signatures, "createdAt": c.iso(c.now_utc()),
+                **({"lockedUntil": c.iso(until)} if until else {})}
     manifest_version = put_locked(prefix + "manifest.json",
                                   json.dumps(manifest, ensure_ascii=False, default=str).encode("utf-8"),
-                                  "application/json")
+                                  "application/json", until)
     return prefix + pdf_name, pdf_version, signatures, manifest_version
 
 
@@ -695,6 +771,10 @@ def apply_status(item):
     that has signed there but not here, in signing order (the order's
     parties list it: customer first for customer-first versions)."""
     s = _current(item)
+    if signing.retired(s["order"]):
+        # Nothing to re-read: the retired provider's state is never trusted or
+        # recorded without BankID evidence; the parties start again with BankID.
+        return []
     state = signing.status(s["order"])
     done = []
     for party in state["parties"]:

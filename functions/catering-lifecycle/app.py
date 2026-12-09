@@ -39,8 +39,12 @@ PURPOSE:
       on the provider's page after "Sista dag att signera" (customer first
       keeps it open until countersignBy). Without the provider secret, or
       when the cancel fails, the order is kept as staleSigningOrder and the
-      signing webhook cancels it at the provider's next callback. A
-      schedule for a request that moved on is a no-op.
+      signing webhook cancels it at the provider's next callback. An order
+      of a provider that is no longer active (shared/signing.py retired) is
+      never kept: nothing can close it. A schedule for a request that moved
+      on is a no-op. Reminders do not depend on the provider: the guest or
+      the restaurant who follows one to an offer in flight on a retired
+      provider starts again with BankID (catering_signing.begin renews it).
     - reminders (issue 5, M5), each a one-time schedule, each a notice when
       it fires and still applies (catering_messages.py sends it):
         owner-reminder-<id>  requested + ownerReminderHours: the request is
@@ -245,6 +249,9 @@ def _cancel_order(order, request_id):
     it could not (no provider secret here, or the provider failed)."""
     if order.get("provider") == "simulator":
         return True  # nothing open anywhere
+    from shared import signing  # noqa: PLC0415
+    if signing.retired(order):
+        return True  # a retired provider's order: nothing Booqy can (or needs to) close, never kept as stale
     if not os.environ.get("SIGNING_PROVIDER_SECRET_ARN"):
         logger.warning(json.dumps({"expire": "cancel_deferred", "requestId": request_id}))
         return False

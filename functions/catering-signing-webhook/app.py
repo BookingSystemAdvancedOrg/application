@@ -30,7 +30,9 @@ PURPOSE:
     signing_not_configured without recording the event (logged as info, no
     alarm: nothing can be signed there, and nobody calls back).
     Direct BankID does not call back (the parties poll); the simulator's
-    token path keeps the route exercised in dev.
+    token path keeps the route exercised in dev. A callback for an order of
+    a provider that is no longer active records nothing (200, no alarm):
+    the parties start again with BankID.
 
 ENV_VARS:
     ENVIRONMENT, TENANT_TABLE_NAME, LOCATION_TABLE_NAME, LOCATION_ID_INDEX_NAME,

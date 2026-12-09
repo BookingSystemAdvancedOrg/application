@@ -62,7 +62,17 @@ ORDER_GUEST_FIELDS = ("customerEmail", "customerPhone", "notes", "marketingOptIn
 # In-person card payments hold no guest data except a receipt address.
 CARD_GUEST_FIELDS = ("receiptEmail", "notice")
 CARD_RECEIPT_STATUSES = ("succeeded", "refunded")
-CATERING_GUEST_FIELDS = ("customerEmail", "customerPhone", "notes", "marketingOptIn", "language", "attribution")
+CATERING_GUEST_FIELDS = ("customerEmail", "customerPhone", "notes", "marketingOptIn", "language", "attribution",
+                         "signatory", "staleSigningOrder")
+# The guest's identity on the row's copies of a signature (the request head's
+# `signature` and signing.signatures.customer): removed, while method, time,
+# hashes and the evidence key stay. The signature evidence itself (name and
+# personal number from BankID) is kept locked in the documents bucket for the
+# bookkeeping period: contract and legal obligation, docs/privacy.md.
+CATERING_SIGNER_FIELDS = ("name", "personalNumberMasked")
+# What is left of the provider's signing order (parties with names and
+# e-mail, the summary with the guest's name, sessions): only its reference.
+CATERING_ORDER_KEPT = ("provider", "ref", "pdfSha256")
 # A private person's delivery address is personal data; a company's stays on
 # its invoice.
 CATERING_PRIVATE_FIELDS = ("deliveryAddress",)
@@ -304,9 +314,10 @@ def suppression_ttl(withdrawn_at, p):
     return int(end.timestamp()) + 7 * 86400
 
 
-def anonymise_update(kind, item, now_iso, ttl=None):
+def anonymise_update(kind, item, now_iso, ttl=None, note=None):
     """(UpdateExpression, names, values) that strips the guest's details
-    (and sets the row's expiry when `ttl` is given)."""
+    (and sets the row's expiry when `ttl` is given; `note`: why something
+    was kept, stored as privacyErasure)."""
     if kind == "card":
         present = [f for f in CARD_GUEST_FIELDS if f in item]
         names = {"#a": "anonymisedAt", **{f"#r{i}": f for i, f in enumerate(present)}}
@@ -321,15 +332,41 @@ def anonymise_update(kind, item, now_iso, ttl=None):
     present = [f for f in fields if f in item]
     names = {"#n": "customerName", "#a": "anonymisedAt"}
     values = {":n": ANONYMISED_NAME, ":a": now_iso}
-    expr = "SET #n = :n, #a = :a"
+    sets = ["#n = :n", "#a = :a"]
     if ttl:
         names["#ttl"] = "ttl"
         values[":ttl"] = ttl
-        expr += ", #ttl = :ttl"
-    if present:
-        removes = []
-        for i, f in enumerate(present):
-            names[f"#r{i}"] = f
-            removes.append(f"#r{i}")
+        sets.append("#ttl = :ttl")
+    if note:
+        names["#pe"] = "privacyErasure"
+        values[":pe"] = note
+        sets.append("#pe = :pe")
+    removes = []
+    for i, f in enumerate(present):
+        names[f"#r{i}"] = f
+        removes.append(f"#r{i}")
+    if kind == "catering":
+        _catering_signer(item, names, values, sets, removes)
+    expr = "SET " + ", ".join(sets)
+    if removes:
         expr += " REMOVE " + ", ".join(removes)
     return expr, names, values
+
+
+def _catering_signer(item, names, values, sets, removes):
+    """The guest's name and masked personal number off the row's signature
+    copies, and the signing order cut down to its reference."""
+    signature = item.get("signature") if isinstance(item.get("signature"), dict) else {}
+    for i, f in enumerate(f for f in CATERING_SIGNER_FIELDS if f in signature):
+        names["#sig"], names[f"#sigf{i}"] = "signature", f
+        removes.append(f"#sig.#sigf{i}")
+    s = item.get("signing") if isinstance(item.get("signing"), dict) else {}
+    customer = (s.get("signatures") or {}).get("customer") or {}
+    for i, f in enumerate(f for f in CATERING_SIGNER_FIELDS if f in customer):
+        names.update({"#sg": "signing", "#sgs": "signatures", "#sgc": "customer", f"#sgf{i}": f})
+        removes.append(f"#sg.#sgs.#sgc.#sgf{i}")
+    order = s.get("order")
+    if isinstance(order, dict) and set(order) - set(CATERING_ORDER_KEPT):
+        names.update({"#sg": "signing", "#sgo": "order"})
+        values[":sgo"] = {k: order[k] for k in CATERING_ORDER_KEPT if order.get(k) is not None}
+        sets.append("#sg.#sgo = :sgo")

@@ -6844,8 +6844,11 @@ paths:
         history, and the guest's bookings, orders and catering requests in
         every location of the restaurant, matched on e-mail (any case) or
         phone. Keys, link hashes and expiry fields are left out. A catering
-        request carries its signature (name, masked personal number, signedAt)
-        and the guest's own events (signing with IP and method). `features`
+        request carries its signature (name, masked personal number, signedAt),
+        signatureEvidence (the guest's evidence file in the documents bucket:
+        file, method, signedAt, what it contains, locked, lockedUntil,
+        legalBasis; never its contents) and the guest's own events (signing
+        with IP and method). `features`
         holds what each feature (guest register, reviews, gift cards, queue)
         stores about the guest, by feature id; 503 when a feature can't
         answer.
@@ -6889,9 +6892,15 @@ paths:
         GDPR art. 17. Withdraws marketing consent (source erasure; the next
         data-retention run keeps only a suppression record), deletes the
         subscriber and welcome-offer rows, and anonymises bookings, orders
-        and catering requests. Receipt fields, company invoice details and
-        catering signatures stay (bokföringslagen, signed contracts). Items
-        still in progress are kept and listed; cancel them first.
+        and catering requests. Receipt fields and company invoice details
+        stay (bokföringslagen). A binding catering contract's locked
+        signature evidence (BankID: name and personal number) stays until its
+        Object Lock ends (contract and bookkeeping): listed in keptEvidence
+        and recorded on the request as privacyErasure; the row's copies of
+        the guest's name and masked personal number go. Unlocked offer files
+        are deleted where the function has the documents bucket
+        (documentsDeleted). Items still in progress are kept and listed;
+        cancel them first.
       security:
         - bearerAuth: []
       x-required-groups: [owner_user]
@@ -6934,6 +6943,25 @@ paths:
                         status: {type: string}
                         date: {type: string, nullable: true}
                         id: {type: string}
+                  keptEvidence:
+                    type: array
+                    description: Catering contracts whose locked signature evidence is kept, and why.
+                    items:
+                      type: object
+                      properties:
+                        id: {type: string}
+                        locationId: {type: string}
+                        at: {type: string}
+                        legalBasis: {type: string}
+                        kept:
+                          type: array
+                          items:
+                            type: object
+                            properties:
+                              file: {type: string}
+                              alsoIn: {type: array, items: {type: string}}
+                              lockedUntil: {type: string}
+                  documentsDeleted: {type: integer, description: Versions of unlocked offer files deleted.}
         '400':
           description: Neither email nor phone, or an invalid one.
 
@@ -8023,14 +8051,14 @@ paths:
     parameters:
       - $ref: '#/components/parameters/LocationId'
       - {name: requestId, in: path, required: true, schema: {type: string, pattern: '^[0-9a-f]{32}$'}}
-      - {name: docId, in: path, required: true, schema: {type: string, enum: [offer, signed, signature]}}
+      - {name: docId, in: path, required: true, schema: {type: string, enum: [offer, signed]}}
       - {name: X-Order-Token, in: header, required: true, schema: {type: string, maxLength: 256}, description: "The token from the guest's link (the part after t= in the fragment)."}
     get:
       tags:
         - Catering
       summary: Download link for a document
       operationId: getCateringDocumentAsGuest
-      description: 'docId offer, signed or signature; a 5-minute presigned URL.'
+      description: 'docId offer or signed; a 5-minute presigned URL. The signature evidence (it holds the full personal number) is staff only: the link token can be forwarded.'
       security: []
       x-required-groups: []
       responses:

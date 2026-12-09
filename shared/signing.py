@@ -85,13 +85,17 @@ def _now():
 
 def create_order(request, offer, pdf_bytes, parties, callback_url=None):
     super_context.refuse_money("signing")
-    sha = hashlib.sha256(pdf_bytes).hexdigest()
+    return _new_order(request["requestId"], offer["version"], hashlib.sha256(pdf_bytes).hexdigest(),
+                      offer.get("summary") or "", parties, callback_url)
+
+
+def _new_order(request_id, version, sha, summary, parties, callback_url):
     token = secrets.token_urlsafe(24)
-    order = {
+    return {
         "provider": provider(),
-        "ref": f"{request['requestId']}-v{int(offer['version']):04d}-{token[:8]}",
+        "ref": f"{request_id}-v{int(version):04d}-{token[:8]}",
         "pdfSha256": sha,
-        "summary": offer.get("summary") or "",
+        "summary": summary,
         "parties": [{k: p.get(k) for k in ("role", "name", "email")} for p in parties],
         "callbackToken": token,
         "callbackUrl": f"{callback_url}&t={token}" if callback_url and "?" in callback_url
@@ -99,16 +103,34 @@ def create_order(request, offer, pdf_bytes, parties, callback_url=None):
         "sessions": {},
         "createdAt": _now(),
     }
-    return order
 
 
 ACTIVE_PROVIDERS = ("simulator", "bankid", "bankid_direct")
 
 
+def retired(order):
+    """An order stored by a provider this code no longer runs (offers in
+    flight when BankID replaced it): it can neither be started nor
+    collected. The callers replace it with renew() so the party simply
+    starts again with BankID; signatures already recorded on the request
+    (signing.signatures, with their evidence) stay valid."""
+    return bool(order) and order.get("provider") not in ACTIVE_PROVIDERS
+
+
+def renew(order, request_id, version, callback_url=None):
+    """A fresh order on the active provider for the same document (its hash,
+    summary and parties), without the retired order's sessions, ids or
+    callback token: nothing of the old provider is carried over or called."""
+    super_context.refuse_money("signing")
+    parties = [p for p in (order.get("parties") or []) if isinstance(p, dict) and p.get("role") in ROLES]
+    return _new_order(request_id, version, order["pdfSha256"], order.get("summary") or "",
+                      parties or [{"role": role} for role in ROLES], callback_url)
+
+
 def _active(order):
-    """An order from a retired provider (dev only) cannot be started
-    or collected here: refuse it (409 in the handlers, no alarm)."""
-    if order.get("provider") not in ACTIVE_PROVIDERS:
+    """Defence in depth: an order from a retired provider never reaches
+    BankID (the callers renew it first, catering_signing)."""
+    if retired(order):
         raise SigningRejected("provider_retired")
 
 

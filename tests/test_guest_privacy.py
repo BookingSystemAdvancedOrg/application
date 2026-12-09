@@ -238,7 +238,9 @@ def test_erase_anonymises_keeps_receipts_and_coming_bookings(env, guest):
     assert "customerPhone" not in order and order["totalAmount"] == 12900 and order["lines"]
     req = guest["catering"].get_item(Key={"PK": pk, "SK": "REQUEST#q1"})["Item"]
     assert "customerEmail" not in req and req["companyName"] == "Firma AB" and req["invoiceNumber"] == "F-1"
-    assert req["signature"]["name"] == "Anna Gäst" and req["deliveryAddress"] == {"street": "G 1"}
+    # The row's copy of the signature loses the guest's identity; the evidence keeps it (locked in S3).
+    assert req["signature"] == {"signedAt": "2025-01-03T10:00:00Z", "evidenceKey": "s3/key"}
+    assert req["deliveryAddress"] == {"street": "G 1"}
     assert env["marketing"].scan()["Items"] == []
     assert not consent.may_send(env["log"], TENANT_A, "email", "anna@example.se")
     latest = consent.latest(env["log"], TENANT_A, consent.subject(TENANT_A, "email", "anna@example.se"))

@@ -7582,7 +7582,7 @@ paths:
         '403': {$ref: '#/components/responses/Forbidden'}
         '404':
           description: Unknown location (or another tenant's), catering not in the plan, unknown request or wrong link token.
-        '409': {description: 'not_signable, already_signed, offer_expired (legacy), awaiting_customer (customer first: the customer has not signed yet), countersign_expired (customer first: countersignBy has passed), invoice_due_passed (the invoice date has passed: a new version is needed) or signing_<code>.'}
+        '409': {description: 'not_signable, already_signed, offer_expired (legacy), awaiting_customer (customer first: the customer has not signed yet), countersign_expired (customer first: countersignBy has passed), invoice_due_passed (the invoice date has passed: a new version is needed), signing_in_progress (another tab started an order at the same moment: keep polling) or signing_<code> (a BankID 400: alreadyInProgress, invalidParameters).'}
         '503': {description: 'signing_unavailable, or signing_not_configured (no signing provider set up in this environment yet).'}
 
   /locations/{locationId}/catering/requests/{requestId}/restaurant-sign/status:
@@ -7862,7 +7862,7 @@ paths:
         '400': {$ref: '#/components/responses/BadRequest'}
         '404':
           description: Unknown location (or another tenant's), catering not in the plan, unknown request or wrong link token.
-        '409': {description: 'not_signable, offer_changed (offerVersion is not the current version), awaiting_restaurant (legacy only), offer_expired, already_signed (also status customer_signed), invoice_due_passed (legacy, company) or signing_<code>.'}
+        '409': {description: 'not_signable, offer_changed (offerVersion is not the current version), awaiting_restaurant (legacy only), offer_expired, already_signed (also status customer_signed), invoice_due_passed (legacy, company), signing_in_progress (another tab started an order at the same moment: keep polling) or signing_<code> (a BankID 400: alreadyInProgress, invalidParameters).'}
         '429': {description: too_many_requests (Retry-After).}
         '503': {description: 'signing_unavailable, or signing_not_configured (no signing provider set up in this environment yet).'}
 
@@ -9552,13 +9552,15 @@ components:
         offerVersion: {type: integer, minimum: 1, description: 'The version the guest is looking at. Optional (older sites omit it); 409 offer_changed when it is not the current version.'}
     SignStart:
       type: object
-      required: [kind]
+      description: 'A new BankID order (kind bankid or redirect). When the party''s previous BankID order turns out signed in the app but never collected, it is recorded instead of a new order being started: the restaurant gets {state: signed, request} (as SignPoll), the guest {status: complete, request}.'
       properties:
         kind: {type: string, enum: [bankid, redirect]}
         url: {type: string, description: kind redirect.}
         autoStartToken: {type: string, description: kind bankid.}
         qrData: {type: string, description: 'kind bankid: the animated QR string (changes every second).'}
-        status: {type: string, enum: [pending], description: The guest's start only.}
+        status: {type: string, enum: [pending, complete], description: 'The guest''s start only: complete when an earlier order was signed in the app and is recorded now.'}
+        state: {type: string, enum: [signed], description: 'The restaurant''s start only: an earlier order was signed in the app and is recorded now.'}
+        request: {type: object, description: 'With status complete or state signed: the request (guest or staff view).'}
     SignPoll:
       type: object
       required: [state]
@@ -9755,11 +9757,11 @@ components:
     CateringRequest:
       type: object
       additionalProperties: true
-      description: 'The head item for staff (status: requested, offer_sent, customer_signed, change_requested, signed, confirmed, delivered, closed, declined, rejected, expired, cancelled; customer, Leverans (deliveryDate, deliveryTime), request snapshot with unit prices (lines[].percent and split when the guest split it), offer, offers (each with cleaningTrays, cleaningFeePerTray, invoiceDueDate, deliveryDate, deliveryTime, signOrder when set), history, signing {offerVersion, pdfSha256, restaurant?, customer?}, signOrder (customer_first; absent = legacy), nextSignOrder (customer_first or restaurant_first: the order the next locked version gets; staff responses of catering-offer only), restaurantSignedAt, customerSignedAt, sentToCustomerAt (the version reached the guest), validUntil (Sista dag att signera), countersignBy (customer first: the restaurant''s last day), invoiceDueDate (companies), payBy (private, customer first, once binding), cleaningTraysEstimate, capacityLeft, settings, paidWith (PaidWith, a private guest''s payment or a company invoice paid by card), refundFailed (RefundFailed[])).'
+      description: 'The head item for staff (status: requested, offer_sent, customer_signed, change_requested, signed, confirmed, delivered, closed, declined, rejected, expired, cancelled; customer, Leverans (deliveryDate, deliveryTime), request snapshot with unit prices (lines[].percent and split when the guest split it), offer, offers (each with cleaningTrays, cleaningFeePerTray, invoiceDueDate, deliveryDate, deliveryTime, signOrder when set), history, signing {offerVersion, pdfSha256, restaurant?, customer? (each {name, personalNumberMasked?, role?, method, signedAt})}, signingOpen (the restaurant''s BankID order started under 3 minutes ago is still open: poll restaurant-sign/status once), signOrder (customer_first; absent = legacy), nextSignOrder (customer_first or restaurant_first: the order the next locked version gets; staff responses of catering-offer only), restaurantSignedAt, customerSignedAt, sentToCustomerAt (the version reached the guest), validUntil (Sista dag att signera), countersignBy (customer first: the restaurant''s last day), invoiceDueDate (companies), payBy (private, customer first, once binding), cleaningTraysEstimate, capacityLeft, settings, paidWith (PaidWith, a private guest''s payment or a company invoice paid by card), refundFailed (RefundFailed[])).'
     CateringGuestView:
       type: object
       additionalProperties: true
-      description: 'The guest''s fields (status may be customer_signed: the guest signed, the restaurant signs next), request (CateringQuote, the guest projection), the current offer {version, lines [{name, quantity, kind}], deliveryFee, discountPercent, equipmentReturn, cleaningTrays?, cleaningFeePerTray?, cleaningFee, totalExVat, vat, vatRate, total, validUntil, invoiceDueDate? (company), deliveryDate, deliveryTime, message, terms, documentHash, sentAt}, canSign, canAccept, canPay, customerSigned, signOrder (customer_first; absent = legacy), invoiceDueDate (company), payBy (private, once binding), paymentTermsDays (company, older sites), documents [offer, signed], signedBy, signedMethod, paidWith (PaidWith). Never a unitPrice, pricePerPortion, pricePerGuest, subtotal or offer.totals.'
+      description: 'The guest''s fields (status may be customer_signed: the guest signed, the restaurant signs next), request (CateringQuote, the guest projection), the current offer {version, lines [{name, quantity, kind}], deliveryFee, discountPercent, equipmentReturn, cleaningTrays?, cleaningFeePerTray?, cleaningFee, totalExVat, vat, vatRate, total, validUntil, invoiceDueDate? (company), deliveryDate, deliveryTime, message, terms, documentHash, sentAt}, canSign, canAccept, signingOpen (a BankID order the guest started under 3 minutes ago is still open: poll sign/status once on load and when the page becomes visible again), canPay, customerSigned, signOrder (customer_first; absent = legacy), invoiceDueDate (company), payBy (private, once binding), paymentTermsDays (company, older sites), documents [offer, signed], signedBy, signedMethod, paidWith (PaidWith). Never a unitPrice, pricePerPortion, pricePerGuest, subtotal or offer.totals.'
     CateringDishInput:
       type: object
       additionalProperties: false

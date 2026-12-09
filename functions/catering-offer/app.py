@@ -536,8 +536,12 @@ def _restaurant_sign(event):
             raise c.InvalidState("invoice_due_passed")
     elif item.get("validUntil") and date.fromisoformat(item["validUntil"]) < today:
         raise c.InvalidState("offer_expired")
-    return http.respond(200, sign.begin(item, sign.RESTAURANT, http.source_ip(event),
-                                        sign.restaurant_return_url(item)))
+    result = sign.begin(item, sign.RESTAURANT, http.source_ip(event), sign.restaurant_return_url(item),
+                        signing.bankid.web_info(http.header(event, "origin") or http.header(event, "referer"),
+                                                http.header(event, "user-agent")))
+    if result.get("state") == "signed":  # the previous BankID order was signed in the app: recorded now
+        return http.respond(200, {"state": "signed", "request": _staff(c.load(location_id, item["requestId"]))})
+    return http.respond(200, result)
 
 
 def _restaurant_sign_status(event):
@@ -716,6 +720,7 @@ def handler(event, context):
     except c.Unavailable as exc:
         return http.error(503, exc.code)
     except signing.SigningRejected as exc:
+        logger.warning("SIGNING_REJECTED %s", json.dumps({"code": exc.code}))
         return http.error(409, f"signing_{exc.code}")
     except signing.SigningNotConfigured as exc:
         # No provider in this environment yet: expected, not an outage (no alarm).

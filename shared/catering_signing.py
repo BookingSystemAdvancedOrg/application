@@ -30,22 +30,28 @@ hashes, every object with its own Object Lock retention (DOCUMENT_LOCK_MODE /
 DOCUMENT_LOCK_DAYS; the bucket has no default lock). `signature` on the
 head is always the customer's. Each party's BankID evidence (the signed
 text, signature and OCSP response from BankID's collect) is the proof of
-that party's signature; no provider seals the PDF itself. (sealedPdfKey on
-requests signed through the former provider is still served as "signed".)
+that party's signature; no provider seals the PDF itself. signedPdfKey
+points at signed.pdf (the offer's pages unchanged plus a "Signaturer" page
+from catering-document) when it could be made, else at offer.pdf.
+(sealedPdfKey on requests signed through the former provider is still
+served as "signed".)
 """
 
+import base64
 import hashlib
 import json
 import logging
 import os
+import time
 from datetime import date, timedelta
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
 import boto3
+from botocore.config import Config
 from botocore.exceptions import BotoCoreError, ClientError
 
 from shared import catering as c
-from shared import signing, site
+from shared import bankid, signing, site
 
 logger = logging.getLogger()
 
@@ -184,15 +190,34 @@ def restaurant_signed(item):
     return bool(((item.get("signing") or {}).get("signatures") or {}).get(RESTAURANT))
 
 
-def _order_update(item, s, order):
+def _order_update(item, s, order, role):
     """Saves the provider's order state (sessions) without bumping the head
-    version, so polling never races the owner or the guest."""
+    version, so polling never races the owner or the guest. Conditional on
+    the role's session the caller read (its orderRef, or none), so two tabs
+    can never overwrite each other's BankID order: ConditionalCheckFailed
+    (a ClientError) when another request replaced it in between."""
+    prev = ((s.get("order") or {}).get("sessions") or {}).get(role) or {}
+    names = {"#o": "order", "#r": role}
+    values = {":o": order, ":v": int(s["offerVersion"])}
+    condition = "signing.offerVersion = :v"
+    if prev.get("orderRef"):
+        condition += " AND signing.#o.sessions.#r.orderRef = :prev"
+        values[":prev"] = prev["orderRef"]
+    elif prev:  # the simulator's redirect session has no orderRef
+        condition += " AND signing.#o.sessions.#r.startedAt = :prev"
+        values[":prev"] = prev.get("startedAt")
+    else:
+        condition += " AND attribute_not_exists(signing.#o.sessions.#r)"
     c.dynamo.table(c.requests_table()).update_item(
         Key=c.request_key(item["locationId"], item["requestId"]),
         UpdateExpression="SET signing.#o = :o",
-        ConditionExpression="signing.offerVersion = :v",
-        ExpressionAttributeNames={"#o": "order"},
-        ExpressionAttributeValues={":o": order, ":v": int(s["offerVersion"])})
+        ConditionExpression=condition,
+        ExpressionAttributeNames=names,
+        ExpressionAttributeValues=values)
+
+
+def _conflict(exc):
+    return isinstance(exc, ClientError) and exc.response.get("Error", {}).get("Code") == "ConditionalCheckFailedException"
 
 
 def callback_url(item, order=None):
@@ -224,20 +249,34 @@ def _turn(item, role):
         raise NotReady("awaiting_restaurant")
 
 
-def begin(item, role, ip, return_url=None):
+def begin(item, role, ip, return_url=None, web=None):
+    """-> the provider's start result ({"kind": "bankid", ...}), or
+    {"state": "signed"} when the party's previous BankID order turned out
+    complete (signed in the app, never collected): it is recorded instead."""
     s = _current(item)
     _turn(item, role)
     if (s.get("signatures") or {}).get(role):
         raise NotReady("already_signed")
-    result, order = signing.start(s["order"], role, ip, return_url)
-    _order_update(item, s, order)
+    result, order = signing.start(s["order"], role, ip, return_url, web)
+    if result.get("kind") == "signed":
+        return _complete(item, s, role, result, order, ip)
+    try:
+        _order_update(item, s, order, role)
+    except ClientError as exc:
+        if not _conflict(exc):
+            raise
+        # Another request (a double tap, a second tab) stored its order first: ours is
+        # never polled, so close it at BankID; the page keeps polling the stored one.
+        if order.get("provider") in ("bankid", "bankid_direct"):
+            bankid.cancel(order["sessions"][role])
+        raise NotReady("signing_in_progress") from None
     now = c.now_utc()
     c.transact([c.audit_put(item["requestId"], f"signing_started_{role}", role, now,
                             version=int(s["offerVersion"]), ip=ip, provider=order["provider"])])
     return result
 
 
-def poll(item, role, ip):
+def poll(item, role, ip, _again=True):
     """-> {"state": "pending", "hint", "qrData"} | {"state": "failed", "hint"} | {"state": "signed"}"""
     s = item.get("signing") or {}
     if (s.get("signatures") or {}).get(role) \
@@ -252,25 +291,115 @@ def poll(item, role, ip):
     if not ((s["order"].get("sessions") or {}).get(role)):
         raise NotReady("no_signing_started")  # e.g. a new version replaced the order being signed
     result, order = signing.collect(s["order"], role)
+    if result.get("gone") and _again:
+        # BankID no longer knows this order. Another poll (a second tab) may have
+        # collected it a moment ago and stored or recorded it, or another tab
+        # started a newer one: follow the stored state once before giving up.
+        seen = (s["order"].get("sessions") or {}).get(role) or {}
+        for wait in (0, 1):  # the other poll saves its completion right after its collect
+            time.sleep(wait)
+            fresh = c.load(item["locationId"], item["requestId"])
+            fs = fresh.get("signing") or {}
+            now_session = ((fs.get("order") or {}).get("sessions") or {}).get(role) or {}
+            if (fs.get("signatures") or {}).get(role) or now_session.get("signedAt") \
+                    or (now_session.get("orderRef") and now_session.get("orderRef") != seen.get("orderRef")):
+                return poll(fresh, role, ip, _again=False)
     if result["state"] == "pending":
         if order is not s["order"]:
-            _order_update(item, s, order)
+            try:
+                _order_update(item, s, order, role)
+            except ClientError as exc:
+                if not _conflict(exc):
+                    raise
+                return _pending_now(item, role, result)
         return {"state": "pending", "hint": result.get("hint"), "qrData": signing.qr(order, role)}
     if result["state"] == "failed":
-        _order_update(item, s, order)
+        try:
+            _order_update(item, s, order, role)
+        except ClientError as exc:
+            if not _conflict(exc):
+                raise
+            return _pending_now(item, role, result)  # a newer session replaced this one: keep it
         c.transact([c.audit_put(item["requestId"], f"signing_failed_{role}", role, c.now_utc(),
                                 hint=result.get("hint"))])
         return {"state": "failed", "hint": result.get("hint")}
-    try:
-        record(item, role, {**result["signer"], "method": order["sessions"][role].get("method") or "bankid"},
-               result.get("evidence") or {}, ip, order)
-    except c.InvalidState:
-        # The provider's callback recorded it a moment earlier (same signature).
-        fresh = c.load(item["locationId"], item["requestId"])
-        if ((fresh.get("signing") or {}).get("signatures") or {}).get(role):
+    return _complete(item, s, role, result, order, ip)
+
+
+def _pending_now(item, role, result):
+    """Pending on the session stored now (another request replaced ours)."""
+    fresh = c.load(item["locationId"], item["requestId"])
+    return {"state": "pending", "hint": result.get("hint") or "outstandingTransaction",
+            "qrData": signing.qr((fresh.get("signing") or {}).get("order") or {}, role)}
+
+
+def _evidence_of(item, s, role, result, order):
+    """The completion's evidence: fresh from the provider, or (a retry after
+    record() failed) read back from where _complete stored it."""
+    if result.get("evidence"):
+        return result["evidence"]
+    keys = ((order.get("sessions") or {}).get(role) or {}).get("evidenceKeys") or []
+    return {_pending_name(key): _read(key) for key in keys}
+
+
+def _complete(item, s, role, result, order, ip):
+    """A collect that answered complete. BankID hands out a completion only
+    once, so it is saved first (evidence under offers/, unlocked; the session
+    with signedAt and the evidence keys), and only then recorded: if record()
+    fails, the next poll finishes it from what was saved."""
+    version = int(s["offerVersion"])
+    evidence = _evidence_of(item, s, role, result, order)
+    session = (order.get("sessions") or {}).get(role) or {}
+    if result.get("evidence") and session.get("signedAt"):
+        pending = f"{item['tenantId']}/offers/{item['requestId']}/v{version:04d}-"
+        keys = [_put_pending(pending + name, body) for name, body in evidence.items()]
+        order = {**order, "sessions": {**order["sessions"], role: {**session, "evidenceKeys": keys}}}
+        try:
+            _order_update(item, s, order, role)
+        except ClientError as exc:
+            if not _conflict(exc):
+                raise
+            # Another tab replaced the session in between: the completion is still in
+            # hand, so record it anyway (record writes the order with it).
+    _audit_ip(item, role, evidence, ip)
+    signer = {**(result.get("signer") or {}), "method": session.get("method") or "bankid"}
+    for attempt in (1, 2):
+        try:
+            record(item, role, signer, evidence, ip, order)
             return {"state": "signed"}
-        raise
-    return {"state": "signed"}
+        except c.InvalidState:
+            # Recorded a moment earlier by another poll (same signature), or the head
+            # moved on (a reminder, a note): look again, then try once more.
+            fresh = c.load(item["locationId"], item["requestId"])
+            fs = fresh.get("signing") or {}
+            if (fs.get("signatures") or {}).get(role) and int(fs.get("offerVersion") or 0) == version:
+                return {"state": "signed"}
+            if attempt == 2 or int(fs.get("offerVersion") or 0) != version \
+                    or fresh.get("status") not in (c.OFFER_SENT, c.CUSTOMER_SIGNED):
+                raise
+            item, s = fresh, fs
+    raise AssertionError("unreachable")
+
+
+def _audit_ip(item, role, evidence, ip):
+    """BankID's same-device check: the device that signed (collect's
+    device.ipAddress) against the IP of the poll that completed it. A QR code
+    scanned on a phone differs by design, so this is only noted in the
+    history, never refused."""
+    body = evidence.get(f"{role}-bankid.json")
+    if not body or not ip:
+        return
+    try:
+        device = (json.loads(body).get("device") or {})
+    except ValueError:
+        return
+    signed_ip = device.get("ipAddress") if isinstance(device, dict) else None
+    if signed_ip and signed_ip != ip:
+        try:
+            c.transact([c.audit_put(item["requestId"], f"signing_ip_mismatch_{role}", role, c.now_utc(),
+                                    ip=ip, deviceIp=signed_ip)])
+        except (c.InvalidState, BotoCoreError, ClientError):
+            logger.warning(json.dumps({"signing": "ip_audit_failed", "requestId": item["requestId"]}))
 
 
 def accept(item, signer, ip, user_agent):
@@ -386,18 +515,62 @@ def _finalize(item, s, signatures, prefix, pdf, *, evidence=None):
             name = _pending_name(entry["evidenceKey"])
             files[name] = _read(entry["evidenceKey"])
             signatures = {**signatures, role: {**entry, "evidenceKey": prefix + name}}
+    shown = _with_signature_page(item, s, pdf, signatures, files)
+    if shown:
+        files["signed.pdf"] = shown
+    pdf_name = "signed.pdf" if shown else "offer.pdf"
     pdf_version = None
     for name, body in files.items():
         version = put_locked(prefix + name, body,
                              "application/pdf" if name.endswith(".pdf") else "application/json")
-        pdf_version = version if name == "offer.pdf" else pdf_version
+        pdf_version = version if name == pdf_name else pdf_version
     manifest = {"requestId": item["requestId"], "offerVersion": int(s["offerVersion"]), "pdfSha256": s["pdfSha256"],
                 "signOrder": s.get("signOrder") or c.RESTAURANT_FIRST,
                 "files": {name: hashlib.sha256(body).hexdigest() for name, body in files.items()},
                 "signatures": signatures, "createdAt": c.iso(c.now_utc())}
     put_locked(prefix + "manifest.json", json.dumps(manifest, ensure_ascii=False, default=str).encode("utf-8"),
                "application/json")
-    return prefix + "offer.pdf", pdf_version, signatures
+    return prefix + pdf_name, pdf_version, signatures
+
+
+def _with_signature_page(item, s, pdf, signatures, files):
+    """"Signerad offert (PDF)": the signed offer's pages unchanged plus a
+    "Signaturer" page (catering-document): who signed, when, how, the hash
+    and BankID's orderRef. offer.pdf stays the exact bytes that were signed.
+    None (the offer PDF is served as before) where catering-document can't
+    be called (catering-customer, legacy order) or fails: never blocks binding."""
+    function = os.environ.get("CATERING_DOCUMENT_FUNCTION_NAME")
+    if not function:
+        return None
+    rows = []
+    for role in (CUSTOMER, RESTAURANT):
+        entry = signatures.get(role) or {}
+        if not entry:
+            continue
+        order_ref = None
+        try:
+            order_ref = json.loads(files.get(f"{role}-bankid.json") or b"{}").get("bankidOrderRef")
+        except ValueError:
+            pass
+        rows.append({"role": role, "name": entry.get("name"), "personalNumberMasked": entry.get("personalNumberMasked"),
+                     "method": entry.get("method"), "signedAt": entry.get("signedAt"), "bankidOrderRef": order_ref})
+    payload = {"mode": "signed_appendix", "requestId": item["requestId"],
+               "pdf": base64.b64encode(pdf).decode("ascii"),
+               "appendix": {"offerVersion": int(s["offerVersion"]), "pdfSha256": s["pdfSha256"], "signatures": rows}}
+    try:
+        client = boto3.client("lambda", config=Config(connect_timeout=3, read_timeout=12, retries={"max_attempts": 0}))
+        response = client.invoke(FunctionName=function, Payload=json.dumps(payload, default=str).encode("utf-8"))
+        body = json.loads(response["Payload"].read() or b"{}")
+        if response.get("FunctionError") or not body.get("appendix"):
+            raise ValueError(str(body.get("errorMessage") or "no appendix")[:200])
+        shown = base64.b64decode(body["pdf"])
+        if hashlib.sha256(shown).hexdigest() != body.get("sha256"):
+            raise ValueError("appendix hash mismatch")
+        return shown
+    except Exception as exc:  # noqa: BLE001 - the appendix is a convenience, the evidence is the proof
+        logger.warning(json.dumps({"signing": "appendix_failed", "requestId": item["requestId"],
+                                   "error": type(exc).__name__}))
+        return None
 
 
 def apply_status(item):
@@ -413,7 +586,7 @@ def apply_status(item):
             if result["state"] != "signed":
                 break
             record(item, party["role"], {**(result.get("signer") or {}), "method": party.get("method") or "provider"},
-                   result.get("evidence") or {}, None, order)
+                   _evidence_of(item, s, party["role"], result, order), None, order)
             done.append(party["role"])
             item = c.load(item["locationId"], item["requestId"])
             if item.get("status") not in (c.OFFER_SENT, c.CUSTOMER_SIGNED):

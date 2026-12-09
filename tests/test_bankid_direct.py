@@ -211,15 +211,16 @@ def test_cert_check_emits_nothing_for_the_simulator_or_without_a_provider(env, c
     assert _emf_lines(capsys.readouterr().out) == []
 
 
-def test_cert_check_never_raises(env, capsys, caplog):  # noqa: F811
-    def broken(now=None):
-        raise RuntimeError("boom")
-    env.monkeypatch.setattr(bankid, "cert_days_left", broken)
+def test_a_broken_cert_check_fails_the_invocation_so_the_errors_alarm_fires(env, capsys, caplog):  # noqa: F811
+    boto3.client("secretsmanager", region_name=REGION).put_secret_value(
+        SecretId="signing", SecretString=json.dumps({"provider": "bankid_direct", "environment": "test",
+                                                     "certPem": "junk", "keyPem": "junk"}))
+    bankid.reset_cache()
     capsys.readouterr()
-    with caplog.at_level(logging.INFO):
-        assert env.m["lifecycle"].handler({"action": "cert_check"}, None) == {"result": "failed"}
+    with caplog.at_level(logging.INFO), pytest.raises(bankid.SigningUnavailable):
+        env.m["lifecycle"].handler({"action": "cert_check"}, None)
     assert _emf_lines(capsys.readouterr().out) == []
-    assert "SIGNING_UNAVAILABLE" not in caplog.text
+    assert '"certCheck": "failed"' in caplog.text
 
 
 # --- not configured: 503 signing_not_configured, no alarm ------------------------------
@@ -325,7 +326,7 @@ def test_bankid_gets_base64_utf8_visible_data_and_the_full_hash(secret, monkeypa
     secret({"provider": "bankid_direct", "environment": "test"})
     calls = []
 
-    def fake_call(path, body):
+    def fake_call(path, body, **_):
         calls.append(body)
         return {"orderRef": "r", "autoStartToken": "a", "qrStartToken": "q", "qrStartSecret": "s"}
     monkeypatch.setattr(bankid, "_call", fake_call)

@@ -165,9 +165,19 @@ def _sign(event):
     _offer_still_valid(item, ctx.location, c.now_utc())
     _binding_checks(item, ctx.location, c.now_utc())
     _guard(event, item, "sign")
-    return http.respond(200, {"status": "pending", **sign.begin(item, sign.CUSTOMER, http.source_ip(event),
-                                                                 sign.customer_return_url(ctx.tenant_id, ctx.tenant,
-                                                                                          item))})
+    result = sign.begin(item, sign.CUSTOMER, http.source_ip(event),
+                        sign.customer_return_url(ctx.tenant_id, ctx.tenant, item), _web(event))
+    if result.get("state") == "signed":  # the previous BankID order was signed in the app: recorded now
+        logger.info(json.dumps({"catering": "signed", "requestId": item["requestId"]}))
+        return http.respond(200, {"status": "complete",
+                                  "request": _view_of(ctx, c.load(item["locationId"], item["requestId"]))})
+    return http.respond(200, {"status": "pending", **result})
+
+
+def _web(event):
+    """BankID's web object (risk checks): the site's host and the user agent."""
+    return signing.bankid.web_info(http.header(event, "origin") or http.header(event, "referer"),
+                                   http.header(event, "user-agent"))
 
 
 def _sign_status(event):
@@ -346,6 +356,7 @@ def handler(event, context):
     except request_guard.Limited as exc:
         return http.respond(429, {"error": "too_many_requests"}, {"Retry-After": str(exc.retry_after)})
     except signing.SigningRejected as exc:
+        logger.warning("SIGNING_REJECTED %s", json.dumps({"code": exc.code}))
         return http.error(409, f"signing_{exc.code}")
     except signing.SigningNotConfigured as exc:
         # No provider in this environment yet: expected, not an outage (no alarm).

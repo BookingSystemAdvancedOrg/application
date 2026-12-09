@@ -11,8 +11,9 @@ TRIGGER:
       left on the BankID RP certificate (shared/bankid.py cert_days_left)
       as the CloudWatch metric Booqy/<ENVIRONMENT> BankIdCertDaysLeft
       (embedded metric format log line, no API call). Nothing is emitted
-      for the simulator or when no signing provider is configured. Never
-      raises: a broken setup is logged as a warning.
+      for the simulator or when no signing provider is configured. A
+      configured but broken setup (unreadable certPem or secret) raises,
+      so the lifecycle errors alarm fires.
 
 PURPOSE:
     Reacts to status changes of a catering request (shared/catering.py):
@@ -383,13 +384,16 @@ def _record(record, function_arn):
 
 
 def _cert_check():
-    """Emits BankIdCertDaysLeft once; never raises."""
+    """Emits BankIdCertDaysLeft once. Not configured stays quiet; a configured
+    provider whose certificate or secret can't be read raises, so the
+    invocation fails: the catering-lifecycle errors alarm fires and the
+    scheduler retries, then dead-letters (no silent day without a datapoint)."""
     try:
         from shared import bankid  # noqa: PLC0415 - only this action needs it
         days = bankid.cert_days_left()
-    except Exception as exc:  # noqa: BLE001 - a scheduled check must not fail the invocation
+    except Exception as exc:
         logger.warning(json.dumps({"certCheck": "failed", "error": type(exc).__name__}))
-        return "failed"
+        raise
     if days is None:
         logger.info(json.dumps({"certCheck": "not_configured"}))
         return "not_configured"

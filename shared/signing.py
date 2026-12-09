@@ -23,12 +23,18 @@ versions locked before that.
 
     create_order(request, offer, pdf_bytes, parties, callback_url) -> order
         parties: [{"role": "restaurant" | "customer", "name", "email", "company"?, "returnUrl"?}]
-    start(order, role, end_user_ip, return_url) -> (result, order)
+    start(order, role, end_user_ip, return_url, web=None) -> (result, order)
         return_url: where a provider's own signing page sends the party back
-        (the simulator's redirect mode)
+        (the simulator's redirect mode); web: bankid.web_info(...)
         result {"kind": "bankid", "autoStartToken", "qrData"} | {"kind": "redirect", "url"}
+        | {"kind": "signed", "state": "signed", "signer", "evidence"}: the party's
+        previous BankID order turned out complete (signed in the app, never
+        collected); the caller records it instead of a new order being started
     collect(order, role) -> (result, order)
-        result {"state": "pending" | "signed" | "failed", "hint"?, "signer"?, "evidence"?}
+        result {"state": "pending" | "signed" | "failed", "hint"?, "signer"?, "evidence"?, "gone"?}
+        gone: BankID no longer knows the orderRef (cancelled, expired from
+        collect, or already collected by another poll); state "failed",
+        hint "expiredTransaction"
         signer {"name", "personalNumberMasked"}; evidence {filename: bytes}: the
         BankID completion data (signature, OCSP response) per signature
     qr(order, role) -> the current BankID QR string (kind "bankid" only)
@@ -51,6 +57,7 @@ sentence; userNonVisibleData carries the full PDF SHA-256.
 import base64
 import hashlib
 import json
+import re
 import secrets
 import time
 
@@ -59,6 +66,7 @@ from shared.bankid import SigningNotConfigured, SigningRejected, SigningUnavaila
 from shared import super_context
 
 ROLES = ("restaurant", "customer")
+_OLD_COLLECT_TIMEOUT = 4  # seconds: start() = collect old + cancel + sign, under the Lambda's 28 s
 _ROLE_TEXT = {"restaurant": "Restaurangen godkänner offerten.", "customer": "Jag godkänner offerten och villkoren."}
 
 
@@ -112,12 +120,15 @@ def _party(order, role):
 
 VISIBLE_MAX = 1500  # characters of userVisibleData, far below BankID's 40 000 bytes of base64
 _MARKDOWN = str.maketrans({ch: " " for ch in "*#|`\\_~[]<>\r\n\t"})
+# simpleMarkdownV1 only allows U+0020-U+007E and U+00A0-U+FFEF (plus tab, CR, LF,
+# which plain() removes anyway): anything else makes /sign answer invalidParameters.
+_OUTSIDE_BANKID = re.compile("[^\u0020-\u007e\u00a0-\uffef]")
 
 
 def plain(text):
     """A value (a name) safe inside simpleMarkdownV1: no markup characters,
-    one line."""
-    return " ".join(str(text or "").translate(_MARKDOWN).split())
+    nothing outside BankID's character set, one line."""
+    return " ".join(_OUTSIDE_BANKID.sub(" ", str(text or "").translate(_MARKDOWN)).split())
 
 
 def _visible_text(order, role):
@@ -134,7 +145,7 @@ def _visible_text(order, role):
     return summary + tail
 
 
-def start(order, role, end_user_ip, return_url=None):
+def start(order, role, end_user_ip, return_url=None, web=None):
     _active(order)
     _party(order, role)
     sessions = dict(order.get("sessions") or {})
@@ -150,8 +161,21 @@ def start(order, role, end_user_ip, return_url=None):
     else:
         old = sessions.get(role)
         if old and old.get("orderRef"):
-            bankid.cancel(old)
-        session = {"kind": "bankid", **bankid.start(end_user_ip, _visible_text(order, role), order["pdfSha256"])}
+            # The party may have signed the old order in the app without any page
+            # collecting it (tab discarded, closed): collect it before cancelling, so
+            # a finished signature is recorded instead of thrown away.
+            try:
+                previous = bankid.collect(old, timeout=_OLD_COLLECT_TIMEOUT)
+            except SigningRejected:
+                previous = {"status": "failed"}  # BankID no longer knows it: start afresh
+            except SigningUnavailable:
+                previous = {"status": "unknown"}  # not reachable now: still try to close it
+            if previous.get("status") == "complete":
+                result, done = _completed(order, role, old, previous)
+                return {"kind": "signed", **result}, done
+            if previous.get("status") != "failed":
+                bankid.cancel(old)
+        session = {"kind": "bankid", **bankid.start(end_user_ip, _visible_text(order, role), order["pdfSha256"], web)}
     sessions[role] = session
     result = {"kind": "bankid", "autoStartToken": session["autoStartToken"], "qrData": bankid.qr_data(session)}
     return result, {**order, "sessions": sessions}
@@ -168,8 +192,12 @@ def _signed(order, role, session, signer, evidence, method):
     return {"state": "signed", "signer": signer, "evidence": evidence}, {**order, "sessions": sessions}
 
 
-def _evidence_file(order, role, completion):
-    body = {"orderRef": order["ref"], "role": role, "pdfSha256": order["pdfSha256"], "provider": order["provider"],
+def _evidence_file(order, role, session, completion):
+    """{role}-bankid.json: Booqy's reference (signingRef) and BankID's own
+    orderRef (what BankID and SEB look a transaction up by), never the
+    session's qrStartSecret or autoStartToken."""
+    body = {"signingRef": order["ref"], "bankidOrderRef": session.get("orderRef"), "role": role,
+            "pdfSha256": order["pdfSha256"], "provider": order["provider"], "collectedAt": _now(),
             "visibleText": _visible_text(order, role), **completion}
     return {f"{role}-bankid.json": json.dumps(body, ensure_ascii=False, default=str).encode("utf-8")}
 
@@ -187,22 +215,35 @@ def collect(order, role):
         completion = {"user": {"name": "Test Testsson", "personalNumber": "190000000000"},
                       "signature": base64.b64encode(b"<simulated/>").decode(), "ocspResponse": "", "simulated": True}
         if session["kind"] == "redirect":
-            return _signed(order, role, session, signer, _evidence_file(order, role, completion), "simulator")
+            return _signed(order, role, session, signer, _evidence_file(order, role, session, completion), "simulator")
         if int(session.get("polls") or 0) < 1:
             pending = {**session, "polls": int(session.get("polls") or 0) + 1}
             return {"state": "pending", "hint": "outstandingTransaction"}, {**order, "sessions": {**sessions, role: pending}}
-        return _signed(order, role, session, signer, _evidence_file(order, role, completion), "simulator")
-    result = bankid.collect(session)
+        return _signed(order, role, session, signer, _evidence_file(order, role, session, completion), "simulator")
+    try:
+        result = bankid.collect(session)
+    except SigningRejected as exc:
+        if exc.code != "invalidParameters":
+            raise
+        # BankID no longer knows the order: cancelled, past its collect window
+        # (3 minutes after completion) or collected already by another poll.
+        rest = {k: v for k, v in sessions.items() if k != role}
+        return {"state": "failed", "hint": "expiredTransaction", "gone": True}, {**order, "sessions": rest}
     if result["status"] == "pending":
         return {"state": "pending", "hint": result.get("hintCode")}, order
     if result["status"] != "complete":
         rest = {k: v for k, v in sessions.items() if k != role}
         return {"state": "failed", "hint": result.get("hintCode")}, {**order, "sessions": rest}
+    return _completed(order, role, session, result)
+
+
+def _completed(order, role, session, result):
+    """A BankID collect that answered complete -> the signed result."""
     done = result["completion"]
     signer = {"name": done.get("name"), "personalNumberMasked": bankid.mask_personal_number(done.get("personalNumber"))}
     completion = {"user": {"name": done.get("name"), "personalNumber": done.get("personalNumber")},
                   **{k: done.get(k) for k in ("signature", "ocspResponse", "bankIdIssueDate", "stepUp", "device")}}
-    return _signed(order, role, session, signer, _evidence_file(order, role, completion), "bankid")
+    return _signed(order, role, session, signer, _evidence_file(order, role, session, completion), "bankid")
 
 
 def cancel(order):

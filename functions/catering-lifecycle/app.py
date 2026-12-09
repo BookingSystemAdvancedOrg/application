@@ -7,6 +7,12 @@ TRIGGER:
       {"action": "expire", "kind": "request" | "offer", "locationId", "requestId"}
     - {"action": "reconcile", ...} from dlq-replay (logged; per-record
       replays cover the rest)
+    - {"action": "cert_check"} daily from an EventBridge schedule: the days
+      left on the BankID RP certificate (shared/bankid.py cert_days_left)
+      as the CloudWatch metric Booqy/<ENVIRONMENT> BankIdCertDaysLeft
+      (embedded metric format log line, no API call). Nothing is emitted
+      for the simulator or when no signing provider is configured. Never
+      raises: a broken setup is logged as a warning.
 
 PURPOSE:
     Reacts to status changes of a catering request (shared/catering.py):
@@ -57,12 +63,14 @@ ENV_VARS:
     CATERING_REQUESTS_TABLE_NAME, CATERING_REQUEST_HISTORY_TABLE_NAME,
     STRIPE_SECRET_ARN, STRIPE_API_VERSION,
     SCHEDULE_GROUP_NAME, SCHEDULER_INVOKE_ROLE_ARN, SCHEDULER_DLQ_ARN,
-    SIGNING_PROVIDER_SECRET_ARN (optional: cancels the provider document of an expired offer)
+    SIGNING_PROVIDER_SECRET_ARN (optional: cancels the open BankID order of an expired offer;
+    cert_check reads the RP certificate from it)
 """
 
 import json
 import logging
 import os
+import time
 from datetime import date, datetime, time as dtime, timedelta, timezone
 from zoneinfo import ZoneInfo
 
@@ -374,6 +382,31 @@ def _record(record, function_arn):
     return "nothing"
 
 
+def _cert_check():
+    """Emits BankIdCertDaysLeft once; never raises."""
+    try:
+        from shared import bankid  # noqa: PLC0415 - only this action needs it
+        days = bankid.cert_days_left()
+    except Exception as exc:  # noqa: BLE001 - a scheduled check must not fail the invocation
+        logger.warning(json.dumps({"certCheck": "failed", "error": type(exc).__name__}))
+        return "failed"
+    if days is None:
+        logger.info(json.dumps({"certCheck": "not_configured"}))
+        return "not_configured"
+    try:
+        print(json.dumps({
+            "_aws": {"Timestamp": int(time.time() * 1000), "CloudWatchMetrics": [{
+                "Namespace": f"Booqy/{os.environ.get('ENVIRONMENT', 'dev')}", "Dimensions": [[]],
+                "Metrics": [{"Name": "BankIdCertDaysLeft", "Unit": "Count"}]}]},
+            "BankIdCertDaysLeft": days,
+        }))
+    except Exception as exc:  # noqa: BLE001
+        logger.warning(json.dumps({"certCheck": "emit_failed", "error": type(exc).__name__}))
+        return "failed"
+    logger.info(json.dumps({"certCheck": "ok", "daysLeft": days}))
+    return "emitted"
+
+
 def handler(event, context):
     function_arn = getattr(context, "invoked_function_arn", None) or os.environ.get("SELF_ARN", "")
     if isinstance(event, dict) and event.get("action") == "expire":
@@ -384,6 +417,8 @@ def handler(event, context):
         result = _remind(event)
         logger.info(json.dumps({"remind": event.get("requestId"), "kind": event.get("kind"), "result": result}))
         return {"result": result}
+    if isinstance(event, dict) and event.get("action") == "cert_check":
+        return {"result": _cert_check()}
     if isinstance(event, dict) and event.get("action") == "reconcile":
         logger.warning(json.dumps({"reconcile": "requested", "source": event.get("source")}))
         return {"result": "logged"}

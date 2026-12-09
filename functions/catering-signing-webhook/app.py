@@ -10,8 +10,7 @@ PURPOSE:
     callback is never trusted:
       1. the request is loaded from l/r and its current signing order must
          verify the callback (shared/signing.py verify_webhook: the order's
-         own random token in constant time, or the provider's signature);
-         anything else is 401
+         own random token in constant time); anything else is 401
       2. an event already handled (AUDIT#SIGNING#<eventId> in the history)
          answers 200 and stops
       3. the order's state is read again from the provider and every party
@@ -24,11 +23,14 @@ PURPOSE:
     against it cancels the document (nobody signs after "Sista dag att
     signera") and removes it; nothing is recorded.
     A failure answers 503 and logs SIGNING_WEBHOOK_FAILED (alarm), so
-    the provider retries; step 3 is idempotent. Two cases also answer 503 for
-    a retry but alarm only when they last: the provider has not sealed the
-    signed document yet (Scrive seals after the last signature; alarm after
-    SEAL_ALARM_MINUTES), and a party's own status call recording the same
-    signature at the same moment (a conflict, logged as a race).
+    the provider retries; step 3 is idempotent. A party's own status call
+    recording the same signature at the same moment also answers 503 for a
+    retry, logged as a race (no alarm). No signing provider configured in
+    this environment (the secret has no value) answers 200
+    signing_not_configured without recording the event (logged as info, no
+    alarm: nothing can be signed there, and nobody calls back).
+    Direct BankID does not call back (the parties poll); the simulator's
+    token path keeps the route exercised in dev.
 
 ENV_VARS:
     ENVIRONMENT, TENANT_TABLE_NAME, LOCATION_TABLE_NAME, LOCATION_ID_INDEX_NAME,
@@ -45,7 +47,6 @@ AWS RESOURCE ACCESS:
 import base64
 import json
 import logging
-from datetime import datetime, timedelta
 
 from botocore.exceptions import BotoCoreError, ClientError
 
@@ -55,8 +56,6 @@ from shared import signing
 
 logger = logging.getLogger()
 logger.setLevel(logging.INFO)
-
-SEAL_ALARM_MINUTES = 30
 
 
 def _respond(status, body):
@@ -103,8 +102,9 @@ def handler(event, context):
             done = []  # the order is no longer the current one (new version, declined, signed)
         history.put_item(Item={**key, "action": "signing_webhook", "by": "provider", "at": c.iso(c.now_utc()),
                                "recorded": done}, ConditionExpression="attribute_not_exists(SK)")
-    except signing.EvidenceNotReady:
-        return _seal_pending(item)
+    except signing.SigningNotConfigured as exc:
+        logger.info("SIGNING_NOT_CONFIGURED %s", json.dumps({"requestId": item["requestId"], "reason": str(exc)}))
+        return _respond(200, {"result": "signing_not_configured"})
     except c.InvalidState as exc:
         logger.info(json.dumps({"signingWebhook": "race", "requestId": item["requestId"], "code": exc.code}))
         return _respond(503, {"error": "retry"})
@@ -139,18 +139,6 @@ def _close_stale(item, order):
         return _failed(item, exc)
     logger.info(json.dumps({"signingWebhook": "stale_order_cancelled", "requestId": item["requestId"]}))
     return _respond(200, {"result": "cancelled"})
-
-
-def _seal_pending(item):
-    fresh = c.load(item["locationId"], item["requestId"])
-    signed_at = fresh.get("signedAt")
-    late = bool(signed_at) and datetime.fromisoformat(signed_at.replace("Z", "+00:00")) \
-        < c.now_utc() - timedelta(minutes=SEAL_ALARM_MINUTES)
-    if late:
-        logger.error("SIGNING_WEBHOOK_FAILED %s", json.dumps({"requestId": item["requestId"], "error": "seal_pending"}))
-    else:
-        logger.info(json.dumps({"signingWebhook": "seal_pending", "requestId": item["requestId"]}))
-    return _respond(503, {"error": "seal_pending"})
 
 
 def _failed(item, exc):

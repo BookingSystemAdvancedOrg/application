@@ -98,6 +98,7 @@ from shared import http, prices, refunds, signing, tenant
 from shared import orders as o
 from shared import stripe_client as stripe
 from shared import super_access
+from shared.messages import restaurant_name
 
 logger = logging.getLogger()
 logger.setLevel(logging.INFO)
@@ -405,7 +406,7 @@ def _version(event):
     customer = {"role": sign.CUSTOMER, "name": (item.get("signatory") or {}).get("name") or item.get("customerName"),
                 "email": item.get("customerEmail"), "company": item.get("companyName"),
                 "returnUrl": sign.customer_return_url(ctx.tenant_id, ctx.tenant, item)}
-    # The provider's document stays open until the last party's deadline (Scrive days_to_sign).
+    # signingCloses: the last party's deadline (customer first: countersignBy).
     order = signing.create_order(
         item, {**offer, "summary": _summary(ctx, {**item, "deliveryDate": day, "deliveryTime": time_}, offer),
                "signingCloses": countersign or offer["validUntil"]}, pdf["bytes"],
@@ -502,11 +503,16 @@ def _render_pdf(ctx, item, version, document):
 
 
 def _summary(ctx, item, offer):
-    """What BankID shows each party: who, when, how much, which version."""
-    seller = (ctx.tenant.get("legalName") or ctx.tenant.get("name") or "").replace("*", "")
-    buyer = (item.get("companyName") or item.get("customerName") or "").replace("*", "")
-    return (f"# Offert catering\n\nSäljare: {seller}\n\nKund: {buyer}\n\n"
-            f"Leverans: {item.get('deliveryDate')} kl {item.get('deliveryTime')}\n\n"
+    """What BankID shows each party (simpleMarkdownV1, shared/signing.py
+    adds the document hash and the role sentence): who, when, how much,
+    which version. Names go through signing.plain (no markup)."""
+    seller = signing.plain(ctx.tenant.get("legalName") or ctx.tenant.get("name"))
+    restaurant = signing.plain(restaurant_name(ctx.tenant, ctx.location)) or seller
+    buyer = signing.plain(item.get("companyName") or item.get("customerName"))
+    return (f"# Cateringoffert från {restaurant}\n\n"
+            + (f"Säljare: {seller}\n\n" if seller else "")
+            + f"Kund: {buyer}\n\n"
+            + f"Leverans: {item.get('deliveryDate')} kl {item.get('deliveryTime')}\n\n"
             + (f"Gäster: {int(item['guests'])}\n\n" if item.get("guests") else "")
             + f"Totalt: {c.money(offer['totals']['total'])} inkl. moms\n\n"
             + f"Sista dag att signera: {offer.get('validUntil')}\n\n"
@@ -711,6 +717,10 @@ def handler(event, context):
         return http.error(503, exc.code)
     except signing.SigningRejected as exc:
         return http.error(409, f"signing_{exc.code}")
+    except signing.SigningNotConfigured as exc:
+        # No provider in this environment yet: expected, not an outage (no alarm).
+        logger.info("SIGNING_NOT_CONFIGURED %s", json.dumps({"reason": str(exc)}))
+        return http.error(503, "signing_not_configured")
     except signing.SigningUnavailable:
         logger.exception("SIGNING_UNAVAILABLE")
         return http.error(503, "signing_unavailable")

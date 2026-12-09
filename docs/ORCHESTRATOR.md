@@ -25,7 +25,7 @@ These rules are authoritative. If I add or change a rule in chat, it overrides t
 
 - Starting any implementation (each issue's plan must be approved first).
 - `terraform apply`, any deployment, any change to a live AWS account. You may run `terraform fmt`, `validate` and `plan` only.
-- Signing up for or configuring any paid third-party service (Scrive, SEB/BankID, maps APIs, etc.) or choosing a provider.
+- Signing up for or configuring any paid third-party service (SEB/BankID, maps APIs, etc.) or choosing a provider.
 - Destructive or irreversible data migrations.
 - Merging into `main` (or the production branch). You integrate on an integration branch only.
 - Any decision where the brief says "ask me" or "wait for my approval".
@@ -266,15 +266,7 @@ The restaurant can:
 - Set delivery price based on distance from the restaurant to the customer's address, e.g. a fixed price up to X km, with further configurable bands.
 
 DESIGN DECISIONS (research, recommend with reasoning, then wait for my approval before building)
-A) BankID signing: compare two options for both-party signing and recommend one.
-   Option 1: Direct BankID Relying Party integration via SEB (paying SEB for the BankID API/RP certificate).
-   Option 2: Scrive e-signing on a pay-as-you-go model.
-   My starting hypothesis, which you must verify or refute:
-   - Direct BankID signs a text/data payload; it does not give a sealed contract document. We would have to build PDF generation, sealing, evidence package, long-term validation data storage (signatures, OCSP), signing order, reminders, expiry, audit trail, mTLS/RP certificate rotation and a bank agreement. A lot of legal-grade plumbing for a restaurant's low catering volume.
-   - Scrive provides the document, signing order (restaurant first, then customer; changed 2026-11-29 to customer first, then restaurant: catering v2 D3, docs/orchestrator/CATERING-SIGNING-HANDOFF.md), BankID auth/signing for both, sealed PDF with evidence, webhooks and API, with no bank contract or certificate management. Pay-as-you-go suits low/uncertain volume.
-   - Direct SEB is likely cheaper per signature only at high volume.
-   - Default recommendation: Scrive behind a `SigningProvider` interface (create document, send to parties, webhook handling, fetch sealed PDF + evidence, status) so SEB direct can be swapped in later. One interface, one implementation; do not over-engineer.
-   Check current pricing, API docs, sandbox/test environment and onboarding requirements for both. Present a short comparison table (cost model, build effort, legal evidence, lock-in, onboarding time) and a recommendation.
+A) BankID signing (decided 2026-12-08): both parties sign with BankID through Booqy's own relying-party certificate from SEB (BankID RP API v6, mutual TLS). Booqy builds the PDF, the evidence package (signature, OCSP response, our audit entries, manifest with hashes), the signing order (customer first, then restaurant: catering v2 D3, docs/orchestrator/CATERING-SIGNING-HANDOFF.md), reminders, expiry and certificate rotation (alarm 30 days before expiry). One `SigningProvider` interface in `shared/signing.py`, with the simulator for dev and tests.
 B) BankID limitations: requires a Swedish personnummer. Decide the fallback for customers who cannot use BankID (foreign customers, signing on behalf of a company). Capture company name / org number and signatory authority for business customers. Flag legal implications.
 C) Estimate vs binding: the live calculator price is an estimate until the restaurant signs. State this clearly in the UI and in the quote. Define quote validity period and expiry behavior.
 D) Pricing engine: single server-side source of truth (the frontend displays only what the API returns). Order: base price (dishes x guests), then headcount tier discount, then delivery fee, then VAT (verify correct Swedish VAT rates for food vs delivery; make configurable). Round consistently. Persist a price snapshot on each inquiry/quote so later menu or rule edits never change an issued quote.

@@ -347,6 +347,10 @@ def handler(event, context):
         return http.respond(429, {"error": "too_many_requests"}, {"Retry-After": str(exc.retry_after)})
     except signing.SigningRejected as exc:
         return http.error(409, f"signing_{exc.code}")
+    except signing.SigningNotConfigured as exc:
+        # No provider in this environment yet: expected, not an outage (no alarm).
+        logger.info("SIGNING_NOT_CONFIGURED %s", json.dumps({"reason": str(exc)}))
+        return http.error(503, "signing_not_configured")
     except signing.SigningUnavailable:
         logger.exception("SIGNING_UNAVAILABLE")
         return http.error(503, "signing_unavailable")

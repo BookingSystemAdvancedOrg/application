@@ -7521,7 +7521,7 @@ paths:
         '404':
           description: Unknown location (or another tenant's), catering not in the plan, unknown request or wrong link token.
         '409': {description: 'not_editable, capacity_full, catering_closed_day (field deliveryDate) or changed_retry.'}
-        '503': {description: 'document_unavailable, signing_unavailable or the catering service is unavailable.'}
+        '503': {description: 'document_unavailable, signing_unavailable, signing_not_configured (no signing provider set up in this environment yet) or the catering service is unavailable.'}
   /locations/{locationId}/catering/requests/{requestId}/offer/send:
     parameters:
       - $ref: '#/components/parameters/LocationId'
@@ -7583,7 +7583,7 @@ paths:
         '404':
           description: Unknown location (or another tenant's), catering not in the plan, unknown request or wrong link token.
         '409': {description: 'not_signable, already_signed, offer_expired (legacy), awaiting_customer (customer first: the customer has not signed yet), countersign_expired (customer first: countersignBy has passed), invoice_due_passed (the invoice date has passed: a new version is needed) or signing_<code>.'}
-        '503': {description: signing_unavailable.}
+        '503': {description: 'signing_unavailable, or signing_not_configured (no signing provider set up in this environment yet).'}
 
   /locations/{locationId}/catering/requests/{requestId}/restaurant-sign/status:
     parameters:
@@ -7864,7 +7864,7 @@ paths:
           description: Unknown location (or another tenant's), catering not in the plan, unknown request or wrong link token.
         '409': {description: 'not_signable, offer_changed (offerVersion is not the current version), awaiting_restaurant (legacy only), offer_expired, already_signed (also status customer_signed), invoice_due_passed (legacy, company) or signing_<code>.'}
         '429': {description: too_many_requests (Retry-After).}
-        '503': {description: signing_unavailable.}
+        '503': {description: 'signing_unavailable, or signing_not_configured (no signing provider set up in this environment yet).'}
 
   /locations/{locationId}/catering/requests/{requestId}/customer/sign/status:
     parameters:
@@ -8049,7 +8049,7 @@ paths:
         - Catering
       summary: Signing provider callback
       operationId: cateringSigningWebhook
-      description: 'Called by the signing provider (Scrive: a form body with document_id and document_json) with ?l=<locationId>&r=<requestId>&t=<per-order token>. Verified against the request''s current signing order (the token in constant time, 401 otherwise; the body is never trusted), deduplicated on AUDIT#SIGNING#<eventId>, and the order''s state is always read again from the provider. 503 makes the provider retry, also while the provider has not sealed a signed document yet (seal_pending).'
+      description: 'Called by a signing provider that calls back (direct BankID does not: the parties poll; the dev simulator can) with ?l=<locationId>&r=<requestId>&t=<per-order token>. Verified against the request''s current signing order (the token in constant time, 401 otherwise; the body is never trusted), deduplicated on AUDIT#SIGNING#<eventId>, and the order''s state is always read again from the provider. 503 makes the provider retry. 200 signing_not_configured (nothing recorded) when no signing provider is set up in the environment.'
       security: []
       x-required-groups: []
       requestBody:

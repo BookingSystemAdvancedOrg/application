@@ -118,7 +118,7 @@ def test_prod_without_subdomains_or_domain_has_no_site(tenants, monkeypatch):
 
 
 @pytest.mark.parametrize("environment", ["prod", "dev"])
-def test_scrive_return_url_without_a_domain(tenants, monkeypatch, environment):
+def test_signing_return_url_without_a_domain(tenants, monkeypatch, environment):
     env(monkeypatch, environment)
     slug_row(tenants, environment)
     url = catering_signing.customer_return_url(TENANT_A, tenant_row(TENANT_A, slug="roma"), ITEM)
@@ -126,7 +126,7 @@ def test_scrive_return_url_without_a_domain(tenants, monkeypatch, environment):
 
 
 @pytest.mark.parametrize("environment", ["prod", "dev"])
-def test_scrive_return_url_with_a_domain(tenants, monkeypatch, environment):
+def test_signing_return_url_with_a_domain(tenants, monkeypatch, environment):
     env(monkeypatch, environment)
     slug_row(tenants, environment)
     domain(tenants, "www.roma.se")

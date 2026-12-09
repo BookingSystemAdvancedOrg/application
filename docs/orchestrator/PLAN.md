@@ -1,6 +1,6 @@
 # Restaurant features plan (Phase 1, 2026-10-22)
 
-Status: approved 2026-10-22 with every recommendation in section 8, except C1: the provider (Scrive or SEB direct) is chosen after vendor meetings; see `CATERING-SIGNING-HANDOFF.md`.
+Status: approved 2026-10-22 with every recommendation in section 8, except C1: the provider is chosen after vendor meetings (decided 2026-12-08: SEB direct BankID); see `CATERING-SIGNING-HANDOFF.md`.
 Inputs: `docs/ORCHESTRATOR.md` (Appendix A briefs), `CONVENTIONS.md`, five read-only plan agents, three research agents (sources in section 7).
 
 ## 1. Summary
@@ -38,7 +38,7 @@ Inputs: `docs/ORCHESTRATOR.md` (Appendix A briefs), `CONVENTIONS.md`, five read-
 - **Notifications:** owner reminder on unanswered request, customer signing reminder, day-before reminder (EventBridge one-time schedules, existing pattern), signed-copy link.
 - **Security:** rate limit on `customer/sign` (BankID cost vector) and quote; company signatory name, role, authority checkbox.
 - **Milestones:** M1 menu + settings + admin CRUD; M2 pricing v2, quote API, geo, calculator; M3 guests/lead time/review; M4 PDF, signing, webhook, bucket retention, fallback acceptance; M5 reminders, rate limits, openapi, docs.
-- **Signing provider (2026-10-28): Scrive** (owner's choice after the meetings; replaces the Idura recommendation in 6.1 and C1). Built: `shared/signing_scrive.py` (one document per offer version, parties in signing order: customer 1 then restaurant 2 for customer-first versions (catering v2 D3), restaurant 1 then customer 2 for legacy ones, `se_bankid`, delivery `api`, Scrive's own e-mails off, reject hidden, days to sign = the last party's deadline (countersignBy for customer first, else the offer's last valid day), Europe/Stockholm), redirect start (the signing link is read from Scrive each time, never stored), callbacks verified by the per-order `t` token and always re-fetched, sealed PDF stored in the locked package (`sealPending` + webhook retry when Scrive seals later), prod lock rounded up to 31 December of year 7, alarms for Scrive outages and catering Lambda crashes. Prod blockers (ranked): Scrive production contract + DPA (subprocessor list in the restaurant DPA, needs a new DPA version), dev end-to-end on the testbed, guest links for slug-only restaurants in prod (`shared/site.py` has no `<slug>.booqy.se` fallback), accountant on 6/12 % VAT (C5), legal review of the offer terms.
+- **Signing provider (2026-12-08): SEB direct BankID** (supersedes the Idura recommendation in 6.1 and C1). `shared/bankid.py` (RP API v6, mutual TLS, Booqy's RP certificate from SEB; BankID's test environment with the bundled public test certificate in dev) behind `shared/signing.py`: each party signs per role in its BankID app (autostart or animated QR), userVisibleData summarises the offer, userNonVisibleData carries the PDF SHA-256, the evidence package holds each party's BankID completion data, the signed PDF and a manifest under Object Lock (prod rounded up to 31 December of year 7). No webhooks (polling). Daily certificate check (`BankIdCertDaysLeft`). Prod blockers: SEB's RP certificate and written confirmation that Booqy may sign for the restaurants on its platform, dev end-to-end with a test BankID, guest links for slug-only restaurants in prod (if still open), accountant on 6/12 % VAT (C5), legal review of the offer terms.
 - **IAM (call-out):** catering-menu table access (settings, requests, offer, purge, retention); `geo-places:Geocode` + `geo-routes:CalculateRoutes` (requests, settings); `s3:PutObjectRetention` (document, webhook, customer); signing secret read (offer, customer, webhook); scheduler prefixes (lifecycle). The `catering-document` image needs a `.github` workflow snippet from the owner.
 
 ### Issue 3 Booking time limits (priority 2)
@@ -91,18 +91,18 @@ Every push to `dev` deploys to the dev account; `terraform plan` only once the s
 ## 6. Decision tables
 
 ### 6.1 Signing provider (issue 5 A)
-| | Direct BankID RP (bank) | Scrive | Idura Signatures | Zigned |
-|---|---|---|---|---|
-| Cost | SEK 500/month per cert + ~SEK 0.40 per sign (Nordea; SEB similar) | Not public, quote only | EUR 139/month for 200, 209/500, 348/1000; BankID ~EUR 0.013 each | 19 kr per case + 5 kr per signer, no monthly fee |
-| Build effort | High: PDF, sealing, timestamps, LTV, evidence, mTLS cert rotation | Low | Low to medium (GraphQL) | Low, API depth unverified |
-| Legal evidence | XML signature over our text + OCSP only | Sealed PDF + evidence (Guardtime KSI) | PAdES-LTA sealed PDF | BankID AdES, details unverified |
-| Multi-tenant fit | Problem: "växel" rule | User groups, Enterprise only | Provider holds the BankID cert | Unverified |
-| Webhooks | n/a | Unsigned (token in URL + re-fetch) | HMAC-SHA256 | Unverified |
-| Lock-in | None | Medium (KSI seal) | Low (standard PAdES) | Low to medium |
-| Onboarding | Bank agreement + cert | Sales contract | 8-15 working days | Self-serve |
-| Sandbox | Free test cert | 30-day testbed | Free, unlimited | Unverified |
+| | Direct BankID RP (bank) | Idura Signatures | Zigned |
+|---|---|---|---|
+| Cost | SEK 500/month per cert + ~SEK 0.40 per sign (Nordea; SEB similar) | EUR 139/month for 200, 209/500, 348/1000; BankID ~EUR 0.013 each | 19 kr per case + 5 kr per signer, no monthly fee |
+| Build effort | High: PDF, sealing, timestamps, LTV, evidence, mTLS cert rotation | Low to medium (GraphQL) | Low, API depth unverified |
+| Legal evidence | XML signature over our text + OCSP only | PAdES-LTA sealed PDF | BankID AdES, details unverified |
+| Multi-tenant fit | Problem: "växel" rule | Provider holds the BankID cert | Unverified |
+| Webhooks | n/a | HMAC-SHA256 | Unverified |
+| Lock-in | None | Low (standard PAdES) | Low to medium |
+| Onboarding | Bank agreement + cert | 8-15 working days | Self-serve |
+| Sandbox | Free test cert | Free, unlimited | Unverified |
 
-**Recommendation: Idura Signatures** behind `shared/signing.py`, Scrive quote as benchmark. This refutes part of the brief's hypothesis: Scrive is not the best fit (opaque price, unsigned callbacks, Enterprise-only multi-tenancy), and direct RP is not just more work but likely against BankID rules for a platform. The hypothesis that direct BankID signs only a text payload is confirmed.
+**Recommendation (2026-10-22): Idura Signatures** behind `shared/signing.py`. **Decision (2026-12-08): SEB direct BankID** with written confirmation from SEB that Booqy may sign for the restaurants on its platform. At the time, direct RP was judged is not just more work but likely against BankID rules for a platform. The hypothesis that direct BankID signs only a text payload is confirmed.
 
 ### 6.2 Kitchen printer (issue 2)
 | | A Cloud-polled (Star CloudPRNT / Epson SDP) | B Web Bluetooth in admin | C On-site bridge (Pi) |
@@ -126,7 +126,7 @@ Every push to `dev` deploys to the dev account; `terraform plan` only once the s
 **Recommendation: Amazon Location, road distance**, manual fee fallback. Validate Swedish address quality with ~200 real addresses in dev.
 
 ## 7. Sources (verified 2026-10-22)
-Signing: idura.eu/pricing/signatures; docs.idura.app/signatures; apidocs.scrive.com; scrive.com/pricing/esign-api; seb.se and nordea.se BankID förlitande part pages; bankid.com/utvecklare; zigned.se/priser.
+Signing: idura.eu/pricing/signatures; docs.idura.app/signatures; seb.se and nordea.se BankID förlitande part pages; bankid.com/utvecklare; zigned.se/priser.
 Printing: star-m.jp CloudPRNT protocol and security docs; star-emea.com/products/cloudprnt; Epson Server Direct Print reference; caniuse.com/web-bluetooth; developer.chrome.com (Bluetooth, timer throttling); pricerunner.se (TM-m30III); shop.delfi.com (mC-Print3).
 Geo: AWS Price List eu-north-1 for Amazon Location; docs.aws.amazon.com/location (places/routes pricing, data privacy); developers.google.com/maps billing, March 2025 changes, EEA FAQ, geocoding/routes policies.
 Legal: riksdagen.se Marknadsföringslag 2008:486 (19-20 §); PTS 2023 cookie decisions (Tele2); Skatteverket/CJEU C-349/96 on ancillary supplies.
@@ -140,7 +140,7 @@ Full research notes: side-session notes folder, `signing-research-2026-10-22.md`
 - **X3 IAM changes** listed per issue: approve as a batch, with each one shown again in the commit summary? Rec: yes.
 
 ### Issue 5 Catering
-- **C1 Signing provider:** Idura Signatures (needs your sign-up; gated) and retire direct RP in prod? Rec: yes; get a Scrive quote in parallel only if you want a benchmark.
+- **C1 Signing provider:** Idura Signatures (needs your sign-up; gated) and retire direct RP in prod? Rec: yes. Decided 2026-12-08: SEB direct BankID instead.
 - **C2 Restaurant signs with BankID too** (the brief requires it; the plan agent suggested dropping it): Rec: keep it, restaurant signs first via the provider's signing order. It is what the customer asked for and costs ~EUR 0.01 extra per offer. **Changed 2026-11-29 (catering v2, D3): the customer signs first, the restaurant second** (the restaurant then knows the customer wants it before it binds itself); versions locked before the flip keep the restaurant-first order.
 - **C3 Separate catering menu table** with packages and allergens, copied from the menu once: Rec: yes.
 - **C4 Tiers and lead time based on guests** (not portions): Rec: yes; existing tiers relabelled.

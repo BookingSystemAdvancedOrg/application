@@ -7,7 +7,6 @@ import json
 
 from shared import catering as c
 from shared import catering_messages as m
-from shared import signing
 from test_catering import LOC_A, body_of, guest, load, env  # noqa: F401 - env fixture
 from test_catering_signing import allow_acceptance, sent_offer, webhook
 
@@ -72,27 +71,18 @@ def test_history_is_newest_first_across_webhook_entries(env):  # noqa: F811
                                                    "2026-11-01T10:00:00Z", "2026-11-01T09:00:00Z"]
 
 
-def _scrive_like(env):  # noqa: F811
-    """A provider whose document is canceled once the guest accepts: it never seals."""
-    def not_ready(order):
-        raise signing.EvidenceNotReady("canceled")
-    env.monkeypatch.setattr(signing, "fetch_evidence", not_ready)
-
-
-def test_simple_acceptance_does_not_wait_for_a_provider_seal(env):  # noqa: F811
+def test_simple_acceptance_completes_and_a_later_callback_is_handled(env):  # noqa: F811
     allow_acceptance(env)
-    _scrive_like(env)
     rid, token = sent_offer(env)
     view = body_of(guest(env, "POST", "/accept", rid, token, {"name": "Anna Svensson", "acceptTerms": True}))
     assert view["status"] == "signed"
     item = c.load(LOC_A, rid)
-    assert not item["signing"].get("sealPending")
-    order = item["signing"]["order"]
-    response = webhook(env, rid, order["callbackToken"], {"eventId": "evt-after-accept"})
+    assert not item.get("sealedPdfKey") and item["signedPdfKey"].endswith("/offer.pdf")
+    response = webhook(env, rid, item["signing"]["order"]["callbackToken"], {"eventId": "evt-after-accept"})
     assert response["statusCode"] == 200, response
 
 
-def test_a_stuck_seal_after_simple_acceptance_clears_on_the_next_callback(env):  # noqa: F811
+def test_a_seal_flag_left_by_the_former_provider_never_blocks_a_callback(env):  # noqa: F811
     allow_acceptance(env)
     rid, token = sent_offer(env)
     guest(env, "POST", "/accept", rid, token, {"name": "Anna Svensson", "acceptTerms": True})
@@ -100,8 +90,6 @@ def test_a_stuck_seal_after_simple_acceptance_clears_on_the_next_callback(env): 
     c.dynamo.table(c.requests_table()).update_item(
         Key=c.request_key(LOC_A, rid), UpdateExpression="SET signing.sealPending = :t",
         ExpressionAttributeValues={":t": True})
-    _scrive_like(env)
     response = webhook(env, rid, item["signing"]["order"]["callbackToken"], {"eventId": "evt-stuck"})
     assert response["statusCode"] == 200, response
     assert json.loads(response["body"])["result"] == "handled"
-    assert not c.load(LOC_A, rid)["signing"].get("sealPending")

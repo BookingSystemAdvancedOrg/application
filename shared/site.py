@@ -1,5 +1,5 @@
 """Where a tenant's public site lives - for every link the platform sends
-guests to (booking, order and catering links, Scrive and Stripe return
+guests to (booking, order and catering links, signing and Stripe return
 pages, QR codes, marketing mail).
 
 In order:

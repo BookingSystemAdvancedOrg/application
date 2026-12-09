@@ -25,7 +25,7 @@ _NOT_FIELDS = {"request", "body", "query", "it", "this", "the", "value", "path"}
 _INTERNAL = re.compile(
     r"invalid literal for|Invalid isoformat|could not convert|unconverted data|does not match format"
     r"|out of range|not enough values|too many values|object has no attribute|Traceback|NoneType"
-    r"|botocore|boto3|DynamoDB|ConditionalCheckFailed|ProvisionedThroughput|stripe\.com|scrive",
+    r"|botocore|boto3|DynamoDB|ConditionalCheckFailed|ProvisionedThroughput|stripe\.com",
     re.IGNORECASE,
 )
 _BY_STATUS = {400: "invalid_request", 401: "unauthorized", 403: "forbidden", 404: "not_found",

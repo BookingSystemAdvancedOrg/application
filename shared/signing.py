@@ -8,40 +8,44 @@ The provider is the `provider` field of the signing-provider secret
                    signed by "Test Testsson". {"startKind": "redirect"} in the
                    secret makes it behave like a provider with its own signing
                    page instead (start answers a URL, the return completes it).
-    bankid_direct  BankID's RP API v6 (shared/bankid.py), the same certificate
-                   for every restaurant. "bankid" is the older name.
-    scrive         Scrive Document API v2 (shared/signing_scrive.py): one
-                   document per offer version, both parties sign with BankID
-                   on Scrive's page (start answers a redirect), callbacks
-                   carry the order's token, the sealed PDF is the evidence.
+    bankid_direct  BankID's RP API v6 (shared/bankid.py) with Booqy's own RP
+                   certificate from SEB, the same for every restaurant: each
+                   party signs the offer in their BankID app (autostart on the
+                   same device, animated QR code on another). "bankid" is the
+                   older name.
 
 A signing order is a plain dict the caller stores on the request
 (`signing.order`) and passes back in; the functions return what changed
-in it. Parties sign in the order of `parties`: the customer, then the
-restaurant for customer-first versions (shared/catering_signing.py); the
-restaurant, then the customer for versions locked before that.
+in it. Each party signs per role on the same order, in the order of
+`parties`: the customer, then the restaurant for customer-first versions
+(shared/catering_signing.py); the restaurant, then the customer for
+versions locked before that.
 
     create_order(request, offer, pdf_bytes, parties, callback_url) -> order
         parties: [{"role": "restaurant" | "customer", "name", "email", "company"?, "returnUrl"?}]
-        returnUrl: where a provider's own signing page sends the party back
-        (Scrive fixes it per party when the document is created)
     start(order, role, end_user_ip, return_url) -> (result, order)
         return_url: where a provider's own signing page sends the party back
+        (the simulator's redirect mode)
         result {"kind": "bankid", "autoStartToken", "qrData"} | {"kind": "redirect", "url"}
     collect(order, role) -> (result, order)
         result {"state": "pending" | "signed" | "failed", "hint"?, "signer"?, "evidence"?}
-        signer {"name", "personalNumberMasked"}; evidence {filename: bytes}
+        signer {"name", "personalNumberMasked"}; evidence {filename: bytes}: the
+        BankID completion data (signature, OCSP response) per signature
     qr(order, role) -> the current BankID QR string (kind "bankid" only)
     cancel(order) -> None (best effort)
     status(order) -> {"complete", "parties": [{"role", "signedAt"?, "method"}]}
-    fetch_evidence(order) -> {filename: bytes} for the whole order (Scrive: the
-        sealed PDF; raises EvidenceNotReady until it is sealed). None for the
-        simulator and direct BankID: they hand evidence over per signature in collect
     verify_webhook(order, headers, raw_body, query) -> {"eventId"} | None (reject)
 
-A provider with webhooks puts a random per-order token in the callback URL
-(`callbackToken`, compared in constant time); the webhook then always
+BankID does not call back: the parties' apps poll collect. The generic
+webhook stays for a provider that does (and the simulator, so dev can
+exercise it): the order carries a random token in its callback URL
+(`callbackToken`, compared in constant time), and the webhook always
 re-reads the state with status() and never trusts the callback body.
+
+What BankID shows the signer (userVisibleData, simpleMarkdownV1): the
+offer summary (catering-offer _summary: restaurant, customer, Leverans,
+guests, total, deadlines, version), the document's SHA-256 and the role
+sentence; userNonVisibleData carries the full PDF SHA-256.
 """
 
 import base64
@@ -51,9 +55,7 @@ import secrets
 import time
 
 from shared import bankid, safe_compare
-from shared import signing_scrive as scrive
-from shared.bankid import SigningRejected, SigningUnavailable  # noqa: F401 - re-exported
-from shared.signing_scrive import EvidenceNotReady  # noqa: F401 - re-exported
+from shared.bankid import SigningNotConfigured, SigningRejected, SigningUnavailable  # noqa: F401 - re-exported
 from shared import super_context
 
 ROLES = ("restaurant", "customer")
@@ -89,9 +91,17 @@ def create_order(request, offer, pdf_bytes, parties, callback_url=None):
         "sessions": {},
         "createdAt": _now(),
     }
-    if order["provider"] == "scrive":
-        return scrive.create_order(_config(), order, offer, pdf_bytes, parties)
     return order
+
+
+ACTIVE_PROVIDERS = ("simulator", "bankid", "bankid_direct")
+
+
+def _active(order):
+    """An order from a retired provider (dev only) cannot be started
+    or collected here: refuse it (409 in the handlers, no alarm)."""
+    if order.get("provider") not in ACTIVE_PROVIDERS:
+        raise SigningRejected("provider_retired")
 
 
 def _party(order, role):
@@ -100,17 +110,36 @@ def _party(order, role):
     return next((p for p in order["parties"] if p["role"] == role), {})
 
 
+VISIBLE_MAX = 1500  # characters of userVisibleData, far below BankID's 40 000 bytes of base64
+_MARKDOWN = str.maketrans({ch: " " for ch in "*#|`\\_~[]<>\r\n\t"})
+
+
+def plain(text):
+    """A value (a name) safe inside simpleMarkdownV1: no markup characters,
+    one line."""
+    return " ".join(str(text or "").translate(_MARKDOWN).split())
+
+
 def _visible_text(order, role):
-    return f"{order['summary']}\n\nDokument-ID (SHA-256): {order['pdfSha256'][:32]}\n\n{_ROLE_TEXT[role]}"
+    """userVisibleData (simpleMarkdownV1): the offer summary (heading with
+    the restaurant, then customer, Leverans, guests, total, deadlines,
+    version), the document's hash and what the signer agrees to. Paragraphs
+    are separated by blank lines; at most VISIBLE_MAX characters."""
+    tail = f"\n\n## Signering\n\nDokument-ID (SHA-256): {order['pdfSha256'][:32]}\n\n{_ROLE_TEXT[role]}"
+    summary = str(order.get("summary") or "").strip()
+    room = VISIBLE_MAX - len(tail)
+    if len(summary) > room:
+        cut = summary.rfind("\n\n", 0, room)
+        summary = summary[:cut if cut > 0 else room].rstrip()
+    return summary + tail
 
 
 def start(order, role, end_user_ip, return_url=None):
+    _active(order)
     _party(order, role)
     sessions = dict(order.get("sessions") or {})
     if (sessions.get(role) or {}).get("signedAt"):
         raise SigningRejected("already_signed")
-    if order["provider"] == "scrive":
-        return scrive.start(_config(), order, role)
     if order["provider"] == "simulator":
         if _config().get("startKind") == "redirect":
             sessions[role] = {"kind": "redirect", "startedAt": _now()}
@@ -146,15 +175,13 @@ def _evidence_file(order, role, completion):
 
 
 def collect(order, role):
-    if order.get("provider") == "scrive":  # the state is Scrive's, with or without a started session
-        _party(order, role)
-        return scrive.collect(_config(), order, role)
     sessions = order.get("sessions") or {}
     session = sessions.get(role)
     if not session:
         return {"state": "failed", "hint": "no_session"}, order
     if session.get("signedAt"):
         return {"state": "signed", "signer": session.get("signer")}, order
+    _active(order)
     if order["provider"] == "simulator":
         signer = {"name": "Test Testsson", "personalNumberMasked": "19000000-****"}
         completion = {"user": {"name": "Test Testsson", "personalNumber": "190000000000"},
@@ -179,11 +206,7 @@ def collect(order, role):
 
 
 def cancel(order):
-    if not order or order.get("provider") == "simulator":
-        return
-    if order.get("provider") == "scrive":
-        if order.get("documentId"):
-            scrive.cancel(_config(), order)
+    if not order or order.get("provider") not in ("bankid", "bankid_direct"):
         return
     for session in (order.get("sessions") or {}).values():
         if session.get("orderRef") and not session.get("signedAt"):
@@ -191,8 +214,6 @@ def cancel(order):
 
 
 def status(order):
-    if order.get("provider") == "scrive":
-        return scrive.status(_config(), order)
     parties = []
     for p in order.get("parties") or []:
         session = (order.get("sessions") or {}).get(p["role"]) or {}
@@ -200,24 +221,15 @@ def status(order):
     return {"complete": bool(parties) and all(p["signedAt"] for p in parties), "parties": parties}
 
 
-def fetch_evidence(order):
-    if (order or {}).get("provider") == "scrive":
-        return scrive.fetch_evidence(_config(), order)
-    return {}
-
-
 def verify_webhook(order, headers, raw_body, query):
-    """The order's own random token (`t`) in constant time, for every
-    provider (Scrive does not sign its callbacks). Neither the simulator nor
-    direct BankID calls back; accepting their token lets dev exercise the
-    webhook path. The body is never trusted, only used to name the event."""
+    """The order's own random token (`t`) in constant time. Neither the
+    simulator nor direct BankID calls back; accepting their token lets dev
+    exercise the webhook path. The body is never trusted, only used to name
+    the event."""
     token = (query or {}).get("t")
     expected = (order or {}).get("callbackToken")
     if not isinstance(token, str) or not expected or not safe_compare.equal(expected, token):
         return None
-    if order.get("provider") == "scrive":
-        event_id = scrive.callback_event_id(order, raw_body)
-        return {"eventId": event_id} if event_id else None
     try:
         event_id = json.loads(raw_body or "{}").get("eventId")
     except ValueError:

@@ -89,6 +89,22 @@ def test_offer_document_reads_as_the_contract():
     assert "<script" not in page
 
 
+def test_an_order_from_a_retired_provider_is_refused_not_crashed(monkeypatch):
+    calls = []
+    monkeypatch.setattr(bankid, "collect", lambda session: calls.append("collect"))
+    monkeypatch.setattr(bankid, "start", lambda *a: calls.append("start"))
+    monkeypatch.setattr(bankid, "cancel", lambda session: calls.append("cancel"))
+    order = {"provider": "retired", "ref": "r1-v0001-x", "pdfSha256": "0" * 64, "summary": "",
+             "parties": [{"role": "customer"}, {"role": "restaurant"}],
+             "sessions": {"customer": {"kind": "redirect", "startedAt": 1}}}
+    for call in (lambda: signing.collect(order, "customer"), lambda: signing.start(order, "customer", "127.0.0.1")):
+        with pytest.raises(signing.SigningRejected) as exc:
+            call()
+        assert exc.value.code == "provider_retired"
+    signing.cancel(order)
+    assert calls == []
+
+
 def test_a_new_version_and_a_decline_cancel_the_open_order(env):  # noqa: F811
     cancelled = []
     env.monkeypatch.setattr(signing, "cancel", lambda order: cancelled.append(order and order["ref"]))

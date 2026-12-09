@@ -110,8 +110,8 @@ GUEST_TOTALS_ONLY = True
 TRAY_PORTIONS = 14  # portions in one GN pan (bleck), for the tray estimate (mirrored in admin)
 MAX_TRAYS = 200
 MAX_INVOICE_DAYS_AFTER_DELIVERY = 120
-# Sista dag att signera at most this many days after the offer is sent: the
-# signing provider closes its document then (Scrive days_to_sign is 1-90).
+# Sista dag att signera at most this many days after the offer is sent: an
+# offer is not left open for signing longer than that.
 MAX_SIGN_DAYS = 90
 MIN_MINUTES_AHEAD = 60  # Leverans today: at least this far from now
 
@@ -1023,7 +1023,7 @@ def check_valid_until(valid, delivery_date, today, *, legacy=False):
     if valid_day < today:
         raise ValueError("validUntil must not be in the past")
     if valid_day > today + timedelta(days=MAX_SIGN_DAYS):
-        # The provider's document would close first (Scrive: 90 days), the offer would look signable.
+        # Offers are not left open for signing longer than MAX_SIGN_DAYS.
         raise ValueError(f"validUntil must be at most {MAX_SIGN_DAYS} days from today")
     if delivery_date:
         delivery = _day(delivery_date)
@@ -1078,7 +1078,7 @@ def check_invoice_due(due, delivery_date, today, after=None):
 def countersign_by(valid_until, delivery_date, lock_day, max_days=90):
     """Last day the restaurant can countersign a customer-first offer (S3):
     the day before Leverans, never before the customer's deadline, never
-    more than `max_days` (Scrive's limit) after the lock. Leverans on the
+    more than `max_days` (MAX_SIGN_DAYS) after the lock. Leverans on the
     lock day: that day."""
     valid = _day(valid_until)
     if not delivery_date:

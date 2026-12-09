@@ -8,6 +8,7 @@ TRIGGER:
                                                                      (customer first: = send to the customer)
     POST /locations/{locationId}/catering/requests/{requestId}/restaurant-sign         owner signs version N
     POST /locations/{locationId}/catering/requests/{requestId}/restaurant-sign/status  poll / after the return
+                                                                     (?qr=1: fresh QR code only, no BankID collect)
     POST /locations/{locationId}/catering/requests/{requestId}/offer/send   {"version"} legacy: send signed version N
     POST /locations/{locationId}/catering/requests/{requestId}/decline      {"reason"}
     POST /locations/{locationId}/catering/requests/{requestId}/cancel       {"reason"}
@@ -548,7 +549,8 @@ def _restaurant_sign_status(event):
     location_id, ctx = _ctx(event, owner=True)
     item = _load(event, location_id, ctx)
     http.body(event, allowed=set(), required=False)
-    result = sign.poll(item, sign.RESTAURANT, http.source_ip(event))
+    result = sign.poll(item, sign.RESTAURANT, http.source_ip(event),
+                       qr_only=http.query(event).get("qr") == "1")  # ?qr=1: QR code only, no BankID collect
     if result["state"] == "signed":
         return http.respond(200, {"state": "signed", "request": _staff(c.load(location_id, item["requestId"]))})
     return http.respond(200, result)

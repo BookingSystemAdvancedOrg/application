@@ -276,8 +276,13 @@ def begin(item, role, ip, return_url=None, web=None):
     return result
 
 
-def poll(item, role, ip, _again=True):
-    """-> {"state": "pending", "hint", "qrData"} | {"state": "failed", "hint"} | {"state": "signed"}"""
+def poll(item, role, ip, _again=True, qr_only=False):
+    """-> {"state": "pending", "hint", "qrData"} | {"state": "failed", "hint"} | {"state": "signed"}
+
+    qr_only (?qr=1 on the status routes): the page asks every second for a
+    fresh QR code, but BankID wants collect at most every 2 s, so every
+    other poll only answers the current qrData and the last hint stored on
+    the session, without calling BankID (collect)."""
     s = item.get("signing") or {}
     if (s.get("signatures") or {}).get(role) \
             and int(s.get("offerVersion") or 0) == int(item.get("currentOfferVersion") or 0):
@@ -290,6 +295,9 @@ def poll(item, role, ip, _again=True):
         return {"state": "signed"}
     if not ((s["order"].get("sessions") or {}).get(role)):
         raise NotReady("no_signing_started")  # e.g. a new version replaced the order being signed
+    session = s["order"]["sessions"][role]
+    if qr_only and not session.get("signedAt"):
+        return {"state": "pending", "hint": session.get("hint"), "qrData": signing.qr(s["order"], role)}
     result, order = signing.collect(s["order"], role)
     if result.get("gone") and _again:
         # BankID no longer knows this order. Another poll (a second tab) may have
@@ -305,6 +313,10 @@ def poll(item, role, ip, _again=True):
                     or (now_session.get("orderRef") and now_session.get("orderRef") != seen.get("orderRef")):
                 return poll(fresh, role, ip, _again=False)
     if result["state"] == "pending":
+        current = (order.get("sessions") or {}).get(role) or {}
+        if result.get("hint") and result["hint"] != current.get("hint"):
+            # Kept on the session (written only when it changes), so a qr=1 poll can answer it.
+            order = {**order, "sessions": {**order["sessions"], role: {**current, "hint": result["hint"]}}}
         if order is not s["order"]:
             try:
                 _order_update(item, s, order, role)

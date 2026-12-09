@@ -9,7 +9,8 @@ TRIGGER:
     POST .../customer/sign             start signing the current offer version (customer first: at once;
                                        legacy: after the restaurant):
                                        {"kind": "bankid", autoStartToken, qrData} or {"kind": "redirect", url}
-    POST .../customer/sign/status      poll the signing (QR code, hints, result), also after the redirect back
+    POST .../customer/sign/status      poll the signing (QR code, hints, result), also after the redirect back;
+                                       ?qr=1: only a fresh qrData and the stored hint, no BankID collect
     POST .../customer/accept           simple acceptance without BankID, where the restaurant allows it:
                                        {"name", "role"?, "confirmAuthority"?, "acceptTerms": true}
     POST .../customer/checkout         private guest: pay the signed offer (Stripe Checkout);
@@ -180,6 +181,11 @@ def _web(event):
                                    http.header(event, "user-agent"))
 
 
+def _qr_only(event):
+    """?qr=1: only a fresh QR code and the stored hint, BankID is not asked (collect)."""
+    return http.query(event).get("qr") == "1"
+
+
 def _sign_status(event):
     ctx, item = _context(event)
     http.body(event, allowed=set(), required=False)
@@ -188,7 +194,7 @@ def _sign_status(event):
     if item["status"] != c.OFFER_SENT or not (item.get("signing") or {}).get("order"):
         return http.respond(200, {"status": "none", "request": _view_of(ctx, item)})
     try:
-        result = sign.poll(item, sign.CUSTOMER, http.source_ip(event))
+        result = sign.poll(item, sign.CUSTOMER, http.source_ip(event), qr_only=_qr_only(event))
     except sign.NotReady as exc:
         if exc.code == "offer_expired":  # finished after Sista dag att signera: not recorded
             raise c.InvalidState("offer_expired") from None

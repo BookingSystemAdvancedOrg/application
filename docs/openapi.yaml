@@ -7567,7 +7567,7 @@ paths:
         - Catering
       summary: Start the restaurant's signature
       operationId: startCateringRestaurantSigning
-      description: 'BankID here (kind bankid: autoStartToken, qrData) or the provider''s page (kind redirect: url, back with ?signering=klar). Customer first: only once the customer has signed (status customer_signed) and until countersignBy; the restaurant''s signature makes the contract binding. A company''s invoiceDueDate must be tomorrow or later then.'
+      description: 'BankID here ({kind: bankid, autoStartToken, qrData}: then poll restaurant-sign/status) or the provider''s page ({kind: redirect, url}, simulator redirect mode, back with ?signering=klar). {state: signed, request}: the restaurant''s previous BankID order was signed in the app but never collected: it is recorded now (staff view, status signed when binding), do not poll. Starting again cancels the restaurant''s running order at BankID. Customer first: only once the customer has signed (status customer_signed) and until countersignBy; the restaurant''s signature makes the contract binding. A company''s invoiceDueDate must be tomorrow or later then. endUserIp is the viewer IP from the admin CloudFront (x-booqy-viewer-ip with a matching x-booqy-edge), else the API Gateway source IP. 409 signing_in_progress: another tab stored its order at the same moment (ours is cancelled): poll restaurant-sign/status.'
       security:
         - bearerAuth: []
       x-required-groups: [owner_user]
@@ -7589,12 +7589,13 @@ paths:
     parameters:
       - $ref: '#/components/parameters/LocationId'
       - {name: requestId, in: path, required: true, schema: {type: string, pattern: '^[0-9a-f]{32}$'}}
+      - {name: qr, in: query, required: false, schema: {type: string, enum: ['1']}, description: 'qr=1: only a fresh qrData and the hint stored from the last collect (null before the first one); BankID is not asked (no collect, no write). Pages poll every second and send qr=1 on every other poll, so BankID collect runs every 2 s as BankID asks. Ignored once the party has signed: the answer is then as without it. Older APIs ignore the flag.'}
     post:
       tags:
         - Catering
       summary: Poll the restaurant's signature
       operationId: pollCateringRestaurantSigning
-      description: 'state pending (hint, qrData), failed (hint) or signed (with the request).'
+      description: 'state pending {hint, qrData} (keep polling: every second, every other one with qr=1), failed {hint} (BankID hintCode: userCancel, expiredTransaction (also when BankID no longer knows the order), startFailed, certificateErr, cancelled; the order is gone, a new restaurant-sign starts again) or signed {request} (the staff view: status signed once binding; also for a late poll of an order another tab already collected). POST, no body.'
       security:
         - bearerAuth: []
       x-required-groups: [owner_user]
@@ -7609,7 +7610,7 @@ paths:
         '403': {$ref: '#/components/responses/Forbidden'}
         '404':
           description: Unknown location (or another tenant's), catering not in the plan, unknown request or wrong link token.
-        '409': {description: not_signable or no_signing_started.}
+        '409': {description: 'not_signable (no signable version: e.g. declined, or a new version replaced it), no_signing_started (no BankID order for the restaurant on this version: start with restaurant-sign), offer_expired, or signing_<code> (a BankID 400 other than an unknown orderRef).'}
         '503':
           description: The catering service (or a provider it needs) is unavailable.
 
@@ -7841,7 +7842,7 @@ paths:
         - Catering
       summary: Start the guest's signature
       operationId: startCateringCustomerSigning
-      description: 'Customer first: as soon as the version is sent; legacy: after the restaurant. Until validUntil (Sista dag att signera). kind bankid or redirect. Limited per request and IP (429).'
+      description: 'Customer first: as soon as the version is sent; legacy: after the restaurant. Until validUntil (Sista dag att signera). Limited per request and IP (429). 200 {status: pending, kind: bankid, autoStartToken, qrData} (open the app with autoStartToken or show the QR code, then poll sign/status), {status: pending, kind: redirect, url} (simulator redirect mode only), or {status: complete, request} (the guest''s previous BankID order was signed in the app but never collected: it is recorded now, show the signed state, do not poll). Starting again cancels the guest''s running order at BankID. 409 signing_in_progress: another tab or a double tap stored its order at the same moment (ours is cancelled at BankID): poll sign/status, which answers for the stored order.'
       security: []
       x-required-groups: []
       requestBody:
@@ -7871,12 +7872,13 @@ paths:
       - $ref: '#/components/parameters/LocationId'
       - {name: requestId, in: path, required: true, schema: {type: string, pattern: '^[0-9a-f]{32}$'}}
       - {name: X-Order-Token, in: header, required: true, schema: {type: string, maxLength: 256}, description: "The token from the guest's link (the part after t= in the fragment)."}
+      - {name: qr, in: query, required: false, schema: {type: string, enum: ['1']}, description: 'qr=1: only a fresh qrData and the hint stored from the last collect (null before the first one); BankID is not asked (no collect, no write). Pages poll every second and send qr=1 on every other poll, so BankID collect runs every 2 s as BankID asks. Ignored once the party has signed: the answer is then as without it. Older APIs ignore the flag.'}
     post:
       tags:
         - Catering
       summary: Poll the guest's signature
       operationId: pollCateringCustomerSigning
-      description: 'status pending (hintCode, qrData), failed (hintCode), complete (request; also while customer_signed) or none. 409 offer_expired when the signing finished after Sista dag att signera (validUntil): not recorded, the provider document is cancelled.'
+      description: 'status pending {hintCode, qrData} (keep polling: every second, every other one with qr=1), failed {hintCode} (the order is gone: show the BankID text, a new sign starts again), complete {request} (the guest view; also while customer_signed and for a late poll of an order another tab already collected) or none {request} (no BankID order is open: show the offer). 409 offer_expired when the signing finished after Sista dag att signera (validUntil): not recorded, the provider document is cancelled. POST, no body.'
       security: []
       x-required-groups: []
       responses:
@@ -7884,14 +7886,14 @@ paths:
           description: OK
           content:
             application/json:
-              schema: {$ref: '#/components/schemas/LooseObject'}
+              schema: {$ref: '#/components/schemas/CustomerSignPoll'}
         '400': {$ref: '#/components/responses/BadRequest'}
         '404':
           description: Unknown location (or another tenant's), catering not in the plan, unknown request or wrong link token.
         '409':
-          description: 'offer_expired: the signing finished after Sista dag att signera.'
+          description: 'offer_expired: the signing finished after Sista dag att signera; signing_<code>: a BankID 400 other than an unknown orderRef.'
         '503':
-          description: The catering service (or a provider it needs) is unavailable.
+          description: 'signing_unavailable (BankID or Booqy''s setup: alarms, Booqys fel), signing_not_configured, or the catering service is unavailable.'
 
   /locations/{locationId}/catering/requests/{requestId}/customer/accept:
     parameters:
@@ -9558,17 +9560,27 @@ components:
         url: {type: string, description: kind redirect.}
         autoStartToken: {type: string, description: kind bankid.}
         qrData: {type: string, description: 'kind bankid: the animated QR string (changes every second).'}
-        status: {type: string, enum: [pending, complete], description: 'The guest''s start only: complete when an earlier order was signed in the app and is recorded now.'}
+        status: {type: string, enum: [pending, complete], description: 'The guest''s start only: pending with every new order (kind, autoStartToken, qrData), complete when an earlier order was signed in the app and is recorded now (request, no kind).'}
         state: {type: string, enum: [signed], description: 'The restaurant''s start only: an earlier order was signed in the app and is recorded now.'}
-        request: {type: object, description: 'With status complete or state signed: the request (guest or staff view).'}
+        request: {type: object, description: 'With status complete (CateringGuestView) or state signed (CateringRequest).'}
     SignPoll:
       type: object
       required: [state]
+      description: 'The restaurant''s poll (and its start when an earlier order is recorded): pending {hint, qrData}, failed {hint}, signed {request}.'
       properties:
         state: {type: string, enum: [pending, failed, signed]}
-        hint: {type: string}
-        qrData: {type: string}
+        hint: {type: string, nullable: true, description: 'BankID hintCode (pending: outstandingTransaction, noClient, started, userMrtd, userCallConfirm, userSign, processing; failed: userCancel, expiredTransaction, certificateErr, startFailed, cancelled). With qr=1 the one stored from the last collect, null before the first.'}
+        qrData: {type: string, description: 'pending, kind bankid: the animated QR string for now (changes every second).'}
         request: {$ref: '#/components/schemas/CateringRequest'}
+    CustomerSignPoll:
+      type: object
+      required: [status]
+      description: 'The guest''s poll: pending {hintCode, qrData}, failed {hintCode}, complete {request}, none {request}.'
+      properties:
+        status: {type: string, enum: [pending, failed, complete, none]}
+        hintCode: {type: string, nullable: true, description: 'As SignPoll.hint.'}
+        qrData: {type: string}
+        request: {$ref: '#/components/schemas/CateringGuestView'}
     CateringSettings:
       type: object
       additionalProperties: true

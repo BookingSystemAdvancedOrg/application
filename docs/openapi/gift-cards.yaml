@@ -252,6 +252,15 @@ paths:
         required: false
         schema:
           type: string
+      - name: q
+        in: query
+        required: false
+        description: Staff search. Matches the code's last four characters (dashes, spaces, a copied
+          mask and look-alike letters are fine), or 2 or more characters of buyerEmail, recipientEmail
+          or recipientName, case-insensitive.
+        schema:
+          type: string
+          maxLength: 80
       responses:
         '200':
           description: Cards, newest first, and the outstanding liability.
@@ -633,6 +642,8 @@ components:
         expiresAt: *id003
         soldAtLocationId: *id003
         purchasedAt: *id003
+        buyerEmail: *id003
+        recipientName: *id003
     GiftCardsList:
       type: object
       properties:

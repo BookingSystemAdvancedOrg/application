@@ -320,8 +320,7 @@ def list_cards(event, ctx):
     if status:
         cards = [c for c in cards if gc.shown_status(c) == status]
     if params.get("q") is not None and params["q"].strip():
-        tail = gc.search_tail(params["q"])
-        cards = [c for c in cards if tail and tail in str(c.get("last4", ""))]  # as you type: 1 to 4 characters anywhere in the last four
+        cards = [c for c in cards if gc.search_matches(c, params["q"])]
     start = 0
     if params.get("cursor"):
         key = gc.decode_cursor(params["cursor"], ctx.tenant_id)

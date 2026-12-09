@@ -23,10 +23,11 @@ PURPOSE:
 
     {"mode": "signed_appendix", "requestId", "pdf": base64 of the signed offer,
      "appendix": {"offerVersion", "pdfSha256", "signatures": [{"role", "name",
-     "personalNumberMasked"?, "method", "signedAt", "bankidOrderRef"?}]}}
+     "method", "signedAt", "bankidOrderRef"?}]}}
         (catering-offer, once the contract is binding): the signed offer's
         pages unchanged plus one "Signaturer" page (who signed, when, how, the
-        document hash and BankID's orderRef). Stores nothing; answers
+        document hash and BankID's orderRef; never a personal number, the guest
+        is served this PDF and the evidence holds the identity). Stores nothing; answers
         {"appendix": true, "pdf": base64, "sha256"}.
 
 ENV_VARS:
@@ -317,10 +318,9 @@ def render_appendix_html(request_id, appendix):
     """The "Signaturer" page appended to the signed offer."""
     rows = ""
     for sig in appendix.get("signatures") or []:
-        pnr = f"<br>Personnummer {_e(sig['personalNumberMasked'])}" if sig.get("personalNumberMasked") else ""
         ref = f"<br>BankID orderRef {_e(sig['bankidOrderRef'])}" if sig.get("bankidOrderRef") else ""
         rows += (f"<tr><td>{_e(_ROLE_NAMES.get(sig.get('role'), sig.get('role')))}</td>"
-                 f"<td><strong>{_e(sig.get('name'))}</strong>{pnr}</td>"
+                 f"<td><strong>{_e(sig.get('name'))}</strong></td>"
                  f"<td>{_e(_METHODS.get(sig.get('method'), sig.get('method')))}{ref}</td>"
                  f"<td>{_signed_at(sig.get('signedAt'))}</td></tr>")
     css = CSS.replace('@bottom-right { content: "Sida " counter(page) " av " counter(pages);\n  font-size: 8pt; color: #6b625c; } ', "")

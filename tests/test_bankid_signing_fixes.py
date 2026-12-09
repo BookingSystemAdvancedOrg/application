@@ -434,7 +434,9 @@ def test_the_signed_pdf_gets_a_signature_page_and_offer_pdf_stays_as_signed(cf):
     shown = s3.get_object(Bucket=BUCKET, Key=item["signedPdfKey"])["Body"].read()
     exact = s3.get_object(Bucket=BUCKET, Key=item["signedPdfKey"].replace("signed.pdf", "offer.pdf"))["Body"].read()
     assert exact == offer_pdf and len(PdfReader(io.BytesIO(shown)).pages) == 2
-    assert "Anna Svensson" in pages["html"] and "Karl Ek" in pages["html"] and "19900101-****" in pages["html"]
+    assert "Anna Svensson" in pages["html"] and "Karl Ek" in pages["html"]
+    # The guest is served signed.pdf: no personal number (the masked one still shows a birth date).
+    assert "-****" not in pages["html"] and "Personnummer" not in pages["html"]
     assert "ref-1" in pages["html"] and item["signing"]["pdfSha256"] in pages["html"]
     manifest = json.loads(s3.get_object(Bucket=BUCKET, Key=item["signedPdfKey"].replace("signed.pdf", "manifest.json"))
                           ["Body"].read())

@@ -1411,15 +1411,18 @@ SIGNING_OPEN_SECONDS = 180  # BankID keeps an order open (and a completion colle
 
 def signing_open(item, role, now=None):
     """`role` has a BankID order on the current version that may have been
-    signed in the app without a page collecting it: an orderRef, no signedAt,
-    started under SIGNING_OPEN_SECONDS ago. The pages poll once on load (and
-    when they become visible again) while it is set."""
+    signed in the app without a page collecting it (an orderRef, no signedAt,
+    started under SIGNING_OPEN_SECONDS ago), or a completion that was saved
+    (signedAt) but not yet recorded. The pages poll once on load (and when
+    they become visible again) while it is set."""
     s = item.get("signing") or {}
     if int(s.get("offerVersion") or 0) != int(item.get("currentOfferVersion") or 0) \
             or (s.get("signatures") or {}).get(role):
         return False
     session = ((s.get("order") or {}).get("sessions") or {}).get(role) or {}
-    if not session.get("orderRef") or session.get("signedAt"):
+    if session.get("signedAt"):
+        return True  # a completion saved but not recorded (record() failed): a poll finishes it
+    if not session.get("orderRef"):
         return False
     started = int(session.get("startedAt") or 0)
     return (now if now is not None else time.time()) - started < SIGNING_OPEN_SECONDS

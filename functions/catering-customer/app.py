@@ -343,6 +343,7 @@ _HANDLERS = {"view": _view, "sign": _sign, "sign_status": _sign_status, "accept"
 
 
 def handler(event, context):
+    signing.bankid.set_deadline(context)  # BankID calls and the appendix fit in the 28 s
     method, path = http.route(event)
     action = _ROUTES.get((method, path))
     if not action:

@@ -149,8 +149,12 @@ def start(order, role, end_user_ip, return_url=None, web=None):
     _active(order)
     _party(order, role)
     sessions = dict(order.get("sessions") or {})
-    if (sessions.get(role) or {}).get("signedAt"):
-        raise SigningRejected("already_signed")
+    saved = sessions.get(role) or {}
+    if saved.get("signedAt"):
+        # A completion was saved (evidence under offers/) but its record() failed: no new
+        # order, the caller records the saved one (catering_signing._complete reads the
+        # evidence back from evidenceKeys).
+        return {"kind": "signed", "state": "signed", "signer": saved.get("signer")}, order
     if order["provider"] == "simulator":
         if _config().get("startKind") == "redirect":
             sessions[role] = {"kind": "redirect", "startedAt": _now()}

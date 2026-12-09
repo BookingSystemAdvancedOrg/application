@@ -68,6 +68,7 @@ def _raw_body(event):
 
 
 def handler(event, context):
+    signing.bankid.set_deadline(context)
     query = event.get("queryStringParameters") or {}
     try:
         item = c.load(str(query.get("l") or ""), str(query.get("r") or ""))

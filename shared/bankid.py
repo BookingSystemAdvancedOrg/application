@@ -77,8 +77,26 @@ _CERT_RE = re.compile(r"-----BEGIN CERTIFICATE-----.+?-----END CERTIFICATE-----"
 _TIMEOUT = 8
 _CANCEL_TIMEOUT = 3
 _RETRY_WITHIN = 3  # seconds: retry maintenance once only when the first answer came fast
+# The invocation's deadline (set_deadline, from the Lambda context): every BankID call
+# is cut to what is left, so a slow BankID ends in a 503 the handler answers, never a
+# Lambda timeout (the catering Lambdas have 28 s, capped by the HTTP API's 30 s).
+_KEEP = 3  # seconds left after a call for the DynamoDB and S3 writes and the answer
+_RETRY_LEFT = 10  # seconds: the maintenance retry only with at least this much left
 logger = logging.getLogger()
 _cache = {"config": None, "at": 0.0, "context": None}
+_deadline = {"at": None}
+
+
+def set_deadline(context):
+    """From the handler, per invocation: the Lambda context's remaining time
+    (None outside Lambda, e.g. tests: no deadline)."""
+    remaining = getattr(context, "get_remaining_time_in_millis", None)
+    _deadline["at"] = time.monotonic() + remaining() / 1000 if callable(remaining) else None
+
+
+def time_left():
+    """Seconds left in this invocation, None when no deadline is set."""
+    return None if _deadline["at"] is None else _deadline["at"] - time.monotonic()
 
 
 class SigningUnavailable(Exception):
@@ -185,6 +203,12 @@ def _context(config):
 
 def _call(path, body, timeout=_TIMEOUT, retry=True):
     config = _config()
+    left = time_left()
+    if left is not None:
+        timeout = min(timeout, left - _KEEP)
+        if timeout < 1:
+            logger.warning("BANKID_NO_TIME %s", json.dumps({"path": path, "left": round(left, 1)}))
+            raise SigningUnavailable("no time left in this request for BankID")
     base = _HOSTS[config["environment"]]
     request = urllib.request.Request(f"{base}/rp/v6.0/{path}", data=json.dumps(body).encode("utf-8"),
                                      headers={"Content-Type": "application/json"}, method="POST")
@@ -207,7 +231,8 @@ def _call(path, body, timeout=_TIMEOUT, retry=True):
                 "path": path, "status": exc.code, "errorCode": code,
                 "details": str(error.get("details") or "")[:200]}))
             raise SigningRejected(code) from None
-        if code == "maintenance" and retry and time.monotonic() - began < _RETRY_WITHIN:
+        if code == "maintenance" and retry and time.monotonic() - began < _RETRY_WITHIN \
+                and (time_left() is None or time_left() > _RETRY_LEFT):
             time.sleep(1)  # BankID: retry maintenance without telling the user
             return _call(path, body, timeout=timeout, retry=False)
         # 401/403 (Booqy's RP certificate refused), 404, 405, 415, 429, 5xx: our side or

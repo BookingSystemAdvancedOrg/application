@@ -43,6 +43,7 @@ import json
 import logging
 import os
 import time
+import uuid
 from datetime import date, timedelta
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
@@ -75,6 +76,12 @@ def new_versions_customer_first():
 # restaurant has signed too.
 ACCEPT_TEXT_CUSTOMER_FIRST = "Jag godkänner offerten och villkoren. Avtalet blir bindande när restaurangen också har signerat."
 ACCEPT_TEXT_LEGACY = "Jag godkänner offerten och villkoren och att detta är ett bindande avtal."
+
+
+FINALIZING = "signing_finalizing"
+# A claim on finalizing older than this belongs to a request that died (the Lambda
+# has 28 s): the next one may take it over.
+FINALIZE_STALE_SECONDS = 60
 
 
 class NotReady(Exception):
@@ -259,7 +266,10 @@ def begin(item, role, ip, return_url=None, web=None):
         raise NotReady("already_signed")
     result, order = signing.start(s["order"], role, ip, return_url, web)
     if result.get("kind") == "signed":
-        return _complete(item, s, role, result, order, ip)
+        done = _complete(item, s, role, result, order, ip)
+        if done["state"] == "busy":  # another request is recording it right now: poll status
+            raise NotReady("signing_in_progress")
+        return done
     try:
         _order_update(item, s, order, role)
     except ClientError as exc:
@@ -335,7 +345,12 @@ def poll(item, role, ip, _again=True, qr_only=False):
         c.transact([c.audit_put(item["requestId"], f"signing_failed_{role}", role, c.now_utc(),
                                 hint=result.get("hint"))])
         return {"state": "failed", "hint": result.get("hint")}
-    return _complete(item, s, role, result, order, ip)
+    done = _complete(item, s, role, result, order, ip)
+    if done["state"] == "busy":
+        # Another request (a second tab, an overlapping poll) is recording this
+        # signature right now: keep polling, the next poll answers signed.
+        return {"state": "pending", "hint": session.get("hint"), "qrData": None}
+    return done
 
 
 def _pending_now(item, role, result):
@@ -375,22 +390,34 @@ def _complete(item, s, role, result, order, ip):
             # hand, so record it anyway (record writes the order with it).
     _audit_ip(item, role, evidence, ip)
     signer = {**(result.get("signer") or {}), "method": session.get("method") or "bankid"}
-    for attempt in (1, 2):
+    # One finalize run per request: its claim and, once written, its locked package,
+    # so a retry after the head moved reuses the package instead of writing another.
+    run = {"ref": uuid.uuid4().hex}
+    retried = waited = 0
+    while True:
         try:
-            record(item, role, signer, evidence, ip, order)
+            record(item, role, signer, evidence, ip, order, run=run)
             return {"state": "signed"}
-        except c.InvalidState:
-            # Recorded a moment earlier by another poll (same signature), or the head
-            # moved on (a reminder, a note): look again, then try once more.
+        except c.InvalidState as exc:
+            # Recorded a moment earlier by another poll (same signature), another request
+            # is finalizing it now, or the head moved on (a reminder, a note): look again.
             fresh = c.load(item["locationId"], item["requestId"])
             fs = fresh.get("signing") or {}
             if (fs.get("signatures") or {}).get(role) and int(fs.get("offerVersion") or 0) == version:
                 return {"state": "signed"}
-            if attempt == 2 or int(fs.get("offerVersion") or 0) != version \
+            if int(fs.get("offerVersion") or 0) != version \
                     or fresh.get("status") not in (c.OFFER_SENT, c.CUSTOMER_SIGNED):
                 raise
+            if exc.code == FINALIZING:
+                if waited == 2:
+                    return {"state": "busy"}
+                waited += 1
+                time.sleep(1)
+            elif retried:
+                raise
+            else:
+                retried = 1
             item, s = fresh, fs
-    raise AssertionError("unreachable")
 
 
 def _audit_ip(item, role, evidence, ip):
@@ -433,11 +460,18 @@ def accept(item, signer, ip, user_agent):
     record(item, CUSTOMER, {**signer, "method": "simple_acceptance"}, evidence, ip, order)
 
 
-def record(item, role, signer, evidence, ip, order):
+def record(item, role, signer, evidence, ip, order, run=None):
     """Stores one party's signature: evidence first, then the head item
     conditionally on status + version. The second party's signature
     completes it (binding, locked evidence package); the first one's
-    evidence waits unlocked under offers/."""
+    evidence waits unlocked under offers/.
+
+    The binding signature is finalized by one request at a time: a claim
+    (signing.finalizing, conditional on the head version) before any locked
+    object is written, so two tabs or overlapping polls never write two
+    locked packages. InvalidState(FINALIZING) when another request holds it.
+    `run` ({"ref"}, kept by the caller across retries) re-takes its own claim
+    and reuses the package it already wrote."""
     s = item["signing"]
     version = int(s["offerVersion"])
     prefix = signed_prefix(item, version)
@@ -477,21 +511,37 @@ def record(item, role, signer, evidence, ip, order):
                             method=signer.get("method"), evidence=keys[0] if keys else None)
         c.transact([c.head_update(item, to_status=to_status, sets=sets, values=values, names=names), audit])
         return
-    pdf = _signed_pdf(s)  # before anything is locked
-    own = [prefix + name for name in evidence]
-    entry = _entry(signer, now, own)
-    signatures = {**(s.get("signatures") or {}), role: entry}
-    signed_key, signed_version, signatures = _finalize(item, s, signatures, prefix, pdf, evidence=evidence)
+    run = run if run is not None else {"ref": uuid.uuid4().hex}
+    package = run.get("package")
+    if package and package["version"] == version:
+        signed_key, signed_version, signatures, manifest_version = package["result"]
+        own = package["own"]
+        now = package["now"]
+    else:
+        _claim_finalize(item, s, run["ref"], now)
+        try:
+            pdf = _signed_pdf(s)  # before anything is locked
+            own = [prefix + name for name in evidence]
+            entry = _entry(signer, now, own)
+            signatures = {**(s.get("signatures") or {}), role: entry}
+            signed_key, signed_version, signatures, manifest_version = _finalize(
+                item, s, signatures, prefix, pdf, evidence=evidence)
+        except Exception:
+            _release_finalize(item, run["ref"])
+            raise
+        run["package"] = {"version": version, "own": own, "now": now,
+                          "result": (signed_key, signed_version, signatures, manifest_version)}
     customer = signatures[CUSTOMER]
     signature = {**{k: customer.get(k) for k in ("name", "personalNumberMasked", "role", "method", "evidenceKey")},
                  "signedAt": customer["signedAt"], "documentHash": (item.get("offer") or {}).get("documentHash"),
                  "pdfSha256": s["pdfSha256"], "provider": order.get("provider"), "signedPdfKey": signed_key}
     sets = ["signing.signatures = :sigs", "signing.#o = :o", "updatedAt = :now", "signature = :sig",
             "signedAt = :now", "signedOfferVersion = :v", "notice = :n", "signedPdfKey = :pdf",
-            "signedPdfVersionId = :pv"]
+            "signedPdfVersionId = :pv", "signing.manifestVersionId = :mv"]
     values = {":sigs": signatures, ":o": order, ":now": c.iso(now),
               ":sig": {k: v for k, v in signature.items() if v is not None}, ":v": version,
-              ":n": c.notice(c.N_SIGNED, now), ":pdf": signed_key, ":pv": signed_version or "-"}
+              ":n": c.notice(c.N_SIGNED, now), ":pdf": signed_key, ":pv": signed_version or "-",
+              ":mv": manifest_version or "-"}
     if role == RESTAURANT:
         sets.append("restaurantSignedAt = :now")
     if cf and item.get("customerType") == c.PRIVATE:
@@ -500,7 +550,44 @@ def record(item, role, signer, evidence, ip, order):
     audit = c.audit_put(item["requestId"], "signed_restaurant" if role == RESTAURANT else "signed", role, now,
                         version=version, pdfSha256=s["pdfSha256"], ip=ip, method=signer.get("method"),
                         evidence=own[0] if own else None)
-    c.transact([c.head_update(item, to_status=c.SIGNED, sets=sets, values=values, names=names), audit])
+    c.transact([c.head_update(item, to_status=c.SIGNED, sets=sets, values=values, names=names,
+                              removes=("signing.finalizing",)), audit])
+
+
+def _claim_finalize(item, s, ref, now):
+    """Takes the single-writer claim on finalizing this version: the head
+    still at the version this request read (a winner's binding write bumps
+    it), and no live claim by another request (or a stale one, or our own).
+    Not a head version bump, so the record's head_update still matches.
+    InvalidState(FINALIZING) when it can't be taken."""
+    stale = c.iso(now - timedelta(seconds=FINALIZE_STALE_SECONDS))
+    try:
+        c.dynamo.table(c.requests_table()).update_item(
+            Key=c.request_key(item["locationId"], item["requestId"]),
+            UpdateExpression="SET signing.finalizing = :f",
+            ConditionExpression="attribute_exists(PK) AND #v = :version AND signing.offerVersion = :ov AND "
+                                "(attribute_not_exists(signing.finalizing) OR signing.finalizing.#ref = :ref "
+                                "OR signing.finalizing.#at < :stale)",
+            ExpressionAttributeNames={"#v": "version", "#ref": "ref", "#at": "at"},
+            ExpressionAttributeValues={":f": {"ref": ref, "at": c.iso(now)}, ":version": int(item.get("version") or 0),
+                                       ":ov": int(s["offerVersion"]), ":ref": ref, ":stale": stale})
+    except ClientError as exc:
+        if not _conflict(exc):
+            raise
+        raise c.InvalidState(FINALIZING) from None
+
+
+def _release_finalize(item, ref):
+    """Best effort: frees our claim when finalizing failed, so the next poll
+    need not wait for it to go stale."""
+    try:
+        c.dynamo.table(c.requests_table()).update_item(
+            Key=c.request_key(item["locationId"], item["requestId"]),
+            UpdateExpression="REMOVE signing.finalizing",
+            ConditionExpression="signing.finalizing.#ref = :ref",
+            ExpressionAttributeNames={"#ref": "ref"}, ExpressionAttributeValues={":ref": ref})
+    except (BotoCoreError, ClientError):
+        pass
 
 
 def _entry(signer, now, keys):
@@ -519,7 +606,8 @@ def _finalize(item, s, signatures, prefix, pdf, *, evidence=None):
     evidence, the first party's evidence moved in from offers/ (either
     role: legacy keeps the restaurant's there, customer first the
     customer's) and a manifest of hashes.
-    -> (pdf key, its version id, signatures)."""
+    -> (pdf key, its version id, signatures, the manifest's version id).
+    The head stores both version ids, so readers never rely on "latest"."""
     files = {"offer.pdf": pdf, **(evidence or {})}
     for role in (RESTAURANT, CUSTOMER):
         entry = dict(signatures.get(role) or {})
@@ -540,9 +628,14 @@ def _finalize(item, s, signatures, prefix, pdf, *, evidence=None):
                 "signOrder": s.get("signOrder") or c.RESTAURANT_FIRST,
                 "files": {name: hashlib.sha256(body).hexdigest() for name, body in files.items()},
                 "signatures": signatures, "createdAt": c.iso(c.now_utc())}
-    put_locked(prefix + "manifest.json", json.dumps(manifest, ensure_ascii=False, default=str).encode("utf-8"),
-               "application/json")
-    return prefix + pdf_name, pdf_version, signatures
+    manifest_version = put_locked(prefix + "manifest.json",
+                                  json.dumps(manifest, ensure_ascii=False, default=str).encode("utf-8"),
+                                  "application/json")
+    return prefix + pdf_name, pdf_version, signatures, manifest_version
+
+
+APPENDIX_READ_TIMEOUT = 12  # seconds: catering-document renders the page (weasyprint)
+APPENDIX_MIN_LEFT = 5  # seconds of the request needed to try it at all
 
 
 def _with_signature_page(item, s, pdf, signatures, files):
@@ -554,6 +647,14 @@ def _with_signature_page(item, s, pdf, signatures, files):
     function = os.environ.get("CATERING_DOCUMENT_FUNCTION_NAME")
     if not function:
         return None
+    left = bankid.time_left()
+    if left is not None and left < APPENDIX_MIN_LEFT:
+        # Too little of the request left (a slow BankID collect before it): binding
+        # first, offer.pdf is served; never a Lambda timeout.
+        logger.warning(json.dumps({"signing": "appendix_skipped", "requestId": item["requestId"],
+                                   "left": round(left, 1)}))
+        return None
+    read_timeout = APPENDIX_READ_TIMEOUT if left is None else min(APPENDIX_READ_TIMEOUT, left - 3)
     rows = []
     for role in (CUSTOMER, RESTAURANT):
         entry = signatures.get(role) or {}
@@ -564,13 +665,17 @@ def _with_signature_page(item, s, pdf, signatures, files):
             order_ref = json.loads(files.get(f"{role}-bankid.json") or b"{}").get("bankidOrderRef")
         except ValueError:
             pass
-        rows.append({"role": role, "name": entry.get("name"), "personalNumberMasked": entry.get("personalNumberMasked"),
-                     "method": entry.get("method"), "signedAt": entry.get("signedAt"), "bankidOrderRef": order_ref})
+        # No personalNumberMasked: the guest is served signed.pdf, and the masked
+        # number still shows the restaurant signer's date of birth (staff only).
+        # The locked {role}-bankid.json evidence holds the full identity.
+        rows.append({"role": role, "name": entry.get("name"), "method": entry.get("method"),
+                     "signedAt": entry.get("signedAt"), "bankidOrderRef": order_ref})
     payload = {"mode": "signed_appendix", "requestId": item["requestId"],
                "pdf": base64.b64encode(pdf).decode("ascii"),
                "appendix": {"offerVersion": int(s["offerVersion"]), "pdfSha256": s["pdfSha256"], "signatures": rows}}
     try:
-        client = boto3.client("lambda", config=Config(connect_timeout=3, read_timeout=12, retries={"max_attempts": 0}))
+        client = boto3.client("lambda", config=Config(connect_timeout=3, read_timeout=read_timeout,
+                                                      retries={"max_attempts": 0}))
         response = client.invoke(FunctionName=function, Payload=json.dumps(payload, default=str).encode("utf-8"))
         body = json.loads(response["Payload"].read() or b"{}")
         if response.get("FunctionError") or not body.get("appendix"):

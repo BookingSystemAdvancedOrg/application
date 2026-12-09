@@ -320,9 +320,11 @@ def test_both_parties_sign_with_bankid_through_the_real_handlers(cf, notify, cus
     assert manifest["signatures"]["customer"]["evidenceKey"] == prefix + "customer-bankid.json"
     assert _get(prefix + "offer.pdf") == offer_pdf  # the exact bytes both parties signed
     assert len(PdfReader(io.BytesIO(_get(prefix + "signed.pdf"))).pages) == 2  # offer + Signaturer
-    for text in ("Anna Svensson", "Karl Ek", "19900101-****", "19800101-****", "order-1", "order-2",
-                 s["pdfSha256"]):
+    for text in ("Anna Svensson", "Karl Ek", "order-1", "order-2", s["pdfSha256"]):
         assert text in pages["html"], text
+    # signed.pdf is served to the guest: never a personal number, not even the restaurant
+    # signer's masked one (its first 8 digits are the date of birth). The evidence has them.
+    assert "-****" not in pages["html"] and "Personnummer" not in pages["html"]
 
     for role, user, ref, orders in (("customer", ANNA, "order-1", 0), ("restaurant", KARL, "order-2", 1)):
         evidence = json.loads(_get(prefix + f"{role}-bankid.json"))

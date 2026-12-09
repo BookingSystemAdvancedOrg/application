@@ -7863,7 +7863,7 @@ paths:
         '400': {$ref: '#/components/responses/BadRequest'}
         '404':
           description: Unknown location (or another tenant's), catering not in the plan, unknown request or wrong link token.
-        '409': {description: 'not_signable, offer_changed (offerVersion is not the current version), awaiting_restaurant (legacy only), offer_expired, already_signed (also status customer_signed), invoice_due_passed (legacy, company), signing_in_progress (another tab started an order at the same moment: keep polling) or signing_<code> (a BankID 400: alreadyInProgress, invalidParameters).'}
+        '409': {description: 'not_signable, offer_changed (offerVersion is not the current version), awaiting_restaurant (legacy only), offer_expired, already_signed (also status customer_signed), invoice_due_passed (company), signing_in_progress (another tab started an order at the same moment: keep polling) or signing_<code> (a BankID 400: alreadyInProgress, invalidParameters).'}
         '429': {description: too_many_requests (Retry-After).}
         '503': {description: 'signing_unavailable, or signing_not_configured (no signing provider set up in this environment yet).'}
 
@@ -7922,7 +7922,7 @@ paths:
         '400': {$ref: '#/components/responses/BadRequest'}
         '404':
           description: Unknown location (or another tenant's), catering not in the plan, unknown request or wrong link token.
-        '409': {description: 'acceptance_not_allowed, not_signable, offer_changed (offerVersion is not the current version), awaiting_restaurant (legacy only), already_signed, offer_expired or invoice_due_passed (legacy, company).'}
+        '409': {description: 'acceptance_not_allowed, not_signable, offer_changed (offerVersion is not the current version), awaiting_restaurant (legacy only), already_signed, offer_expired or invoice_due_passed (company).'}
         '429': {description: too_many_requests (Retry-After).}
         '503':
           description: The catering service (or a provider it needs) is unavailable.

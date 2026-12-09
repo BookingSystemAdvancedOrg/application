@@ -30,6 +30,7 @@ import json
 import os
 import re
 import secrets
+import unicodedata
 from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
 from typing import Optional
@@ -212,6 +213,31 @@ def search_tail(raw) -> str:
     return "".join(chars)[-4:]
 
 
+SEARCH_FIELDS = ("buyerEmail", "recipientEmail", "recipientName")
+
+
+def search_matches(card, raw) -> bool:
+    """Staff search: the code's last four (see search_tail), or 2+ characters anywhere in the buyer's
+    or recipient's email or the recipient's name, case-insensitive. Finds a guest whose code email
+    never arrived."""
+    if not isinstance(raw, str) or len(raw) > 80:
+        return False
+    cleaned = re.sub(r"[\s*-]", "", raw)
+    looks_code = len(cleaned) <= 4 or len(cleaned) == 16 or re.search(r"[\d*-]", raw)  # "anna svensson" is a name
+    tail = search_tail(raw) if looks_code else ""
+    if tail and tail in str(card.get("last4", "")):  # as you type: 1 to 4 characters anywhere in the last four
+        return True
+    text = _fold(raw)
+    if len(text) < 2:
+        return False
+    return any(text in _fold(str(card.get(f) or "")) for f in SEARCH_FIELDS)
+
+
+def _fold(value: str) -> str:
+    """NFKC (a pasted decomposed "Åsa" equals a typed one), spaces collapsed, case folded."""
+    return " ".join(unicodedata.normalize("NFKC", value).split()).casefold()
+
+
 def display_code(code: str) -> str:
     return "-".join(code[i:i + 4] for i in range(0, 16, 4))
 
@@ -327,7 +353,9 @@ def card_summary(card) -> dict:
     return {"cardId": card["cardId"], "last4": card["last4"], "initialSek": int(card["initialOre"]) // 100,
             "balanceSek": int(card["balanceOre"]) // 100, "balanceOre": int(card["balanceOre"]),
             "status": shown_status(card), "expiresAt": card["expiresAt"],
-            "soldAtLocationId": card.get("soldAtLocationId"), "purchasedAt": card.get("purchasedAt")}
+            "soldAtLocationId": card.get("soldAtLocationId"), "purchasedAt": card.get("purchasedAt"),
+            **({"buyerEmail": card["buyerEmail"]} if card.get("buyerEmail") else {}),
+            **({"recipientName": card["recipientName"]} if card.get("recipientName") else {})}
 
 
 def card_detail(card) -> dict:

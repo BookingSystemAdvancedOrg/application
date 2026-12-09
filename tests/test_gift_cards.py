@@ -384,6 +384,42 @@ def test_list_searches_by_the_last_four_code_characters(env):
     assert http_call(env, "GET", "/tenant/gift-cards", query={"q": tail1}, claims=STAFF_A)[1]["error"] == "no_access"
 
 
+def test_list_searches_by_buyer_and_recipient(env):
+    code1, _ = issue(env)  # buyer Kopare@Example.se, recipient Sara, sara@example.se
+    assert buy(env, P2, amount=250, buyerEmail="olle@foretag.se", recipientName="Anna  Svensson",
+               recipientEmail="")[0] == 200
+    assert succeed(env, P2, amount=25000)["result"] == "issued"
+
+    def found(q):
+        status, body = http_call(env, "GET", "/tenant/gift-cards", query={"q": q}, claims=OWNER_A)
+        assert status == 200
+        return sorted(c["initialSek"] for c in body["cards"])
+
+    assert found("kopare@example.se") == [500]  # buyer email, any case
+    assert found("KOPARE") == [500]  # part of it
+    assert found("sara@") == [500]  # recipient email
+    assert found("olle@") == [250]
+    assert found("anna svensson") == [250]  # recipient name, spaces folded
+    assert found(" Svensson ") == [250]
+    assert found("example.se") == [500]
+    assert found("se") == [250, 500]  # two characters is enough
+    assert found("nobody@x.se") == []
+    assert found("x" * 81) == []  # too long: nothing, not everything
+    assert found(code1[-4:]) == [500]  # the code still works
+    _, body = http_call(env, "GET", "/tenant/gift-cards", query={"q": "olle"}, claims=OWNER_A)
+    row = body["cards"][0]
+    assert row["buyerEmail"] == "olle@foretag.se" and row["recipientName"] == "Anna  Svensson"
+    assert "recipientEmail" not in row and "message" not in row
+    assert found("Åsa") == [] and gc.search_matches({"recipientName": "Åsa"}, "Åsa")  # NFD name, NFC query
+    assert not gc.search_matches({"last4": "X01Z", "recipientName": "Bo"}, "olle@")  # a name is not read as a code
+    assert http_call(env, "GET", "/tenant/gift-cards", query={"q": "olle"}, claims=STAFF_A)[1]["error"] == "no_access"
+    hook(env, "privacy.erase", tenantId=TENANT_A, email="olle@foretag.se")  # GDPR erase: no longer found or shown
+    assert found("olle@") == [] and found("svensson") == []
+    _, body = http_call(env, "GET", "/tenant/gift-cards", claims=OWNER_A)
+    gone = next(c for c in body["cards"] if c["initialSek"] == 250)
+    assert "buyerEmail" not in gone and "recipientName" not in gone
+
+
 def test_search_tail_normalises_like_the_guest_code():
     assert gc.search_tail("ab-cd") == "ABCD"
     assert gc.search_tail("o0il") == "0011"

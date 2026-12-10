@@ -836,7 +836,7 @@ def test_bankid_rp_api_calls(env, monkeypatch):
     bankid.reset_cache()
     calls = []
 
-    def fake_call(path, body):
+    def fake_call(path, body, **_):
         calls.append((path, body))
         if path == "sign":
             return {"orderRef": "ref-1", "autoStartToken": "ast", "qrStartToken": "qst", "qrStartSecret": "qss"}

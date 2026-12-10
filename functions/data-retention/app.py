@@ -20,9 +20,13 @@ PURPOSE:
         deleted after the cancelled period. Card payment records (CARD#)
         left from before the till card payments were removed (2026-11-13)
         the same way; their only guest field is a receipt e-mail address
-      * catering requests (+ their history): like orders when paid or
-        invoiced; declined, rejected, expired or cancelled ones deleted after
-        the cancelled period; others after the guest period
+      * catering requests (+ their history): like orders when paid,
+        invoiced or signed (a binding contract keeps its row as long as its
+        locked evidence); declined, rejected, expired or cancelled ones
+        deleted after the cancelled period; others after the guest period.
+        Anonymising (here or by an erasure) also strips the guest's name,
+        e-mail and private delivery address from the offer documents in the
+        history (OFFER#vNNNN), marked offersAnonymisedAt on the request
       * consent records: after a withdrawal, the full records are replaced by
         one suppression record without the guest's address or number; the
         suppression record is deleted when its period is over (and the
@@ -237,6 +241,14 @@ def _catering(location_id, policy, today, now, counts, budget):
             counts["cateringAnonymised"] += 1
             if not dry_run():
                 _anonymise(name, item, "catering", now, budget)
+                counts["cateringOffersAnonymised"] += _anonymise_offers(name, history, item, now, budget)
+        elif action is None and item.get("anonymisedAt") and not item.get("offersAnonymisedAt"):
+            # Anonymised by an erasure (guest-privacy) or before the offer rows were
+            # covered: their documents still hold the guest's name, e-mail and address.
+            if dry_run():
+                counts["cateringOffersAnonymised"] += 1
+            else:
+                counts["cateringOffersAnonymised"] += _anonymise_offers(name, history, item, now, budget)
         elif action == "delete":
             counts["cateringDeleted"] += 1
             if dry_run():
@@ -247,6 +259,40 @@ def _catering(location_id, policy, today, now, counts, budget):
                 _delete(history, {"PK": row["PK"], "SK": row["SK"]}, budget)
                 counts["cateringHistoryDeleted"] += 1
             _delete(name, {"PK": pk, "SK": item["SK"]}, budget)
+
+
+def _anonymise_offers(name, history, item, now, budget):
+    """The request's OFFER#vNNNN history rows lose the guest's name, e-mail
+    and (private guest) delivery address (retention.offer_row_anonymise_update),
+    then the request records it (offersAnonymisedAt) so the next run skips it.
+    -> rows changed."""
+    request_id = item.get("requestId") or str(item["SK"]).removeprefix("REQUEST#")
+    changed = 0
+    for row in _query(history, Key("PK").eq(f"REQUEST#{request_id}") & Key("SK").begins_with("OFFER#")):
+        update = retention.offer_row_anonymise_update(row, item, _iso(now))
+        if not update:
+            continue
+        budget.check()
+        expr, names, values = update
+        names["#pk"] = "PK"
+        try:
+            dynamo.table(history).update_item(Key={"PK": row["PK"], "SK": row["SK"]}, UpdateExpression=expr,
+                                              ConditionExpression="attribute_exists(#pk)",
+                                              ExpressionAttributeNames=names, ExpressionAttributeValues=values)
+            changed += 1
+        except ClientError as exc:
+            if not _missing(exc):
+                raise
+    budget.check()
+    try:
+        dynamo.table(name).update_item(Key={"PK": item["PK"], "SK": item["SK"]},
+                                       UpdateExpression="SET #oa = :oa", ConditionExpression="attribute_exists(#pk)",
+                                       ExpressionAttributeNames={"#oa": "offersAnonymisedAt", "#pk": "PK"},
+                                       ExpressionAttributeValues={":oa": _iso(now)})
+    except ClientError as exc:
+        if not _missing(exc):
+            raise
+    return changed
 
 
 def _consent(tenant_id, policy, now, counts, budget):

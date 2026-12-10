@@ -17,7 +17,9 @@ Per data type (docs/privacy.md has the full inventory):
                                     removed at RETENTION_GUEST_MONTHS, the rest kept
                                     until the accounting period ends; never paid:
                                     delete at RETENTION_CANCELLED_MONTHS
-    catering, paid or invoiced      like a paid order (date = delivery date)
+    catering, paid, invoiced or     like a paid order (date = delivery date, or the
+      signed (binding contract)     signing date when it is in a later year: the
+                                    same end as the locked evidence package)
     catering, declined/rejected/
       expired/cancelled, not paid   delete at RETENTION_CANCELLED_MONTHS after the last change
     catering, other                 delete at RETENTION_GUEST_MONTHS after the delivery date
@@ -62,7 +64,17 @@ ORDER_GUEST_FIELDS = ("customerEmail", "customerPhone", "notes", "marketingOptIn
 # In-person card payments hold no guest data except a receipt address.
 CARD_GUEST_FIELDS = ("receiptEmail", "notice")
 CARD_RECEIPT_STATUSES = ("succeeded", "refunded")
-CATERING_GUEST_FIELDS = ("customerEmail", "customerPhone", "notes", "marketingOptIn", "language", "attribution")
+CATERING_GUEST_FIELDS = ("customerEmail", "customerPhone", "notes", "marketingOptIn", "language", "attribution",
+                         "signatory", "staleSigningOrder")
+# The guest's identity on the row's copies of a signature (the request head's
+# `signature` and signing.signatures.customer): removed, while method, time,
+# hashes and the evidence key stay. The signature evidence itself (name and
+# personal number from BankID) is kept locked in the documents bucket for the
+# bookkeeping period: contract and legal obligation, docs/privacy.md.
+CATERING_SIGNER_FIELDS = ("name", "personalNumberMasked")
+# What is left of the provider's signing order (parties with names and
+# e-mail, the summary with the guest's name, sessions): only its reference.
+CATERING_ORDER_KEPT = ("provider", "ref", "pdfSha256")
 # A private person's delivery address is personal data; a company's stays on
 # its invoice.
 CATERING_PRIVATE_FIELDS = ("deliveryAddress",)
@@ -206,13 +218,26 @@ def catering_financial(item):
                 or item.get("paymentIntentId"))
 
 
+def catering_signed(item):
+    """A binding contract: its evidence package is locked for the bookkeeping
+    period (shared/catering_signing.retain_until), so the row that points at
+    it (signing.lockedUntil, privacyErasure) is kept as long."""
+    return bool(item.get("signedOfferVersion") or (item.get("signing") or {}).get("lockedUntil"))
+
+
 def catering_action(item, today, p):
     delivery = parse_day(item.get("deliveryDate"))
     changed = parse_day(item.get("updatedAt") or item.get("createdAt")) or delivery
     if not delivery and not changed:
         return None
-    if catering_financial(item):
+    signed = catering_signed(item)
+    if catering_financial(item) or signed:
         day = delivery or changed
+        signed_day = parse_day(item.get("signedAt")) if signed else None
+        if signed_day and signed_day.year > day.year:
+            # The lock ends with the later of the signing and the delivery year
+            # (catering_signing.retain_until): the row never goes before it.
+            day = signed_day
         if today > accounting_end(day, p.accounting_years):
             return "delete"
         if day <= months_before(today, p.guest_months) and not item.get("anonymisedAt"):
@@ -304,9 +329,10 @@ def suppression_ttl(withdrawn_at, p):
     return int(end.timestamp()) + 7 * 86400
 
 
-def anonymise_update(kind, item, now_iso, ttl=None):
+def anonymise_update(kind, item, now_iso, ttl=None, note=None):
     """(UpdateExpression, names, values) that strips the guest's details
-    (and sets the row's expiry when `ttl` is given)."""
+    (and sets the row's expiry when `ttl` is given; `note`: why something
+    was kept, stored as privacyErasure)."""
     if kind == "card":
         present = [f for f in CARD_GUEST_FIELDS if f in item]
         names = {"#a": "anonymisedAt", **{f"#r{i}": f for i, f in enumerate(present)}}
@@ -321,15 +347,73 @@ def anonymise_update(kind, item, now_iso, ttl=None):
     present = [f for f in fields if f in item]
     names = {"#n": "customerName", "#a": "anonymisedAt"}
     values = {":n": ANONYMISED_NAME, ":a": now_iso}
-    expr = "SET #n = :n, #a = :a"
+    sets = ["#n = :n", "#a = :a"]
     if ttl:
         names["#ttl"] = "ttl"
         values[":ttl"] = ttl
-        expr += ", #ttl = :ttl"
-    if present:
-        removes = []
-        for i, f in enumerate(present):
-            names[f"#r{i}"] = f
-            removes.append(f"#r{i}")
+        sets.append("#ttl = :ttl")
+    if note:
+        names["#pe"] = "privacyErasure"
+        values[":pe"] = note
+        sets.append("#pe = :pe")
+    removes = []
+    for i, f in enumerate(present):
+        names[f"#r{i}"] = f
+        removes.append(f"#r{i}")
+    if kind == "catering":
+        _catering_signer(item, names, values, sets, removes)
+    expr = "SET " + ", ".join(sets)
+    if removes:
         expr += " REMOVE " + ", ".join(removes)
     return expr, names, values
+
+
+def offer_row_anonymise_update(row, request, now_iso):
+    """An OFFER#vNNNN history row (the offer document as sent, kept as the
+    offer's record): the guest's name and e-mail off document.customer, and a
+    private guest's delivery address off document.delivery, as
+    anonymise_update does on the request. Lines, amounts, dates, terms, the
+    hashes and the PDF keys stay (the signed bytes are in the locked
+    package). -> (UpdateExpression, names, values), or None when nothing is
+    left to remove."""
+    document = row.get("document") if isinstance(row.get("document"), dict) else {}
+    customer = document.get("customer") if isinstance(document.get("customer"), dict) else {}
+    delivery = document.get("delivery") if isinstance(document.get("delivery"), dict) else {}
+    names = {"#d": "document", "#da": "documentAnonymisedAt"}
+    values = {":da": now_iso}
+    sets, removes = [], []
+    if customer.get("name") not in (None, ANONYMISED_NAME):
+        names.update({"#c": "customer", "#cn": "name"})
+        values[":cn"] = ANONYMISED_NAME
+        sets.append("#d.#c.#cn = :cn")
+    if "email" in customer:
+        names.update({"#c": "customer", "#ce": "email"})
+        removes.append("#d.#c.#ce")
+    if request.get("customerType") != "company" and delivery.get("address") is not None:
+        names.update({"#dl": "delivery", "#dla": "address"})
+        removes.append("#d.#dl.#dla")
+    if not sets and not removes:
+        return None
+    expr = "SET " + ", ".join(sets + ["#da = :da"])
+    if removes:
+        expr += " REMOVE " + ", ".join(removes)
+    return expr, names, values
+
+
+def _catering_signer(item, names, values, sets, removes):
+    """The guest's name and masked personal number off the row's signature
+    copies, and the signing order cut down to its reference."""
+    signature = item.get("signature") if isinstance(item.get("signature"), dict) else {}
+    for i, f in enumerate(f for f in CATERING_SIGNER_FIELDS if f in signature):
+        names["#sig"], names[f"#sigf{i}"] = "signature", f
+        removes.append(f"#sig.#sigf{i}")
+    s = item.get("signing") if isinstance(item.get("signing"), dict) else {}
+    customer = (s.get("signatures") or {}).get("customer") or {}
+    for i, f in enumerate(f for f in CATERING_SIGNER_FIELDS if f in customer):
+        names.update({"#sg": "signing", "#sgs": "signatures", "#sgc": "customer", f"#sgf{i}": f})
+        removes.append(f"#sg.#sgs.#sgc.#sgf{i}")
+    order = s.get("order")
+    if isinstance(order, dict) and set(order) - set(CATERING_ORDER_KEPT):
+        names.update({"#sg": "signing", "#sgo": "order"})
+        values[":sgo"] = {k: order[k] for k in CATERING_ORDER_KEPT if order.get(k) is not None}
+        sets.append("#sg.#sgo = :sgo")

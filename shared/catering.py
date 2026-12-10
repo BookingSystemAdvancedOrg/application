@@ -1404,7 +1404,31 @@ _GUEST_FIELDS = ("requestId", "locationId", "status", "customerType", "customerN
                  "invoiceNumber", "invoiceUrl", "invoiceStatus", "declineReason", "cancelReason",
                  "changeMessage", "delivered", "equipmentReturn", "serviceIncluded", "restaurantSignedAt",
                  "signatory", "paidWith", "customerSignedAt")
-_SIGNER_FIELDS = ("name", "role", "method", "signedAt")
+# personalNumberMasked: staff only (staff_view returns signing; the guest view does not)
+_SIGNER_FIELDS = ("name", "personalNumberMasked", "role", "method", "signedAt")
+SIGNING_OPEN_SECONDS = 180  # BankID keeps an order open (and a completion collectable) about 3 minutes
+
+
+def signing_open(item, role, now=None):
+    """`role` has a BankID order on the current version that may have been
+    signed in the app without a page collecting it (an orderRef, no signedAt,
+    started under SIGNING_OPEN_SECONDS ago), or a completion that was saved
+    (signedAt) but not yet recorded. The pages poll once on load (and when
+    they become visible again) while it is set."""
+    s = item.get("signing") or {}
+    if int(s.get("offerVersion") or 0) != int(item.get("currentOfferVersion") or 0) \
+            or (s.get("signatures") or {}).get(role):
+        return False
+    from shared import signing  # noqa: PLC0415 - catering stays importable without the signing modules
+    if signing.retired(s.get("order")):
+        return False  # nothing to collect: the party starts again with BankID (catering_signing.begin)
+    session = ((s.get("order") or {}).get("sessions") or {}).get(role) or {}
+    if session.get("signedAt"):
+        return True  # a completion saved but not recorded (record() failed): a poll finishes it
+    if not session.get("orderRef"):
+        return False
+    started = int(session.get("startedAt") or 0)
+    return (now if now is not None else time.time()) - started < SIGNING_OPEN_SECONDS
 
 
 def _signing_view(item):
@@ -1563,6 +1587,7 @@ def guest_view(item, offer=None, location=None, settings=None):
     view["canSign"] = item.get("status") == OFFER_SENT and current and offer_at_customer(item) \
         and (cf or "restaurant" in signing_view)
     view["canAccept"] = view["canSign"] and bool((settings or {}).get("allowSimpleAcceptance"))
+    view["signingOpen"] = view["canSign"] and signing_open(item, "customer")
     view["canPay"] = item.get("status") == SIGNED and item.get("customerType") == PRIVATE
     view["customerSigned"] = item.get("status") == CUSTOMER_SIGNED or bool(item.get("signature"))
     if cf:  # absent = legacy (the restaurant signs first)
@@ -1586,6 +1611,8 @@ def staff_view(item):
     signing_view = _signing_view(item)
     if signing_view:
         view["signing"] = signing_view
+    if item.get("status") in (OFFER_SENT, CUSTOMER_SIGNED) and signing_open(item, "restaurant"):
+        view["signingOpen"] = True
     if customer_first(item):  # absent = legacy (the restaurant signs first)
         view["signOrder"] = CUSTOMER_FIRST
     if offer_at_customer(item):

@@ -8,6 +8,7 @@ TRIGGER:
                                                                      (customer first: = send to the customer)
     POST /locations/{locationId}/catering/requests/{requestId}/restaurant-sign         owner signs version N
     POST /locations/{locationId}/catering/requests/{requestId}/restaurant-sign/status  poll / after the return
+                                                                     (?qr=1: fresh QR code only, no BankID collect)
     POST /locations/{locationId}/catering/requests/{requestId}/offer/send   {"version"} legacy: send signed version N
     POST /locations/{locationId}/catering/requests/{requestId}/decline      {"reason"}
     POST /locations/{locationId}/catering/requests/{requestId}/cancel       {"reason"}
@@ -536,15 +537,20 @@ def _restaurant_sign(event):
             raise c.InvalidState("invoice_due_passed")
     elif item.get("validUntil") and date.fromisoformat(item["validUntil"]) < today:
         raise c.InvalidState("offer_expired")
-    return http.respond(200, sign.begin(item, sign.RESTAURANT, http.source_ip(event),
-                                        sign.restaurant_return_url(item)))
+    result = sign.begin(item, sign.RESTAURANT, http.source_ip(event), sign.restaurant_return_url(item),
+                        signing.bankid.web_info(http.header(event, "origin") or http.header(event, "referer"),
+                                                http.header(event, "user-agent")))
+    if result.get("state") == "signed":  # the previous BankID order was signed in the app: recorded now
+        return http.respond(200, {"state": "signed", "request": _staff(c.load(location_id, item["requestId"]))})
+    return http.respond(200, result)
 
 
 def _restaurant_sign_status(event):
     location_id, ctx = _ctx(event, owner=True)
     item = _load(event, location_id, ctx)
     http.body(event, allowed=set(), required=False)
-    result = sign.poll(item, sign.RESTAURANT, http.source_ip(event))
+    result = sign.poll(item, sign.RESTAURANT, http.source_ip(event),
+                       qr_only=http.query(event).get("qr") == "1")  # ?qr=1: QR code only, no BankID collect
     if result["state"] == "signed":
         return http.respond(200, {"state": "signed", "request": _staff(c.load(location_id, item["requestId"]))})
     return http.respond(200, result)
@@ -697,6 +703,7 @@ _HANDLERS = {"view": _view, "draft": _draft, "version": _version, "send": _send,
 
 @super_access.guard
 def handler(event, context):
+    signing.bankid.set_deadline(context)  # BankID calls and the appendix fit in the 28 s
     method, path = http.route(event)
     action = _ROUTES.get((method, path))
     if not action:
@@ -716,6 +723,7 @@ def handler(event, context):
     except c.Unavailable as exc:
         return http.error(503, exc.code)
     except signing.SigningRejected as exc:
+        logger.warning("SIGNING_REJECTED %s", json.dumps({"code": exc.code}))
         return http.error(409, f"signing_{exc.code}")
     except signing.SigningNotConfigured as exc:
         # No provider in this environment yet: expected, not an outage (no alarm).

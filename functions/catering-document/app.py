@@ -21,6 +21,15 @@ PURPOSE:
     Answers {"key", "versionId", "sha256", "size", "pdf": base64}: the SHA-256
     of these exact bytes (that S3 version) is what the parties sign.
 
+    {"mode": "signed_appendix", "requestId", "pdf": base64 of the signed offer,
+     "appendix": {"offerVersion", "pdfSha256", "signatures": [{"role", "name",
+     "method", "signedAt", "bankidOrderRef"?}]}}
+        (catering-offer, once the contract is binding): the signed offer's
+        pages unchanged plus one "Signaturer" page (who signed, when, how, the
+        document hash and BankID's orderRef; never a personal number, the guest
+        is served this PDF and the evidence holds the identity). Stores nothing; answers
+        {"appendix": true, "pdf": base64, "sha256"}.
+
 ENV_VARS:
     ENVIRONMENT, CATERING_DOCUMENTS_BUCKET_NAME
 
@@ -34,7 +43,8 @@ import html
 import json
 import logging
 import os
-from datetime import date
+from datetime import date, datetime
+from zoneinfo import ZoneInfo
 
 import boto3
 
@@ -288,7 +298,81 @@ def render_pdf(page_html):
     return HTML(string=page_html).write_pdf(pdf_variant="pdf/a-3b")
 
 
+_ROLE_NAMES = {"customer": "Kund", "restaurant": "Restaurang"}
+_METHODS = {"bankid": "BankID", "simple_acceptance": "Enkelt godkännande", "simulator": "Simulator (test)"}
+_STOCKHOLM = ZoneInfo("Europe/Stockholm")
+
+
+def _signed_at(value):
+    try:
+        moment = datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+    except ValueError:
+        return _e(value)
+    if moment.tzinfo is None:
+        return _e(value)
+    local = moment.astimezone(_STOCKHOLM)
+    return f"{local.day} {_MONTHS[local.month - 1]} {local.year} kl. {local:%H:%M:%S} (svensk tid)"
+
+
+def render_appendix_html(request_id, appendix):
+    """The "Signaturer" page appended to the signed offer."""
+    rows = ""
+    for sig in appendix.get("signatures") or []:
+        ref = f"<br>BankID orderRef {_e(sig['bankidOrderRef'])}" if sig.get("bankidOrderRef") else ""
+        rows += (f"<tr><td>{_e(_ROLE_NAMES.get(sig.get('role'), sig.get('role')))}</td>"
+                 f"<td><strong>{_e(sig.get('name'))}</strong></td>"
+                 f"<td>{_e(_METHODS.get(sig.get('method'), sig.get('method')))}{ref}</td>"
+                 f"<td>{_signed_at(sig.get('signedAt'))}</td></tr>")
+    css = CSS.replace('@bottom-right { content: "Sida " counter(page) " av " counter(pages);\n  font-size: 8pt; color: #6b625c; } ', "")
+    return f"""<!doctype html><html lang="sv"><head><meta charset="utf-8"><style>{css}</style></head><body>
+<h1>Signaturer</h1>
+<p class="muted">Bilaga till offert {_e(request_id)}, version {_e(appendix.get('offerVersion'))}</p>
+<table><thead><tr><th>Part</th><th>Signerad av</th><th>Metod</th><th>Tidpunkt</th></tr></thead>
+<tbody>{rows}</tbody></table>
+<div class="box">Dokumentets SHA-256 (offerten före denna bilaga, det dokument som signerades):<br>
+<span style="font-family: 'DejaVu Sans Mono', monospace; font-size: 8pt">{_e(appendix.get('pdfSha256'))}</span></div>
+<p class="muted" style="margin-top:6mm">Signaturbevisen (BankID:s signatur och OCSP-svar) sparas låsta hos Booqy
+tillsammans med offerten.</p>
+</body></html>"""
+
+
+def merge_pdfs(first, second):
+    """`first`'s pages unchanged, then `second`'s."""
+    import io  # noqa: PLC0415
+
+    from pypdf import PdfWriter  # noqa: PLC0415 - only this mode needs it
+
+    writer = PdfWriter()
+    writer.append(io.BytesIO(first))
+    writer.append(io.BytesIO(second))
+    out = io.BytesIO()
+    writer.write(out)
+    return out.getvalue()
+
+
+def signed_appendix(event):
+    request_id = event["requestId"]
+    if not (isinstance(request_id, str) and request_id.isalnum()):
+        raise ValueError("requestId is required")
+    offer = base64.b64decode(event["pdf"])
+    page = HTML_RENDER(render_appendix_html(request_id, event.get("appendix") or {}))
+    pdf = merge_pdfs(offer, page)
+    logger.info(json.dumps({"document": "signed_appendix", "requestId": request_id, "bytes": len(pdf)}))
+    return {"appendix": True, "sha256": hashlib.sha256(pdf).hexdigest(), "pdf": base64.b64encode(pdf).decode("ascii")}
+
+
+def _render_plain(page_html):
+    from weasyprint import HTML  # noqa: PLC0415
+
+    return HTML(string=page_html).write_pdf()
+
+
+HTML_RENDER = _render_plain
+
+
 def handler(event, context):
+    if event.get("mode") == "signed_appendix":
+        return signed_appendix(event)
     tenant_id, request_id, version = event["tenantId"], event["requestId"], int(event["version"])
     if not (isinstance(tenant_id, str) and tenant_id and "/" not in tenant_id and isinstance(request_id, str)
             and request_id.isalnum()):

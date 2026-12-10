@@ -9,7 +9,8 @@ TRIGGER:
     POST .../customer/sign             start signing the current offer version (customer first: at once;
                                        legacy: after the restaurant):
                                        {"kind": "bankid", autoStartToken, qrData} or {"kind": "redirect", url}
-    POST .../customer/sign/status      poll the signing (QR code, hints, result), also after the redirect back
+    POST .../customer/sign/status      poll the signing (QR code, hints, result), also after the redirect back;
+                                       ?qr=1: only a fresh qrData and the stored hint, no BankID collect
     POST .../customer/accept           simple acceptance without BankID, where the restaurant allows it:
                                        {"name", "role"?, "confirmAuthority"?, "acceptTerms": true}
     POST .../customer/checkout         private guest: pay the signed offer (Stripe Checkout);
@@ -18,8 +19,9 @@ TRIGGER:
                                        both with methods (offered card/swish/klarna) when known
     POST .../customer/change           {"message"} ask the restaurant to change the offer
     POST .../customer/reject           {"reason"} decline the offer
-    GET  .../customer/documents/{offer|signed|signature}   5-minute link to the offer PDF,
-                                       the signed copy or the signature evidence
+    GET  .../customer/documents/{offer|signed}   5-minute link to the offer PDF or the
+                                       signed copy (the signature evidence, with the
+                                       full personal number, is staff only: 404)
 
 PURPOSE:
     The guest's side. The guest signs exactly one offer version
@@ -165,9 +167,24 @@ def _sign(event):
     _offer_still_valid(item, ctx.location, c.now_utc())
     _binding_checks(item, ctx.location, c.now_utc())
     _guard(event, item, "sign")
-    return http.respond(200, {"status": "pending", **sign.begin(item, sign.CUSTOMER, http.source_ip(event),
-                                                                 sign.customer_return_url(ctx.tenant_id, ctx.tenant,
-                                                                                          item))})
+    result = sign.begin(item, sign.CUSTOMER, http.source_ip(event),
+                        sign.customer_return_url(ctx.tenant_id, ctx.tenant, item), _web(event))
+    if result.get("state") == "signed":  # the previous BankID order was signed in the app: recorded now
+        logger.info(json.dumps({"catering": "signed", "requestId": item["requestId"]}))
+        return http.respond(200, {"status": "complete",
+                                  "request": _view_of(ctx, c.load(item["locationId"], item["requestId"]))})
+    return http.respond(200, {"status": "pending", **result})
+
+
+def _web(event):
+    """BankID's web object (risk checks): the site's host and the user agent."""
+    return signing.bankid.web_info(http.header(event, "origin") or http.header(event, "referer"),
+                                   http.header(event, "user-agent"))
+
+
+def _qr_only(event):
+    """?qr=1: only a fresh QR code and the stored hint, BankID is not asked (collect)."""
+    return http.query(event).get("qr") == "1"
 
 
 def _sign_status(event):
@@ -178,7 +195,7 @@ def _sign_status(event):
     if item["status"] != c.OFFER_SENT or not (item.get("signing") or {}).get("order"):
         return http.respond(200, {"status": "none", "request": _view_of(ctx, item)})
     try:
-        result = sign.poll(item, sign.CUSTOMER, http.source_ip(event))
+        result = sign.poll(item, sign.CUSTOMER, http.source_ip(event), qr_only=_qr_only(event))
     except sign.NotReady as exc:
         if exc.code == "offer_expired":  # finished after Sista dag att signera: not recorded
             raise c.InvalidState("offer_expired") from None
@@ -311,9 +328,16 @@ def _reject(event):
     return http.respond(200, _view_of(ctx, c.load(item["locationId"], item["requestId"])))
 
 
+_GUEST_DOCUMENTS = ("offer", "signed")
+
+
 def _document(event):
     ctx, item = _context(event)
     doc_id = http.path_id(event, "docId")
+    if doc_id not in _GUEST_DOCUMENTS:
+        # The raw signature evidence (the full personal number) is staff only: the link
+        # token can be forwarded. The guest's own data is in the restaurant's export.
+        raise c.NotFound
     if doc_id == "offer" and not c.offer_at_customer(item):
         raise c.NotFound  # the guest sees a version only once it is sent (legacy: once the restaurant signed it)
     key, version = sign.document_ref(item, doc_id)
@@ -327,6 +351,7 @@ _HANDLERS = {"view": _view, "sign": _sign, "sign_status": _sign_status, "accept"
 
 
 def handler(event, context):
+    signing.bankid.set_deadline(context)  # BankID calls and the appendix fit in the 28 s
     method, path = http.route(event)
     action = _ROUTES.get((method, path))
     if not action:
@@ -346,6 +371,7 @@ def handler(event, context):
     except request_guard.Limited as exc:
         return http.respond(429, {"error": "too_many_requests"}, {"Retry-After": str(exc.retry_after)})
     except signing.SigningRejected as exc:
+        logger.warning("SIGNING_REJECTED %s", json.dumps({"code": exc.code}))
         return http.error(409, f"signing_{exc.code}")
     except signing.SigningNotConfigured as exc:
         # No provider in this environment yet: expected, not an outage (no alarm).

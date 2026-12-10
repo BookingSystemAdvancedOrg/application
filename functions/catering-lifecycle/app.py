@@ -11,8 +11,9 @@ TRIGGER:
       left on the BankID RP certificate (shared/bankid.py cert_days_left)
       as the CloudWatch metric Booqy/<ENVIRONMENT> BankIdCertDaysLeft
       (embedded metric format log line, no API call). Nothing is emitted
-      for the simulator or when no signing provider is configured. Never
-      raises: a broken setup is logged as a warning.
+      for the simulator or when no signing provider is configured. A
+      configured but broken setup (unreadable certPem or secret) raises,
+      so the lifecycle errors alarm fires.
 
 PURPOSE:
     Reacts to status changes of a catering request (shared/catering.py):
@@ -38,8 +39,12 @@ PURPOSE:
       on the provider's page after "Sista dag att signera" (customer first
       keeps it open until countersignBy). Without the provider secret, or
       when the cancel fails, the order is kept as staleSigningOrder and the
-      signing webhook cancels it at the provider's next callback. A
-      schedule for a request that moved on is a no-op.
+      signing webhook cancels it at the provider's next callback. An order
+      of a provider that is no longer active (shared/signing.py retired) is
+      never kept: nothing can close it. A schedule for a request that moved
+      on is a no-op. Reminders do not depend on the provider: the guest or
+      the restaurant who follows one to an offer in flight on a retired
+      provider starts again with BankID (catering_signing.begin renews it).
     - reminders (issue 5, M5), each a one-time schedule, each a notice when
       it fires and still applies (catering_messages.py sends it):
         owner-reminder-<id>  requested + ownerReminderHours: the request is
@@ -244,6 +249,9 @@ def _cancel_order(order, request_id):
     it could not (no provider secret here, or the provider failed)."""
     if order.get("provider") == "simulator":
         return True  # nothing open anywhere
+    from shared import signing  # noqa: PLC0415
+    if signing.retired(order):
+        return True  # a retired provider's order: nothing Booqy can (or needs to) close, never kept as stale
     if not os.environ.get("SIGNING_PROVIDER_SECRET_ARN"):
         logger.warning(json.dumps({"expire": "cancel_deferred", "requestId": request_id}))
         return False
@@ -383,13 +391,16 @@ def _record(record, function_arn):
 
 
 def _cert_check():
-    """Emits BankIdCertDaysLeft once; never raises."""
+    """Emits BankIdCertDaysLeft once. Not configured stays quiet; a configured
+    provider whose certificate or secret can't be read raises, so the
+    invocation fails: the catering-lifecycle errors alarm fires and the
+    scheduler retries, then dead-letters (no silent day without a datapoint)."""
     try:
         from shared import bankid  # noqa: PLC0415 - only this action needs it
         days = bankid.cert_days_left()
-    except Exception as exc:  # noqa: BLE001 - a scheduled check must not fail the invocation
+    except Exception as exc:
         logger.warning(json.dumps({"certCheck": "failed", "error": type(exc).__name__}))
-        return "failed"
+        raise
     if days is None:
         logger.info(json.dumps({"certCheck": "not_configured"}))
         return "not_configured"

@@ -839,9 +839,9 @@ def test_offer_pdf_v2_names_the_place_and_the_fee_apart_from_leverans(cf):
 # functions' IAM roles (infrastructure security/iam/<function>) must allow exactly
 # these: PutObject + PutObjectTagging on */offers/* and PutObject +
 # PutObjectRetention on */signed/*. moto does not enforce IAM, so this map is the guard.
-S3_WRITES = {
-    "customer": {c.CUSTOMER_FIRST: {"offers"}, c.RESTAURANT_FIRST: {"signed"}},
-    "offer": {c.CUSTOMER_FIRST: {"signed"}, c.RESTAURANT_FIRST: {"offers"}},
+S3_WRITES = {  # the second signer saves its BankID completion under offers/ first, then locks signed/
+    "customer": {c.CUSTOMER_FIRST: {"offers"}, c.RESTAURANT_FIRST: {"offers", "signed"}},
+    "offer": {c.CUSTOMER_FIRST: {"offers", "signed"}, c.RESTAURANT_FIRST: {"offers"}},
 }
 IAM_S3_WRITE = {  # mirrors infrastructure/security/iam (after the customer-first change)
     "customer": {"offers", "signed"},

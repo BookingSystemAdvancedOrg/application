@@ -44,6 +44,11 @@ PURPOSE:
         invoice details stay (bokföringslagen); a catering signature keeps
         its method, time, hashes and evidence key, not the guest's name or
         masked personal number, and the signing order keeps only its reference
+      * catering offer documents in the history (OFFER#vNNNN): the guest's
+        name, e-mail and a private guest's delivery address removed
+        (offerRecordsAnonymised; the request gets offersAnonymisedAt). Needs
+        UpdateItem on the history table; without it data-retention's next
+        run does it
       * catering signature evidence: the binding contract's locked package
         in the documents bucket (signed/: the guest's BankID evidence with
         name and personal number, the manifest, the signed PDF) is kept
@@ -51,8 +56,10 @@ PURPOSE:
         The row records it (privacyErasure {at, legalBasis, kept}) and the
         answer lists it (keptEvidence). The unlocked files under offers/
         (offer PDFs, a first signature's evidence of an offer never made
-        binding) are deleted, every version, when CATERING_DOCUMENTS_BUCKET_NAME
-        is set (documentsDeleted); the PDF of a signed version stays
+        binding, the unlocked copies of a binding contract's evidence that
+        stay there until the 13-month lifecycle rule: signing.pendingEvidenceKept)
+        are deleted, every version, when CATERING_DOCUMENTS_BUCKET_NAME is set
+        (documentsDeleted); the PDF of a signed version stays
       * still in progress (a coming booking, an open order, a catering
         request not yet delivered or closed) is kept and listed as "kept":
         the restaurant cancels it first, then erases again
@@ -77,7 +84,8 @@ AWS RESOURCE ACCESS:
     DeleteItem on the consent table (DeleteItem: erasure only); GetItem/UpdateItem/DeleteItem/Query on the marketing
     table; Query on the location table (own partition); Query/UpdateItem on
     the reservation, order and catering-requests tables; Query on the
-    catering-request-history table (export only); with the documents bucket:
+    catering-request-history table (export; erasure also UpdateItem on its
+    OFFER# rows, see above); with the documents bucket:
     s3:ListBucketVersions (prefix */offers/*) and s3:DeleteObjectVersion on
     */offers/* (never signed/, which is locked).
 """
@@ -299,7 +307,17 @@ def _signature_evidence(item):
             out["lockedUntil"] = s["lockedUntil"]
     else:
         out["locked"] = False  # the first signature of an offer never made binding: erased with the offer files
-    return [out]
+        return [out]
+    # Binding: the unlocked copy under offers/ (written before the contract was binding)
+    # stays until the offer files' lifecycle rule (13 months) or an erasure removes it.
+    kept = [k for k in (s.get("pendingEvidenceKept") or []) if _pending_role(k) == "customer"]
+    return [out] + [{"file": str(k).rsplit("/", 1)[-1], "method": method, "signedAt": out["signedAt"],
+                     "contains": out["contains"], "locked": False, "copyOf": out["file"]} for k in kept]
+
+
+def _pending_role(key):
+    """offers/<rid>/v0001-customer-bankid.json -> customer"""
+    return str(key).rsplit("/", 1)[-1].split("-", 2)[1] if "-" in str(key).rsplit("/", 1)[-1] else None
 
 
 def _erasure_note(evidence, now):
@@ -337,6 +355,51 @@ def _delete_offer_files(tenant_id, item):
     for start in range(0, len(gone), 1000):
         s3.delete_objects(Bucket=bucket, Delete={"Objects": gone[start:start + 1000], "Quiet": True})
     return len(gone)
+
+
+def _anonymise_offers(table_name, item, now):
+    """The request's offer documents in the history (OFFER#vNNNN) lose the
+    guest's name, e-mail and (private guest) delivery address, as data-retention
+    does (retention.offer_row_anonymise_update); then the request records it
+    (offersAnonymisedAt). Needs UpdateItem on the history table: without it
+    (AccessDenied) the rows stay as they are and data-retention's next run
+    strips them (it picks up every anonymised request without offersAnonymisedAt).
+    -> rows changed."""
+    history = os.environ.get("CATERING_REQUEST_HISTORY_TABLE_NAME")
+    request_id = item.get("requestId")
+    if not history or not request_id:
+        return 0
+    table = dynamo.table(history)
+    changed = 0
+    try:
+        request = {"KeyConditionExpression": Key("PK").eq(f"REQUEST#{request_id}") & Key("SK").begins_with("OFFER#")}
+        while True:
+            page = table.query(**request)
+            for row in page.get("Items") or []:
+                update = retention.offer_row_anonymise_update(row, item, now)
+                if not update:
+                    continue
+                expr, names, values = update
+                table.update_item(Key={"PK": row["PK"], "SK": row["SK"]}, UpdateExpression=expr,
+                                  ExpressionAttributeNames=names, ExpressionAttributeValues=values)
+                changed += 1
+            if "LastEvaluatedKey" not in page:
+                break
+            request["ExclusiveStartKey"] = page["LastEvaluatedKey"]
+    except ClientError as exc:
+        if exc.response.get("Error", {}).get("Code") not in ("AccessDeniedException", "AccessDenied"):
+            raise
+        logger.warning(json.dumps({"guestData": "offerRecordsLeftForRetention", "tenantId": item.get("tenantId")}))
+        return changed
+    try:
+        dynamo.table(table_name).update_item(
+            Key={"PK": item["PK"], "SK": item["SK"]}, UpdateExpression="SET #oa = :oa",
+            ConditionExpression="attribute_exists(#pk)",
+            ExpressionAttributeNames={"#oa": "offersAnonymisedAt", "#pk": "PK"}, ExpressionAttributeValues={":oa": now})
+    except ClientError as exc:
+        if not consent.conditional_failed(exc):
+            raise
+    return changed
 
 
 def _matches(item, email, phone):
@@ -484,7 +547,7 @@ def _erase(ctx, email, phone):
     # A booking from yesterday (UTC) may still be today in Stockholm: one day of margin.
     today = (datetime.now(timezone.utc) - timedelta(days=1)).date().isoformat()
     result = {"consentWithdrawn": [], "marketingRowsDeleted": 0, "anonymised": 0, "kept": [], "keptEvidence": [],
-              "documentsDeleted": 0}
+              "documentsDeleted": 0, "offerRecordsAnonymised": 0}
     name = consent.table_name()
     if name:
         table = dynamo.table(name)
@@ -521,9 +584,19 @@ def _erase(ctx, email, phone):
             if note:
                 result["keptEvidence"].append({"id": item.get("requestId"), "locationId": item["locationId"], **note})
             result["documentsDeleted"] += _delete_offer_files(ctx.tenant_id, item)
-        if item.get("anonymisedAt"):
-            continue
-        result["anonymised"] += int(_anonymise(table_name, kind, item, now, note))
+            if _offer_files_bucket() and (item.get("signing") or {}).get("pendingEvidenceKept"):
+                # Those copies were under offers/ too: gone now, so the export stops listing them.
+                try:
+                    dynamo.table(table_name).update_item(
+                        Key={"PK": item["PK"], "SK": item["SK"]}, UpdateExpression="REMOVE signing.pendingEvidenceKept",
+                        ConditionExpression="attribute_exists(PK)")
+                except ClientError as exc:
+                    if not consent.conditional_failed(exc):
+                        raise
+        if not item.get("anonymisedAt"):
+            result["anonymised"] += int(_anonymise(table_name, kind, item, now, note))
+        if kind == "catering" and not item.get("offersAnonymisedAt"):
+            result["offerRecordsAnonymised"] += _anonymise_offers(table_name, item, now)
     result["features"] = {f: {"erased": a.get("erased") or {}, "kept": a.get("kept") or {}}
                           for f, a in _hook(ctx, "privacy.erase", email, phone).items()}
     logger.info(json.dumps({"guestData": "erased", "tenantId": ctx.tenant_id, "anonymised": result["anonymised"],

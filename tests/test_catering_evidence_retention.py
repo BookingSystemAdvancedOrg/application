@@ -77,3 +77,20 @@ def test_the_privacy_notice_template_tells_the_guest_about_bankid():
     text = privacy_notice.template({"name": "Roma"})
     assert "BankID" in text and "personnummer" in text and "Personnumret visas aldrig" in text
     assert "31 december 7 år efter leveransåret" in text and "inte heller om du ber oss radera" in text
+
+
+def test_unlocked_copies_of_the_evidence_are_listed_on_the_row(cf):  # noqa: F811
+    """The offers/ copies with the full number stay until the 13-month lifecycle
+    rule (deleting them at binding needs s3:DeleteObjectVersion, not granted):
+    the row lists every one, so the guest export and an erasure find them."""
+    rid, token = locked(cf)
+    customer_signs(cf, rid, token)
+    restaurant_countersigns(cf, rid)
+    item = c.load(LOC_A, rid)
+    s3 = boto3.client("s3", region_name=REGION)
+    offers = f"{item['tenantId']}/offers/{rid}/"
+    holding = sorted(o["Key"] for o in s3.list_objects_v2(Bucket=BUCKET, Prefix=offers).get("Contents") or []
+                     if FULL in s3.get_object(Bucket=BUCKET, Key=o["Key"])["Body"].read().decode("utf-8", "ignore"))
+    assert holding  # the customer's (and the restaurant signer's) evidence as first written
+    assert set(holding) <= set(item["signing"]["pendingEvidenceKept"])
+    assert any(k.endswith("-customer-bankid.json") for k in item["signing"]["pendingEvidenceKept"])

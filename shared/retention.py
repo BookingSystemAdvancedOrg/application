@@ -17,7 +17,9 @@ Per data type (docs/privacy.md has the full inventory):
                                     removed at RETENTION_GUEST_MONTHS, the rest kept
                                     until the accounting period ends; never paid:
                                     delete at RETENTION_CANCELLED_MONTHS
-    catering, paid or invoiced      like a paid order (date = delivery date)
+    catering, paid, invoiced or     like a paid order (date = delivery date, or the
+      signed (binding contract)     signing date when it is in a later year: the
+                                    same end as the locked evidence package)
     catering, declined/rejected/
       expired/cancelled, not paid   delete at RETENTION_CANCELLED_MONTHS after the last change
     catering, other                 delete at RETENTION_GUEST_MONTHS after the delivery date
@@ -216,13 +218,26 @@ def catering_financial(item):
                 or item.get("paymentIntentId"))
 
 
+def catering_signed(item):
+    """A binding contract: its evidence package is locked for the bookkeeping
+    period (shared/catering_signing.retain_until), so the row that points at
+    it (signing.lockedUntil, privacyErasure) is kept as long."""
+    return bool(item.get("signedOfferVersion") or (item.get("signing") or {}).get("lockedUntil"))
+
+
 def catering_action(item, today, p):
     delivery = parse_day(item.get("deliveryDate"))
     changed = parse_day(item.get("updatedAt") or item.get("createdAt")) or delivery
     if not delivery and not changed:
         return None
-    if catering_financial(item):
+    signed = catering_signed(item)
+    if catering_financial(item) or signed:
         day = delivery or changed
+        signed_day = parse_day(item.get("signedAt")) if signed else None
+        if signed_day and signed_day.year > day.year:
+            # The lock ends with the later of the signing and the delivery year
+            # (catering_signing.retain_until): the row never goes before it.
+            day = signed_day
         if today > accounting_end(day, p.accounting_years):
             return "delete"
         if day <= months_before(today, p.guest_months) and not item.get("anonymisedAt"):
@@ -348,6 +363,38 @@ def anonymise_update(kind, item, now_iso, ttl=None, note=None):
     if kind == "catering":
         _catering_signer(item, names, values, sets, removes)
     expr = "SET " + ", ".join(sets)
+    if removes:
+        expr += " REMOVE " + ", ".join(removes)
+    return expr, names, values
+
+
+def offer_row_anonymise_update(row, request, now_iso):
+    """An OFFER#vNNNN history row (the offer document as sent, kept as the
+    offer's record): the guest's name and e-mail off document.customer, and a
+    private guest's delivery address off document.delivery, as
+    anonymise_update does on the request. Lines, amounts, dates, terms, the
+    hashes and the PDF keys stay (the signed bytes are in the locked
+    package). -> (UpdateExpression, names, values), or None when nothing is
+    left to remove."""
+    document = row.get("document") if isinstance(row.get("document"), dict) else {}
+    customer = document.get("customer") if isinstance(document.get("customer"), dict) else {}
+    delivery = document.get("delivery") if isinstance(document.get("delivery"), dict) else {}
+    names = {"#d": "document", "#da": "documentAnonymisedAt"}
+    values = {":da": now_iso}
+    sets, removes = [], []
+    if customer.get("name") not in (None, ANONYMISED_NAME):
+        names.update({"#c": "customer", "#cn": "name"})
+        values[":cn"] = ANONYMISED_NAME
+        sets.append("#d.#c.#cn = :cn")
+    if "email" in customer:
+        names.update({"#c": "customer", "#ce": "email"})
+        removes.append("#d.#c.#ce")
+    if request.get("customerType") != "company" and delivery.get("address") is not None:
+        names.update({"#dl": "delivery", "#dla": "address"})
+        removes.append("#d.#dl.#dla")
+    if not sets and not removes:
+        return None
+    expr = "SET " + ", ".join(sets + ["#da = :da"])
     if removes:
         expr += " REMOVE " + ", ".join(removes)
     return expr, names, values

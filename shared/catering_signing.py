@@ -22,7 +22,11 @@ on the version, so an offer in flight always finishes in its own order:
 
 The first party's evidence is kept next to the offer PDF under offers/
 (unlocked, tagged retention=offer, so it expires with an offer that is
-never signed). When the second party has signed the contract is binding:
+never signed). When the second party has signed the contract is binding
+(the unlocked offers/ copies of both parties' evidence stay until that
+lifecycle rule removes them, up to 13 months; the head lists them as
+signing.pendingEvidenceKept for the guest export and erasure. Deleting them
+at binding needs s3:DeleteObjectVersion on */offers/*, not granted yet):
 the request is `signed` and the evidence package is written under
 <tenant>/signed/<requestId>/vNNNN/: the offer PDF (the exact S3 version that
 was signed, pdfVersionId), both parties' evidence and a manifest of SHA-256
@@ -619,6 +623,10 @@ def record(item, role, signer, evidence, ip, order, run=None):
     if until:  # the package's lock: what the guest export and an erasure report
         sets.append("signing.lockedUntil = :lu")
         values[":lu"] = c.iso(until)
+    pending = _pending_copies(s, order, role)
+    if pending:  # unlocked copies left under offers/ (bucket lifecycle): the guest export lists them
+        sets.append("signing.pendingEvidenceKept = :pk")
+        values[":pk"] = pending
     if cf and item.get("customerType") == c.PRIVATE:
         sets.append("payBy = :payBy")  # S4: online payment by the day before Leverans
         values[":payBy"] = c.pay_by(local_today(s, now), item.get("deliveryDate"))
@@ -627,6 +635,19 @@ def record(item, role, signer, evidence, ip, order, run=None):
                         evidence=own[0] if own else None)
     c.transact([c.head_update(item, to_status=c.SIGNED, sets=sets, values=values, names=names,
                               removes=("signing.finalizing",)), audit])
+
+
+def _pending_copies(s, order, role):
+    """The unlocked offers/ objects of this version that the binding package
+    now also holds locked: the completing party's evidence (_complete saved
+    it there first: the order's session evidenceKeys) and the first party's
+    (moved in by _finalize, its signature entry's evidenceKey)."""
+    keys = set(((order.get("sessions") or {}).get(role) or {}).get("evidenceKeys") or [])
+    for entry in (s.get("signatures") or {}).values():
+        key = str((entry or {}).get("evidenceKey") or "")
+        if "/offers/" in key:
+            keys.add(key)
+    return sorted(keys)
 
 
 def _claim_finalize(item, s, ref, now):

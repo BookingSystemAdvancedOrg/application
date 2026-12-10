@@ -6847,7 +6847,8 @@ paths:
         request carries its signature (name, masked personal number, signedAt),
         signatureEvidence (the guest's evidence file in the documents bucket:
         file, method, signedAt, what it contains, locked, lockedUntil,
-        legalBasis; never its contents) and the guest's own events (signing
+        legalBasis; never its contents; plus, while it exists, the unlocked
+        copy under offers/ with locked false and copyOf) and the guest's own events (signing
         with IP and method). `features`
         holds what each feature (guest register, reviews, gift cards, queue)
         stores about the guest, by feature id; 503 when a feature can't
@@ -6897,7 +6898,10 @@ paths:
         signature evidence (BankID: name and personal number) stays until its
         Object Lock ends (contract and bookkeeping): listed in keptEvidence
         and recorded on the request as privacyErasure; the row's copies of
-        the guest's name and masked personal number go. Unlocked offer files
+        the guest's name and masked personal number go, and the offer
+        documents in the history lose the guest's name, e-mail and a private
+        guest's delivery address (offerRecordsAnonymised). Unlocked offer
+        files (also the unlocked copies of a binding contract's evidence)
         are deleted where the function has the documents bucket
         (documentsDeleted). Items still in progress are kept and listed;
         cancel them first.
@@ -6962,6 +6966,7 @@ paths:
                               alsoIn: {type: array, items: {type: string}}
                               lockedUntil: {type: string}
                   documentsDeleted: {type: integer, description: Versions of unlocked offer files deleted.}
+                  offerRecordsAnonymised: {type: integer, description: Offer documents in the catering history stripped of the guest's contact details.}
         '400':
           description: Neither email nor phone, or an invalid one.
 

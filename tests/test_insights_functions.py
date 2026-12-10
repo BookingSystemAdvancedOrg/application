@@ -156,11 +156,75 @@ def test_later_runs_recompute_only_the_last_days(rollup, env):
 
 def test_window_catches_up_after_missed_nights(rollup):
     location = {"timezone": "Europe/Stockholm", "createdAt": "2025-01-01T00:00:00Z"}
-    assert rollup.window(location, {"to": "2026-10-01"}, NOW, {}) == ("2026-10-02", "2026-10-20")
-    assert rollup.window(location, {"to": "2026-10-19"}, NOW, {}) == ("2026-10-13", "2026-10-20")
+    v = rollup.ins.ROW_VERSION
+    assert rollup.window(location, {"to": "2026-10-01", "v": v}, NOW, {}) == ("2026-10-02", "2026-10-20")
+    assert rollup.window(location, {"to": "2026-10-19", "v": v}, NOW, {}) == ("2026-10-13", "2026-10-20")
     assert rollup.window(location, None, NOW, {})[0] == "2025-09-21"  # 395 days
+    # rows built by older code are rebuilt from the start
+    assert rollup.window(location, {"to": "2026-10-19"}, NOW, {})[0] == "2025-09-21"
+    assert rollup.window(location, {"to": "2026-10-19", "v": v - 1}, NOW, {})[0] == "2025-09-21"
     assert rollup.window(location, {"to": "x"}, NOW, {"from": "2026-09-01", "to": "2026-12-01"}) \
         == ("2026-09-01", "2026-10-20")
+
+    # a rebuild that stopped halfway resumes after its last chunk
+    old = {"to": "2026-10-19", "v": v - 1, "rebuiltV": v, "rebuiltTo": "2026-06-30"}
+    assert rollup.window(location, old, NOW, {}) == ("2026-07-01", "2026-10-20")
+
+
+def test_monday_run_reaches_back_for_late_refunds(rollup):
+    location = {"timezone": "Europe/Stockholm", "createdAt": "2025-01-01T00:00:00Z"}
+    monday = datetime(2026, 10, 19, 10, 0, tzinfo=timezone.utc)
+    job = {"to": "2026-10-17", "v": rollup.ins.ROW_VERSION}
+    assert rollup.window(location, job, monday, {}) == ("2026-07-19", "2026-10-18")  # 92 days
+
+
+def _job(env):
+    return env.Table(TABLES["INSIGHTS_TABLE_NAME"]).get_item(
+        Key={"PK": f"LOCATION#{LOC_A}", "SK": "JOB#latest"})["Item"]
+
+
+def _make_old(env):
+    table = env.Table(TABLES["INSIGHTS_TABLE_NAME"])
+    job = _job(env)
+    job.pop("v", None)
+    table.put_item(Item=job)
+
+
+def test_rows_from_older_code_are_rebuilt_once_and_to_never_moves_back(rollup, env):
+    rollup.handler({}, None)
+    assert _job(env)["v"] == rollup.ins.ROW_VERSION
+    _make_old(env)
+    rollup.handler({"from": "2026-10-10", "to": "2026-10-12"}, None)  # a range by hand does not count
+    job = _job(env)
+    assert "v" not in job and job["to"] == "2026-10-20"
+    rollup.handler({}, None)
+    job = _job(env)
+    assert job["v"] == rollup.ins.ROW_VERSION and job["to"] == "2026-10-20" and "rebuiltTo" not in job
+    assert rollup.window({"timezone": "Europe/Stockholm"}, job, NOW, {})[0] == "2026-10-13"  # nightly again
+
+
+def test_a_rebuild_out_of_time_hands_over_and_keeps_to(rollup, env, monkeypatch):
+    rollup.handler({}, None)
+    _make_old(env)
+    monkeypatch.setattr(rollup, "CHUNK_DAYS", 5)
+    monkeypatch.setattr(rollup, "chunks", lambda a, b, size=5: list(_chunks(a, b, 5)))
+    calls = []
+    monkeypatch.setattr(rollup, "_continue", lambda context, event, after, round_no: calls.append(after))
+    clock = iter([10 ** 9])  # time to start the location, none left after its first chunk
+    monkeypatch.setattr(rollup, "_remaining_ms", lambda context: next(clock, 0))
+    rollup.handler({"tenantId": TENANT_A}, None)
+    job = _job(env)
+    assert "v" not in job and job["to"] == "2026-10-20" and job["rebuiltTo"] < "2026-10-20"
+    assert calls  # handed over; the next round starts with this location again
+
+
+def _chunks(first, last, size):
+    from datetime import date, timedelta
+    d, end = date.fromisoformat(first), date.fromisoformat(last)
+    while d <= end:
+        stop = min(end, d + timedelta(days=size - 1))
+        yield d.isoformat(), stop.isoformat()
+        d = stop + timedelta(days=1)
 
 
 # --- GET /insights -----------------------------------------------------------------------

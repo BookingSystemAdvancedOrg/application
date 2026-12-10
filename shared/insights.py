@@ -49,7 +49,7 @@ from itertools import combinations
 from zoneinfo import ZoneInfo
 
 
-ROW_VERSION = 1
+ROW_VERSION = 2  # 2: refunds netted from catering and dish revenue (insights-rollup rebuilds on change)
 SOURCES = ("online", "phone", "onsite")
 LEAD_LABELS = ("0", "1", "2-6", "7-13", "14+")
 SIZES = ("2", "4", "6", "8")
@@ -322,7 +322,8 @@ def _order(row, item, tz):
         return
     hour = str(created.astimezone(tz).hour)
     cell = row["o"].setdefault(hour, {"n": 0, "rev": 0, "tbl": 0, "pk": 0, "tn": 0, "prep": 0, "prepN": 0, "late": 0})
-    total = _int(item.get("totalAmount")) - _int((item.get("refund") or {}).get("amount"))
+    gross = _int(item.get("totalAmount"))
+    total = max(gross - _int((item.get("refund") or {}).get("amount")), 0)
     cell["n"] += 1
     cell["rev"] += total
     if item.get("mode") == "table":
@@ -346,7 +347,9 @@ def _order(row, item, tz):
             continue
         dish = row["d"].setdefault(dish_id, {"n": str(line.get("name") or dish_id)[:80], "q": {}, "r": {}})
         _add(dish["q"], hour, _int(line.get("quantity")))
-        _add(dish["r"], hour, _int(line.get("total")))
+        # A part refund is spread over the lines, so dishes add up to the order's revenue.
+        line_total = _int(line.get("total"))
+        _add(dish["r"], hour, round(line_total * total / gross) if total < gross else line_total)
         ids.add(dish_id)
     if 1 < len(ids) <= PAIR_ITEMS_MAX:
         for a, b in combinations(sorted(ids), 2):
@@ -371,7 +374,7 @@ def _catering(row, item, day, tz):
     if item.get("status") in CATERING_WON and item.get("deliveryDate") == day:
         total = ((item.get("offer") or {}).get("totals") or {}).get("total") \
             or (item.get("request") or {}).get("total")
-        c["rev"] += _int(total)
+        c["rev"] += max(_int(total) - _int(item.get("refundedAmount")), 0)
         c["del"] = c.get("del", 0) + 1
 
 
@@ -652,7 +655,8 @@ def summarize(rows, *, service="all", channel="all", splits=None, compare_dishes
         "lead": [{"label": label, "bookings": n} for label, n in zip(LEAD_LABELS, lead)],
         "party": [{"size": int(k), "bookings": v} for k, v in sorted(party.items(), key=lambda kv: int(kv[0]))],
         "bySize": [{"size": s, "occupancy": _fill(size_booked[s], size_open[s])} for s in SIZES if size_open[s]],
-        "feesCharged": t["feesCharged"],
+        # Kept fees: a refunded no-show or late fee is not income.
+        "feesCharged": max(t["feesCharged"] - t["feesRefunded"], 0),
         "feeCount": t["feeCount"],
         "feesFailed": t["feesFailed"],
         "feesRefunded": t["feesRefunded"],

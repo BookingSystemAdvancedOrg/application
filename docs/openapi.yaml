@@ -11130,6 +11130,9 @@ components:
         arrived), heat [{weekday, hour,
         occupancy}].
 
+        Refunds are taken off: feesCharged is the fees kept (charged less
+        feesRefunded), cateringRevenue and dish revenue are net of refunds.
+
         Margin per dish (owners only, when the restaurant has dishMargin):
         dishes also carry cost, margin (öre) and marginPct, and the summary
         missingCost (dishes without a cost) and targetMarginPct. Staff never

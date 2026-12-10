@@ -243,8 +243,11 @@ def test_both_parties_sign_with_bankid_through_the_real_handlers(cf, notify, cus
     assert "Jag godkänner offerten och villkoren." in shown and s["pdfSha256"][:32] in shown
     assert body_of(guest(cf, "GET", "", rid, token))["signingOpen"] is True
 
-    assert guest_poll(cf, rid, token) == {"status": "pending", "hintCode": "outstandingTransaction",
-                                          "qrData": guest_poll(cf, rid, token, qr=True)["qrData"]}
+    first = guest_poll(cf, rid, token)
+    # qrData moves with the clock (one frame per second), so only its order and shape are compared.
+    assert set(first) == {"status", "hintCode", "qrData"}
+    assert first["status"] == "pending" and first["hintCode"] == "outstandingTransaction"
+    assert first["qrData"].startswith("bankid.qst-order-1.")
     collects = bank.paths().count("collect")
     qr_only = guest_poll(cf, rid, token, qr=True)
     assert qr_only["status"] == "pending" and qr_only["hintCode"] == "outstandingTransaction"

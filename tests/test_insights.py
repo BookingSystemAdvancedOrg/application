@@ -255,3 +255,23 @@ def test_weekdays_say_how_often_they_occur_and_closed_is_none():
 def test_days_count_arrived_guests():
     s = ins.summarize([build(reservations=[booking("12:00", "13:00", status="arrived"), booking("18:00", "19:00")])])
     assert (s["byDay"][0]["bookings"], s["byDay"][0]["arrived"], s["arrived"]) == (2, 1, 1)
+
+
+def test_refunds_are_taken_off_dish_catering_and_fee_figures():
+    row = build(
+        orders=[order("2026-10-20T16:05:00Z", 20000, [line("a", "Pasta", 1, 15000), line("b", "Läsk", 1, 5000)],
+                      paymentStatus="partly_refunded", refund={"amount": 5000})],
+        catering=[{"createdAt": "2026-10-10T08:00:00Z", "status": "delivered", "deliveryDate": DAY,
+                   "offer": {"totals": {"total": 500000}}, "refundedAmount": 120000}],
+        reservations=[booking("18:00", "20:00", status="no_show",
+                              payment={"kind": "no_show", "status": "refunded", "amount": 20000,
+                                       "refundedAmount": 20000}),
+                      booking("19:00", "21:00", status="no_show",
+                              payment={"kind": "no_show", "status": "succeeded", "amount": 30000})],
+    )
+    assert row["o"]["18"]["rev"] == 15000
+    assert row["d"]["a"]["r"] == {"18": 11250} and row["d"]["b"]["r"] == {"18": 3750}
+    assert row["c"]["rev"] == 380000
+    s = ins.summarize([row])
+    assert s["feesCharged"] == 30000 and s["feesRefunded"] == 20000
+    assert s["cateringRevenue"] == 380000 and s["revenue"] == 395000

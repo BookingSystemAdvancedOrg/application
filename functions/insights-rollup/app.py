@@ -17,10 +17,17 @@ PURPOSE:
       * no rows yet (a new location, or the first run after this function
         was deployed): backfills from the location's creation, at most
         BACKFILL_DAYS back (bookings are kept 395 days);
+      * rows built by older code (job "v" below shared/insights.ROW_VERSION):
+        rebuilds the same backfill range, oldest first, resuming from
+        "rebuiltTo" if a run stopped halfway; "to" never moves back, so
+        GET /insights keeps reading the stored rows meanwhile;
       * otherwise: recomputes the last ROLLUP_DAYS days up to yesterday in
         the location's time zone - no-shows are marked late, fees are
         charged and refunded and catering moves on after the day - and any
-        days missed since the last run.
+        days missed since the last run. On the location's Monday it reaches
+        REFUND_DAYS (92) back instead, so a refund made up to about 12 weeks
+        after the order, booking or catering delivery is taken off too.
+    A range run by hand never changes "v": only the full rebuild does.
     The data is read with one Query per table for the whole range (in
     chunks of CHUNK_DAYS), rows are overwritten whole, so every run is
     idempotent and a run that stops halfway is finished by the next one.
@@ -57,6 +64,7 @@ logger = logging.getLogger()
 logger.setLevel(logging.INFO)
 
 HANDOVER_MS = 120_000
+MAX_ROUNDS = 100  # backstop: a run never re-invokes itself more often than this
 CHUNK_DAYS = 92
 MAX_RANGE_DAYS = 400
 NOT_SERVED = ("provisioning", "provisioning_failed", "offboarded", "purged")
@@ -103,6 +111,11 @@ def yesterday_at(location, now):
     return (now.astimezone(ins._zone(location.get("timezone"))).date() - timedelta(days=1)).isoformat()
 
 
+def rebuilding(job, event):
+    """True while the location's stored rows come from older code (not for a range run by hand)."""
+    return not (event.get("from") or event.get("to")) and (not job or job.get("v") != ins.ROW_VERSION)
+
+
 def window(location, job, now, event):
     """(first, last) days to build for this location, or None."""
     last = yesterday_at(location, now)
@@ -111,10 +124,14 @@ def window(location, job, now, event):
         first = str(event.get("from") or event.get("to"))[:10]
         last = min(last, str(event.get("to") or event.get("from"))[:10])
         first = max(first, (date.fromisoformat(last) - timedelta(days=MAX_RANGE_DAYS - 1)).isoformat())
-    elif not job:
+    elif rebuilding(job, event):  # new location, or rows built by older code
         first = (date.fromisoformat(last) - timedelta(days=_env_int("BACKFILL_DAYS", 395) - 1)).isoformat()
+        if job and job.get("rebuiltV") == ins.ROW_VERSION and job.get("rebuiltTo"):
+            first = max(first, (date.fromisoformat(str(job["rebuiltTo"])[:10]) + timedelta(days=1)).isoformat())
     else:
-        first = (date.fromisoformat(last) - timedelta(days=_env_int("ROLLUP_DAYS", 8) - 1)).isoformat()
+        monday = date.fromisoformat(last).weekday() == 6  # yesterday was Sunday: the location's Monday run
+        back = _env_int("REFUND_DAYS", 92) if monday else _env_int("ROLLUP_DAYS", 8)
+        first = (date.fromisoformat(last) - timedelta(days=back - 1)).isoformat()
         done_to = str(job.get("to") or "")[:10]
         if done_to and done_to < first:
             first = (date.fromisoformat(done_to) + timedelta(days=1)).isoformat()
@@ -140,6 +157,9 @@ def _remaining_ms(context):
 
 def _continue(context, event, after, round_no):
     global _lambda
+    if round_no + 1 >= MAX_ROUNDS:
+        logger.error("insights-rollup stopped after %s rounds at %s", round_no + 1, after)
+        return
     if _lambda is None:
         _lambda = boto3.client("lambda")
     payload = {k: event[k] for k in ("from", "to", "tenantId") if event.get(k)}
@@ -148,19 +168,25 @@ def _continue(context, event, after, round_no):
                    Payload=json.dumps(payload).encode())
 
 
-def roll_location(tenant_id, location, event, now):
+def roll_location(tenant_id, location, event, now, context=None):
+    """(days written, finished). Not finished = time ran out between chunks; run the location again."""
     job = store.read_job(location["locationId"])
     span = window(location, job, now, event)
     if not span:
-        return 0
+        return 0, True
+    rebuild = rebuilding(job, event)
     days = 0
     built_at = now.isoformat(timespec="seconds").replace("+00:00", "Z")
-    for first, last in chunks(*span):
+    for i, (first, last) in enumerate(chunks(*span)):
+        # Only a rebuild can stop between chunks: it resumes from rebuiltTo, other runs would start over.
+        if i and rebuild and _remaining_ms(context) < HANDOVER_MS:
+            return days, False
         rows = store.build_days(tenant_id, location, first, last, built_at=built_at)
         store.write_rows(rows)
-        store.write_job(location["locationId"], first, last, now)
+        store.write_job(location["locationId"], first, last, now,
+                        rebuilt_to=last if rebuild else None, rebuilt=rebuild and last == span[1])
         days += len(rows)
-    return days
+    return days, True
 
 
 def handler(event, context):
@@ -185,7 +211,12 @@ def handler(event, context):
                 _continue(context, event, after, round_no)
                 break
             try:
-                done += roll_location(tenant["tenantId"], location, event, now)
+                days, finished = roll_location(tenant["tenantId"], location, event, now, context)
+                done += days
+                if not finished:  # the next round starts with this location again
+                    handed_over = after
+                    _continue(context, event, after, round_no)
+                    break
             except (BotoCoreError, ClientError):
                 logger.exception("insights-rollup failed for %s", key)
                 failed.append(key)

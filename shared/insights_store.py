@@ -127,13 +127,23 @@ def read_job(location_id):
         Key={"PK": f"LOCATION#{location_id}", "SK": JOB_SK}).get("Item")
 
 
-def write_job(location_id, first, last, now=None):
+def write_job(location_id, first, last, now=None, *, rebuilt_to=None, rebuilt=False):
+    """Record a run. rebuilt_to: progress of a rebuild to ROW_VERSION; rebuilt: that rebuild is complete.
+    "to" never moves back (GET /insights reads stored rows up to it)."""
     now = now or datetime.now(timezone.utc)
     previous = read_job(location_id) or {}
-    dynamo.table(os.environ["INSIGHTS_TABLE_NAME"]).put_item(Item={
+    item = {
         "PK": f"LOCATION#{location_id}", "SK": JOB_SK,
         "builtAt": now.isoformat(timespec="seconds").replace("+00:00", "Z"),
         "from": min(first, previous.get("from") or first),
         "to": max(last, previous.get("to") or last),
         "lastRun": {"from": first, "to": last},
-    })
+    }
+    version = ins.ROW_VERSION if rebuilt else previous.get("v")
+    if version is not None:
+        item["v"] = version
+    if rebuilt_to and not rebuilt:
+        item.update({"rebuiltV": ins.ROW_VERSION, "rebuiltTo": rebuilt_to})
+    elif not rebuilt and previous.get("rebuiltV"):
+        item.update({"rebuiltV": previous["rebuiltV"], "rebuiltTo": previous.get("rebuiltTo")})
+    dynamo.table(os.environ["INSIGHTS_TABLE_NAME"]).put_item(Item=item)

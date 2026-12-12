@@ -122,6 +122,29 @@ def _invoice(customer=CUS_A, *, status="open", created=1_800_000_000, invoice_id
     return {"id": f"evt_{kind}_{created}", "type": kind, "created": created, "livemode": False, "data": {"object": inv}}
 
 
+@pytest.fixture
+def invoice_api(app, monkeypatch):
+    """GET /v1/invoices/<id> as Stripe answers it after a credit note: in_1
+    by default open with 500 kr incl VAT credited; set or remove entries to
+    change what Stripe has."""
+    invoices = {"in_1": _invoice(created=1_800_000_000)["data"]["object"] | {"amount_remaining": 61_250,
+                                                                            "post_payment_credit_notes_amount": 0,
+                                                                            "pre_payment_credit_notes_amount": 62_500}}
+    calls = []
+
+    def fake(method, path, params=None, *, account=None, idempotency_key=None):
+        calls.append((method, path))
+        if method == "GET" and path.startswith("/v1/invoices/"):
+            found = invoices.get(path.split("/")[-1])
+            if found is None:
+                raise app.stripe.StripeError(404, {"type": "invalid_request_error", "code": "resource_missing"})
+            return found
+        raise AssertionError(path)
+
+    monkeypatch.setattr(app.stripe, "request", fake)
+    return {"invoices": invoices, "calls": calls}
+
+
 def test_subscription_events_are_acknowledged_and_ignored(app):
     # Invoicing is done in arrears by the console; Stripe subscriptions are not used.
     assert _send(app, _subscription()) == "ignored"
@@ -173,16 +196,136 @@ def test_voided_invoice_reverses_revenue(app):
     assert _day(TENANT_A, "2027-01-15")["invoicedSek"] == Decimal("990.00")
 
 
-def test_credit_note_reduces_revenue_once(app):
+def test_credit_note_reduces_revenue_once(app, invoice_api):
     note = {"id": "cn_1", "object": "credit_note", "customer": CUS_A, "invoice": "in_1", "number": "F-0001-CN-01",
             "reason": "order_change", "created": 1_800_300_000, "subtotal": 50_000, "total": 62_500,
             "total_excluding_tax": 50_000}
     evt = {"id": "evt_cn", "type": "credit_note.created", "created": 1_800_300_000, "livemode": False,
            "data": {"object": note}}
-    assert _send(app, evt) == "applied:credited"
+    assert _send(app, evt) == "applied:credited;invoice=applied:invoiced"
     assert _day(TENANT_A, "2027-01-18")["creditedSek"] == Decimal("500.00")
-    assert _send(app, evt) == "stale"
+    assert _send(app, evt) == "stale;invoice=applied"
     assert _day(TENANT_A, "2027-01-18")["creditedSek"] == Decimal("500.00")
+
+
+def _note_event(note, created=1_800_300_000):
+    return {"id": f"evt_{note['id']}_{created}", "type": "credit_note.created", "created": created,
+            "livemode": False, "data": {"object": note}}
+
+
+def test_dashboard_credit_note_refreshes_the_invoice_row(app, invoice_api, monkeypatch):
+    """A note made in the Stripe dashboard: the invoice row gets Stripe's
+    amount remaining (and status) without waiting for an invoice event."""
+    from shared import billing as shared_billing
+    monkeypatch.setattr(shared_billing.time, "time", lambda: 1_800_320_000)
+    assert _send(app, _invoice()) == "applied:invoiced"
+    key = (finance.tenant_pk(TENANT_A), "INVOICE#2027-01-14#in_1")
+    assert _fin(*key)["amountRemainingSek"] == Decimal("1237.50")
+    note = {**_refund_note("cn_10"), "refunds": [], "type": "pre_payment", "metadata": {}}
+    assert _send(app, _note_event(note)) == "applied:credited;invoice=applied"
+    row = _fin(*key)
+    assert row["amountRemainingSek"] == Decimal("612.50") and row["status"] == "open"
+    assert row["eventCreated"] == 1_800_320_000   # the read time, not the note's created
+    assert ("GET", "/v1/invoices/in_1") in invoice_api["calls"]
+    assert _day(TENANT_A, "2027-01-15")["invoicedSek"] == Decimal("990.00")   # not booked twice
+
+
+def test_credit_note_that_settles_the_invoice_marks_it_paid(app, invoice_api, monkeypatch):
+    from shared import billing as shared_billing
+    monkeypatch.setattr(shared_billing.time, "time", lambda: 1_800_320_000)
+    _send(app, _invoice())
+    invoice_api["invoices"]["in_1"] = _invoice(status="paid", paid_at=1_800_300_000)["data"]["object"] | {
+        "amount_remaining": 0}
+    note = {**_refund_note("cn_11"), "refunds": [], "type": "pre_payment", "total": 123_750,
+            "subtotal": 99_000, "total_excluding_tax": 99_000}
+    assert _send(app, _note_event(note)).startswith("applied:credited;invoice=applied")
+    row = _fin(finance.tenant_pk(TENANT_A), "INVOICE#2027-01-14#in_1")
+    assert row["status"] == "paid" and row["amountRemainingSek"] == Decimal("0.00")
+
+
+def test_refreshed_invoice_never_overwrites_a_newer_row(app, invoice_api, monkeypatch):
+    """The eventCreated guard: an invoice event newer than the read already
+    wrote the row, so the read back from Stripe is not applied."""
+    from shared import billing as shared_billing
+    monkeypatch.setattr(shared_billing.time, "time", lambda: 1_800_350_000)
+    newer = _invoice(status="paid", created=1_800_400_000, paid_at=1_800_400_000, amount_paid=123_750,
+                     kind="invoice.paid")
+    _send(app, newer)
+    note = {**_refund_note("cn_12"), "refunds": []}
+    assert _send(app, _note_event(note, created=1_800_300_000)).endswith(";invoice=stale")
+    row = _fin(finance.tenant_pk(TENANT_A), "INVOICE#2027-01-14#in_1")
+    assert row["status"] == "paid" and row["eventCreated"] == 1_800_400_000
+
+
+def test_refresh_skips_an_invoice_of_another_customer(app, invoice_api):
+    invoice_api["invoices"]["in_1"] = _invoice(customer=CUS_B)["data"]["object"]
+    note = {**_refund_note("cn_13"), "refunds": []}
+    assert _send(app, _note_event(note)) == "applied:credited;invoice=ignored:customer"
+    assert _fin(finance.tenant_pk(TENANT_A), "INVOICE#2027-01-14#in_1") is None
+    assert _fin(finance.tenant_pk(TENANT_B), "INVOICE#2027-01-14#in_1") is None
+
+
+def test_refresh_of_a_missing_invoice_is_logged_and_skipped(app, invoice_api):
+    invoice_api["invoices"].clear()
+    note = {**_refund_note("cn_14"), "refunds": []}
+    assert _send(app, _note_event(note)) == "applied:credited;invoice=unavailable"
+    assert _day(TENANT_A, "2027-01-18")["creditedSek"] == Decimal("100.00")
+
+
+def test_stripe_down_during_refresh_is_retried_without_double_booking(app, invoice_api, monkeypatch):
+    def down(*a, **k):
+        raise app.stripe.StripeUnavailable("timeout")
+
+    monkeypatch.setattr(app.stripe, "request", down)
+    note = {**_refund_note("cn_15"), "refunds": []}
+    assert app.handler(_event(_note_event(note)), None)["statusCode"] == 500
+    monkeypatch.setattr(app.stripe, "request", lambda m, p, *a, **k: invoice_api["invoices"]["in_1"])
+    assert _send(app, _note_event(note)) == "stale;invoice=applied:invoiced"
+    assert _day(TENANT_A, "2027-01-18")["creditedSek"] == Decimal("100.00")
+
+
+def test_credit_note_without_an_invoice_reads_nothing(app, invoice_api):
+    note = {**_refund_note("cn_16"), "refunds": [], "invoice": None}
+    assert _send(app, _note_event(note)) == "applied:credited"
+    assert invoice_api["calls"] == []
+
+
+def test_invoice_updated_goes_through_the_invoice_upsert(app):
+    _send(app, _invoice())
+    updated = _invoice(created=1_800_300_000, kind="invoice.updated")
+    updated["data"]["object"]["amount_remaining"] = 61_250
+    assert _send(app, updated) == "applied"
+    row = _fin(finance.tenant_pk(TENANT_A), "INVOICE#2027-01-14#in_1")
+    assert row["amountRemainingSek"] == Decimal("612.50") and row["eventCreated"] == 1_800_300_000
+    older = _invoice(created=1_800_200_000, kind="invoice.updated")
+    assert _send(app, older) == "stale"
+    assert _fin(finance.tenant_pk(TENANT_A), "INVOICE#2027-01-14#in_1")["amountRemainingSek"] == Decimal("612.50")
+    assert _day(TENANT_A, "2027-01-15")["invoicedSek"] == Decimal("990.00")
+
+
+def test_refreshed_row_is_tagged_with_the_read_time(app, invoice_api, monkeypatch):
+    """The refresh reads Stripe now: an invoice event created between the
+    note and the read carries an older state and must be stale against it."""
+    from shared import billing as shared_billing
+    _send(app, _invoice())
+    invoice_api["invoices"]["in_1"] = _invoice(status="paid", paid_at=1_800_320_000, amount_paid=123_750)[
+        "data"]["object"]
+    monkeypatch.setattr(shared_billing.time, "time", lambda: 1_800_350_000)
+    note = {**_refund_note("cn_17"), "refunds": []}
+    assert _send(app, _note_event(note, created=1_800_300_000)).endswith(";invoice=applied:paid")
+    key = (finance.tenant_pk(TENANT_A), "INVOICE#2027-01-14#in_1")
+    assert _fin(*key)["eventCreated"] == 1_800_350_000
+    late = _invoice(created=1_800_310_000, kind="invoice.payment_failed")
+    assert _send(app, late) == "stale"
+    assert _fin(*key)["status"] == "paid"
+
+
+def test_draft_invoice_events_write_no_row(app):
+    """invoice.updated fires while the console adds lines to its draft: no
+    row, or the console's rerun would take the draft for a finished invoice."""
+    draft = _invoice(status="draft", kind="invoice.updated", finalized_at=None)
+    assert _send(app, draft) == "ignored:draft"
+    assert _fin(finance.tenant_pk(TENANT_A), "INVOICE#2027-01-14#in_1") is None
 
 
 def _refund_note(note_id="cn_2"):
@@ -192,13 +335,13 @@ def _refund_note(note_id="cn_2"):
             "refunds": [{"refund": "re_1", "amount_refunded": 12_500}]}
 
 
-def test_refund_note_reduces_collected_once(app):
+def test_refund_note_reduces_collected_once(app, invoice_api):
     evt = {"id": "evt_cn2", "type": "credit_note.created", "created": 1_800_300_000, "livemode": False,
            "data": {"object": _refund_note()}}
-    assert _send(app, evt) == "applied:credited+refunded"
+    assert _send(app, evt) == "applied:credited+refunded;invoice=applied:invoiced"
     day = _day(TENANT_A, "2027-01-18")
     assert day["creditedSek"] == Decimal("100.00") and day["refundedSek"] == Decimal("100.00")
-    assert _send(app, evt) == "stale"
+    assert _send(app, evt) == "stale;invoice=applied"
     day = _day(TENANT_A, "2027-01-18")
     assert day["creditedSek"] == Decimal("100.00") and day["refundedSek"] == Decimal("100.00")
     row = boto3.resource("dynamodb", region_name=REGION).Table(FINANCE_TABLE).get_item(
@@ -207,7 +350,7 @@ def test_refund_note_reduces_collected_once(app):
     assert row["method"] == "refund"
 
 
-def test_note_written_first_by_the_console_is_booked_once(app):
+def test_note_written_first_by_the_console_is_booked_once(app, invoice_api):
     """The console writes the CREDIT# row when the operator issues the note;
     the webhook then only books what is not booked yet."""
     from shared import billing as shared_billing
@@ -218,12 +361,12 @@ def test_note_written_first_by_the_console_is_booked_once(app):
         Item={**{k: v for k, v in row.items() if v is not None}, "bookedCredited": "2027-01-18"})
     evt = {"id": "evt_cn3", "type": "credit_note.created", "created": 1_800_300_000, "livemode": False,
            "data": {"object": note}}
-    assert _send(app, evt) == "stale:refunded"
+    assert _send(app, evt) == "stale:refunded;invoice=applied:invoiced"
     day = _day(TENANT_A, "2027-01-18")
     assert "creditedSek" not in day and day["refundedSek"] == Decimal("100.00")
 
 
-def test_note_row_says_what_it_took_back_from_the_payment(app):
+def test_note_row_says_what_it_took_back_from_the_payment(app, invoice_api):
     """postPaymentSek: the console reads it to say what is left to refund. A
     note on an open invoice (pre_payment) takes nothing back from a payment;
     a row written without it gets it on the next delivery."""

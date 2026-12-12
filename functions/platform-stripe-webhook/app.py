@@ -57,7 +57,10 @@ PURPOSE:
       payment_method.attached           -> the default card when there is none
       credit_note.created               -> finance table: creditedSek, and
                                            refundedSek for the part paid
-                                           back to the card
+                                           back to the card; the credited
+                                           invoice is read back from Stripe
+                                           and its row refreshed (amount
+                                           remaining, status)
 
     The customer resolves to its tenant through STRIPE_CUSTOMER#<cus> /
     TENANT (written by the console), and every PROFILE write is conditional
@@ -75,7 +78,8 @@ ENV_VARS:
     BILLING_WEBHOOK_SECRET_ARN -- whsec_ of the /billing endpoint (plain string)
     FINANCE_TABLE_NAME -- finance table (invoice ledger, revenue per day)
     STRIPE_SECRET_ARN / STRIPE_API_VERSION -- the platform key: setting the
-        default card after a Checkout setup, reading a card's brand and last4
+        default card after a Checkout setup, reading a card's brand and last4,
+        reading back the invoice a credit note changed
     ALERT_TOPIC_ARN -- platform alerts topic (operators' email)
     PLATFORM_ADMIN_APP_URL -- Booqy Console base URL (link in the alert)
 

@@ -34,7 +34,10 @@ and event kind (flags on the ledger row inside the same transaction as the
 ADD), so a redelivered event never double counts.
 """
 
+import json
+import logging
 import os
+import time
 from datetime import datetime, timezone
 from decimal import ROUND_HALF_UP, Decimal
 
@@ -42,7 +45,9 @@ from botocore.exceptions import ClientError
 
 from shared import dynamo
 from shared import finance
+from shared import stripe_client as stripe
 
+logger = logging.getLogger(__name__)
 
 
 def _tenant_table():
@@ -337,6 +342,12 @@ def record_invoice(tenant_id, invoice, event_created):
     when it is voided. Returns what happened."""
     if not isinstance(invoice.get("id"), str) or not invoice["id"].startswith("in_"):
         return "ignored:no_invoice"
+    if invoice.get("status") == "draft":
+        # A draft (invoice.updated while the console adds its lines) is not
+        # an invoice yet: a row for it would count as invoiced and stop the
+        # console's rerun from finishing the draft. The console writes the
+        # row once it is finalized; invoice.finalized follows.
+        return "ignored:draft"
     row = invoice_row(tenant_id, invoice, event_created)
     key = {"PK": row["PK"], "SK": row["SK"]}
     fresh = _upsert_invoice(row)
@@ -433,4 +444,35 @@ def record_credit_note(tenant_id, note, event_created):
         booked.append("credited")
     if _book(key, "bookedRefunded", tenant_id, day, "refundedSek", row["refundedExSek"]):
         booked.append("refunded")
-    return ("applied" if fresh else "stale") + (":" + "+".join(booked) if booked else "")
+    result = ("applied" if fresh else "stale") + (":" + "+".join(booked) if booked else "")
+    refreshed = refresh_invoice(tenant_id, note)
+    return result + (f";invoice={refreshed}" if refreshed else "")
+
+
+def refresh_invoice(tenant_id, note):
+    """A credit note changes its invoice (amount remaining, maybe the
+    status), and a note made in the Stripe dashboard sends no invoice event
+    that Booqy is sure to get: the invoice is read back from Stripe and goes
+    through record_invoice, whose eventCreated guard keeps a newer row. The
+    row holds Stripe's state as of the read, so it is tagged with the read
+    time (not the note's created): an invoice event created before the read,
+    delivered late with an older state, is stale against it.
+    Only an invoice of the note's own customer is written. StripeUnavailable
+    propagates (the webhook answers 500 and Stripe redelivers; the note's
+    bookings are fenced, so the retry is harmless); a 4xx is logged and
+    skipped. Returns record_invoice's result, or None when nothing was read."""
+    invoice_id = _id(note.get("invoice"))
+    if not isinstance(invoice_id, str) or not invoice_id.startswith("in_"):
+        return None
+    try:
+        invoice = stripe.request("GET", f"/v1/invoices/{invoice_id}")
+    except stripe.StripeError as exc:
+        logger.warning(json.dumps({"invoiceRefresh": "failed", "invoice": invoice_id, "status": exc.status,
+                                   "code": exc.code}))
+        return "unavailable"
+    if not isinstance(invoice, dict) or invoice.get("id") != invoice_id:
+        return "ignored"
+    if _id(invoice.get("customer")) != _id(note.get("customer")):
+        logger.warning(json.dumps({"invoiceRefresh": "customer_mismatch", "invoice": invoice_id}))
+        return "ignored:customer"
+    return record_invoice(tenant_id, invoice, int(time.time()))

@@ -2830,3 +2830,103 @@ def test_any_other_staff_value_is_refused(app_and_tables, value):
 ])
 def test_other_days_have_no_closed_times(app_and_tables, monkeypatch, special):
     assert "closedTimes" not in closed_period_answer(app_and_tables, monkeypatch, special=special)
+
+
+# --- closed periods: edge cases (owner 2026-12-13) --------------------------------
+#
+# A closed period disables every start inside it and every start whose stay
+# (the restaurant's own booking length) would run into it; those times are
+# listed in closedTimes (grey, unclickable on the guest site), every other
+# time stays bookable.
+
+def _closure(day, *periods):
+    return {"date": day, "kind": "closed_hours",
+            "intervals": [{"opensAt": a, "closesAt": b} for a, b in periods]}
+
+
+def _online(app_and_tables, monkeypatch, *, special, day, now, hours=None, **location):
+    app, tables = app_and_tables
+    put_stage_two_records(tables, location=location_item(
+        hours=hours or business_hours("11:00", "23:00"), specialDays=special, **location))
+    monkeypatch.setattr(app, "_utc_now", lambda: now)
+    response = app.handler(make_event(query={"date": day, "partySize": "2"}), None)
+    assert response["statusCode"] == 200
+    body = response_body(response)
+    return [s["startTime"] for s in body["slots"]], body.get("closedTimes", [])
+
+
+CLOSURE_NOW = datetime(2026, 9, 8, 6, 0, tzinfo=timezone.utc)
+
+
+def test_closed_15_to_19_disables_the_two_hours_before_and_keeps_the_rest(app_and_tables, monkeypatch):
+    starts, closed = _online(app_and_tables, monkeypatch, day="2026-09-10", now=CLOSURE_NOW,
+                             special=[_closure("2026-09-10", ("15:00", "19:00"))])
+    # 13:00 + 2 h ends exactly at 15:00: bookable. 19:00 is the first start after.
+    assert closed == half_hours("13:30", "18:30")
+    assert starts == half_hours("11:00", "13:00") + half_hours("19:00", "21:00")
+    assert not set(starts) & set(closed)
+
+
+def test_the_disabled_lead_follows_the_restaurants_own_booking_length(app_and_tables, monkeypatch):
+    starts, closed = _online(app_and_tables, monkeypatch, day="2026-09-10", now=CLOSURE_NOW, duration="1.5",
+                             special=[_closure("2026-09-10", ("15:00", "19:00"))])
+    assert closed == half_hours("14:00", "18:30")
+    assert "13:30" in starts and "19:00" in starts
+
+
+def test_two_closed_periods_on_one_day(app_and_tables, monkeypatch):
+    starts, closed = _online(app_and_tables, monkeypatch, day="2026-09-10", now=CLOSURE_NOW,
+                             special=[_closure("2026-09-10", ("13:00", "14:00"), ("18:00", "19:00"))])
+    assert closed == half_hours("11:30", "13:30") + half_hours("16:30", "18:30")
+    assert starts == ["11:00", "14:00", "14:30", "15:00", "15:30", "16:00"] + half_hours("19:00", "21:00")
+
+
+def test_a_closed_period_overlapping_the_opening(app_and_tables, monkeypatch):
+    # closed 08:00-12:00, open from 11:00: only the open hours are listed at all
+    starts, closed = _online(app_and_tables, monkeypatch, day="2026-09-10", now=CLOSURE_NOW,
+                             special=[_closure("2026-09-10", ("08:00", "12:00"))])
+    assert closed == ["11:00", "11:30"]
+    assert starts[0] == "12:00"
+
+
+def test_a_closed_period_past_the_closing_disables_only_the_late_starts(app_and_tables, monkeypatch):
+    starts, closed = _online(app_and_tables, monkeypatch, day="2026-09-10", now=CLOSURE_NOW,
+                             special=[_closure("2026-09-10", ("22:00", "23:59"))])
+    assert closed == half_hours("20:30", "21:00")
+    assert starts == half_hours("11:00", "20:00")
+
+
+def test_a_closed_evening_takes_the_hours_past_midnight(app_and_tables, monkeypatch):
+    # open 18:00-02:00 every night; closed from 22:00 "to midnight" (23:59 = rest of the night)
+    hours = business_hours("18:00", "02:00")
+    special = [_closure("2026-09-10", ("22:00", "23:59"))]
+    starts, closed = _online(app_and_tables, monkeypatch, day="2026-09-10", now=CLOSURE_NOW, hours=hours, special=special)
+    # 00:00 is the night before running past midnight: not touched
+    assert starts == ["00:00"] + half_hours("18:00", "20:00")
+    assert closed == half_hours("20:30", "21:30")  # a booking ends by 23:59 on its own date
+    # the hours after midnight belong to the closed night: nothing bookable before the next evening
+    after, after_closed = _online(app_and_tables, monkeypatch, day="2026-09-11", now=CLOSURE_NOW, hours=hours,
+                                  special=special)
+    assert "00:00" not in after and after[0] == "18:00" and after[-1] == "21:30"
+    assert after_closed == ["00:00"]
+
+
+def test_a_closed_date_range_closes_every_day_in_it_and_no_other(app_and_tables, monkeypatch):
+    special = [{"date": d, "kind": "closed"} for d in ("2026-09-10", "2026-09-11", "2026-09-12")]
+    for day in ("2026-09-10", "2026-09-11", "2026-09-12"):
+        starts, closed = _online(app_and_tables, monkeypatch, day=day, now=CLOSURE_NOW, special=special)
+        assert starts == [] and closed == []
+    for day in ("2026-09-09", "2026-09-13"):
+        starts, closed = _online(app_and_tables, monkeypatch, day=day, now=CLOSURE_NOW, special=special)
+        assert starts == half_hours("11:00", "21:00") and closed == []
+
+
+@pytest.mark.parametrize("day, now", [
+    ("2026-10-25", datetime(2026, 10, 23, 6, 0, tzinfo=timezone.utc)),  # summer time ends
+    ("2027-03-28", datetime(2027, 3, 26, 6, 0, tzinfo=timezone.utc)),   # summer time starts
+])
+def test_closed_periods_are_stockholm_local_on_daylight_saving_days(app_and_tables, monkeypatch, day, now):
+    starts, closed = _online(app_and_tables, monkeypatch, day=day, now=now,
+                             special=[_closure(day, ("15:00", "19:00"))])
+    assert closed == half_hours("13:30", "18:30")
+    assert starts == half_hours("11:00", "13:00") + half_hours("19:00", "21:00")

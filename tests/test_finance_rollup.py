@@ -443,3 +443,295 @@ def test_mrr_follows_the_agreement_not_stripe(env):
                       {**plans, "free": Decimal("0")}, "2026-10-18") == Decimal("0")
     assert app.mrr_on({"planId": "free", "billing": {"status": "active", "startsAt": "2026-10-01", "priceSek": 500}},
                       plans, "2026-10-18") == Decimal("0")
+
+
+# --- AWS invoices -----------------------------------------------------------------------------
+
+def _block(currency, before, tax, total, rate=None, vat=None, discounts="0"):
+    block = {"CurrencyCode": currency, "TotalAmountBeforeTax": before, "TotalAmount": total,
+             "AmountBreakdown": {"SubTotalAmount": before, "Discounts": {"TotalAmount": discounts},
+                                 "Taxes": {"TotalAmount": tax,
+                                           "Breakdown": [{"Description": "VAT", "Amount": tax, "Rate": vat}] if vat else []}}}
+    if rate:
+        block["CurrencyExchangeDetails"] = {"SourceCurrencyCode": "USD", "TargetCurrencyCode": currency, "Rate": rate}
+    return block
+
+
+def _invoice(invoice_id, billing_entity, usd, sek, rate, payment=True, invoice_type="INVOICE", month=11, vat="25"):
+    summary = {"InvoiceId": invoice_id, "AccountId": "877653167825", "InvoiceType": invoice_type,
+               "IssuedDate": datetime(2026, 12, 2, 9, 0, tzinfo=timezone.utc),
+               "Entity": {"InvoicingEntity": "Amazon Web Services EMEA SARL" if billing_entity == "AWS" and payment
+                          else "Amazon Web Services, Inc.", "BillingEntity": billing_entity},
+               "BillingPeriod": {"Month": month, "Year": 2026},
+               "BaseCurrencyAmount": _block("USD", *usd, vat=vat),
+               "TaxCurrencyAmount": _block("SEK", *sek, rate=rate, vat=vat)}
+    if payment:
+        summary["DueDate"] = datetime(2026, 12, 30, tzinfo=timezone.utc)
+        summary["PaymentCurrencyAmount"] = _block("SEK", *sek, rate=rate, vat=vat)
+    return summary
+
+
+# November 2026 as the Invoicing API returned it (the whole organization)
+NOVEMBER = [
+    _invoice("EUINSE26-509870", "AWS", ("146.30", "36.58", "182.88"), ("1485.42", "371.36", "1856.78"), "10.15326259038"),
+    _invoice("IINSE26-19197", "AWS_MARKETPLACE", ("4.61", "1.15", "5.76"), ("47.78", "11.92", "59.70"), "10.3652260002",
+             payment=False),
+    _invoice("AMCSUS-IN-SE-2026-266", "AWS", ("1.90", "0.48", "2.38"), ("19.69", "4.98", "24.67"), "8.27", payment=False),
+]
+
+
+MANAGEMENT = "388343452097"      # the management account: lists every invoice of the organization
+
+
+class FakeInvoicing:
+    def __init__(self, by_month=None, error=None, page_size=2):
+        self.by_month, self.error, self.page_size, self.calls = by_month or {}, error, page_size, []
+
+    def list_invoice_summaries(self, **kwargs):
+        self.calls.append(kwargs)
+        if self.error:
+            raise self.error
+        period = kwargs["Filter"]["BillingPeriod"]
+        items = self.by_month.get((period["Year"], period["Month"]), [])
+        start = int(kwargs.get("NextToken") or 0)
+        page = {"InvoiceSummaries": items[start:start + self.page_size]}
+        if start + self.page_size < len(items):
+            page["NextToken"] = str(start + self.page_size)
+        return page
+
+
+@pytest.fixture
+def invoicing(env, monkeypatch):
+    monkeypatch.setenv("AWS_INVOICE_ACCOUNT_ID", MANAGEMENT)
+    fake = FakeInvoicing({(2026, 11): list(NOVEMBER)})
+    env["app"]._clients[("invoicing", "us-east-1")] = fake
+    return fake
+
+
+def _invoice_rows(env, month):
+    from boto3.dynamodb.conditions import Key
+    return env["t"]["finance"].query(KeyConditionExpression=Key("PK").eq("PLATFORM")
+                                     & Key("SK").begins_with(f"AWSINVOICE#{month}#"))["Items"]
+
+
+def test_invoices_of_the_last_months_are_stored_exactly(env, invoicing):
+    warnings = []
+    from datetime import date
+    assert env["app"].pull_invoices(date(2026, 12, 13), warnings) == 3 and warnings == []
+    # the current month and the 3 before, all pages, by the receiving account
+    periods = [(c["Filter"]["BillingPeriod"]["Year"], c["Filter"]["BillingPeriod"]["Month"]) for c in invoicing.calls]
+    assert periods == [(2026, 12), (2026, 11), (2026, 11), (2026, 10), (2026, 9)]
+    assert invoicing.calls[2]["NextToken"] == "2"
+    assert all(c["Selector"] == {"ResourceType": "ACCOUNT_ID", "Value": MANAGEMENT} for c in invoicing.calls)
+
+    rows = {r["invoiceId"]: r for r in _invoice_rows(env, "2026-11")}
+    assert set(rows) == {"EUINSE26-509870", "IINSE26-19197", "AMCSUS-IN-SE-2026-266"}
+    emea = rows["EUINSE26-509870"]
+    assert emea["SK"] == "AWSINVOICE#2026-11#EUINSE26-509870" and emea["month"] == "2026-11"
+    assert emea["sek"] == {"beforeTax": "1485.42", "discounts": "0", "tax": "371.36", "total": "1856.78"}
+    assert emea["usd"]["total"] == "182.88" and emea["sekRate"] == "10.15326259038" and emea["vatRate"] == "25"
+    assert emea["issuedDate"] == "2026-12-02" and emea["dueDate"] == "2026-12-30" and emea["paymentCurrency"] == "SEK"
+    assert emea["invoicingEntity"] == "Amazon Web Services EMEA SARL" and emea["billingEntity"] == "AWS"
+    assert emea["invoiceType"] == "INVOICE" and emea["accountId"] == "877653167825" and emea["pulledAt"]
+    # without a payment currency the SEK comes from the tax currency
+    market = rows["IINSE26-19197"]
+    assert market["sek"]["total"] == "59.70" and "paymentCurrency" not in market and "dueDate" not in market
+    assert emea["paid"] is True and market["paid"] is False
+    # the exact month: summed in cents, no conversion
+    total = sum(Decimal(r["sek"]["total"]) for r in rows.values())
+    vat = sum(Decimal(r["sek"]["tax"]) for r in rows.values())
+    assert (total, vat, total - vat) == (Decimal("1941.15"), Decimal("388.26"), Decimal("1552.89"))
+    assert sum(Decimal(r["usd"]["total"]) for r in rows.values()) == Decimal("191.02")
+
+
+def _management_november():
+    """November 2026 exactly as ListInvoiceSummaries returned it from the
+    management account (aws invoicing list-invoice-summaries, Selector
+    ACCOUNT_ID=388343452097): both AWS Inc invoices appear twice, as the
+    commercial invoice and as its tax document."""
+    return json.loads((Path(__file__).parent / "fixtures" / "aws_invoices_2026_11.json").read_text(encoding="utf-8"))
+
+
+def test_the_management_accounts_november_is_the_four_card_charges(env, invoicing):
+    from datetime import date
+    summaries = _management_november()
+    assert len(summaries) == 6
+    invoicing.by_month[(2026, 11)] = summaries
+    warnings = []
+    assert env["app"].pull_invoices(date(2026, 12, 13), warnings) == 4 and warnings == []
+    rows = {r["invoiceId"]: r for r in _invoice_rows(env, "2026-11")}
+    # the tax documents stay (Swedish VAT invoice numbers), their commercial copies go
+    assert set(rows) == {"EUINSE26-509870", "EUINSE26-509869", "IINSE26-19197", "AMCSUS-IN-SE-2026-266"}
+    assert rows["IINSE26-19197"]["commercialInvoiceId"] == "2945706569"
+    assert rows["AMCSUS-IN-SE-2026-266"]["commercialInvoiceId"] == "2945714341"
+    assert "commercialInvoiceId" not in rows["EUINSE26-509870"]
+    # the four card charges: 1 856,78 + 25,39 + 24,67 + 59,70
+    assert {k: r["sek"]["total"] for k, r in rows.items()} == {
+        "EUINSE26-509870": "1856.78", "EUINSE26-509869": "25.39",
+        "IINSE26-19197": "59.70", "AMCSUS-IN-SE-2026-266": "24.67"}
+    total = sum(Decimal(r["sek"]["total"]) for r in rows.values())
+    vat = sum(Decimal(r["sek"]["tax"]) for r in rows.values())
+    assert (total, vat, total - vat) == (Decimal("1966.54"), Decimal("393.34"), Decimal("1573.20"))
+    assert sum(Decimal(r["usd"]["total"]) for r in rows.values()) == Decimal("193.52")
+    # all four are paid by card: the tax document takes the payment from its commercial invoice
+    assert all(r["paid"] is True and r["paymentCurrency"] == "SEK" for r in rows.values())
+    market = rows["IINSE26-19197"]
+    assert market["accountId"] == "877653167825" and market["dueDate"] == "2026-12-01"
+    assert market["sekRate"] == "10.3652260002" and market["vatRate"] == "0.25"
+    assert rows["EUINSE26-509869"]["accountId"] == MANAGEMENT
+
+
+def test_a_stored_commercial_copy_is_removed_once_its_tax_document_is_listed(env, invoicing):
+    from datetime import date
+    summaries = _management_november()
+    commercial = [s for s in summaries if s["InvoiceId"] in ("2945706569", "2945714341")]
+    invoicing.by_month[(2026, 11)] = commercial + [s for s in summaries if s["InvoiceId"].startswith("EUINSE")]
+    env["app"].pull_invoices(date(2026, 12, 13), [])
+    assert {"2945706569", "2945714341"} <= {r["invoiceId"] for r in _invoice_rows(env, "2026-11")}
+    invoicing.by_month[(2026, 11)] = summaries
+    env["app"].pull_invoices(date(2026, 12, 14), [])
+    rows = _invoice_rows(env, "2026-11")
+    assert len(rows) == 4 and sum(Decimal(r["sek"]["total"]) for r in rows) == Decimal("1966.54")
+
+
+def test_a_tax_document_without_sek_takes_it_from_its_commercial_invoice(env, invoicing):
+    from datetime import date
+    summaries = _management_november()
+    tax_doc = next(s for s in summaries if s["InvoiceId"] == "IINSE26-19197")
+    commercial = next(s for s in summaries if s["InvoiceId"] == "2945706569")
+    del tax_doc["TaxCurrencyAmount"]
+    invoicing.by_month[(2026, 11)] = [commercial, tax_doc]
+    env["app"].pull_invoices(date(2026, 12, 13), [])
+    rows = _invoice_rows(env, "2026-11")
+    assert [r["invoiceId"] for r in rows] == ["IINSE26-19197"]
+    assert rows[0]["sek"] == {"beforeTax": "47.78", "discounts": "0", "tax": "11.92", "total": "59.70"}
+    assert rows[0]["usd"]["total"] == "5.76" and rows[0]["paid"] is True
+
+
+def test_a_copy_without_its_partner_is_kept(env, invoicing):
+    from datetime import date
+    summaries = _management_november()
+    invoicing.by_month[(2026, 11)] = [s for s in summaries if s["InvoiceId"] in ("IINSE26-19197", "2945714341")]
+    env["app"].pull_invoices(date(2026, 12, 13), [])
+    rows = {r["invoiceId"]: r for r in _invoice_rows(env, "2026-11")}
+    assert set(rows) == {"IINSE26-19197", "2945714341"}
+    assert rows["IINSE26-19197"]["paid"] is False and rows["2945714341"]["paid"] is True
+
+
+def test_a_reissued_invoice_replaces_the_old_one(env, invoicing):
+    from datetime import date
+    env["app"].pull_invoices(date(2026, 12, 13), [])
+    corrected = _invoice("EUINSE26-600001", "AWS", ("146.30", "36.58", "182.88"), ("1485.42", "371.36", "1856.78"), "10.15")
+    invoicing.by_month[(2026, 11)] = [corrected] + NOVEMBER[1:]
+    env["app"].pull_invoices(date(2026, 12, 14), [])
+    ids = {r["invoiceId"] for r in _invoice_rows(env, "2026-11")}
+    assert ids == {"EUINSE26-600001", "IINSE26-19197", "AMCSUS-IN-SE-2026-266"}
+
+
+def test_a_failed_cleanup_warns_for_its_month_and_the_other_months_go_on(env, invoicing, monkeypatch):
+    from datetime import date
+    from botocore.exceptions import ClientError
+    finance = env["t"]["finance"]
+    # a stale row in the current month, whose removal fails
+    finance.put_item(Item={"PK": "PLATFORM", "SK": "AWSINVOICE#2026-12#OLD-1", "invoiceId": "OLD-1"})
+    real_table = env["app"].dynamo.table
+
+    class NoDelete:
+        def __init__(self, table):
+            self._table = table
+
+        def __getattr__(self, name):
+            return getattr(self._table, name)
+
+        def delete_item(self, **kwargs):
+            raise ClientError({"Error": {"Code": "AccessDeniedException", "Message": "no"}}, "DeleteItem")
+    monkeypatch.setattr(env["app"].dynamo, "table", lambda name: NoDelete(real_table(name)))
+    warnings = []
+    assert env["app"].pull_invoices(date(2026, 12, 13), warnings) == 3
+    # November (pulled after the failed December cleanup) is still stored
+    assert len(_invoice_rows(env, "2026-11")) == 3
+    assert len(warnings) == 1 and warnings[0].startswith("AWS invoices for 2026-12: could not remove stale rows")
+
+
+def test_a_credit_memo_is_stored_negative_and_receipts_are_skipped(env, invoicing):
+    from datetime import date
+    memo = _invoice("CM-1", "AWS", ("10.00", "2.50", "12.50"), ("101.20", "25.30", "126.50"), "10.12",
+                    invoice_type="CREDIT_MEMO")
+    already_negative = _invoice("CM-2", "AWS", ("-1.00", "-0.25", "-1.25"), ("-10.00", "-2.50", "-12.50"), "10",
+                                invoice_type="CREDIT_MEMO")
+    receipt = _invoice("PR-1", "AWS", ("1", "0", "1"), ("10", "0", "10"), "10", invoice_type="PAYMENT_RECEIPT")
+    invoicing.by_month[(2026, 11)] = [memo, already_negative, receipt]
+    env["app"].pull_invoices(date(2026, 12, 13), [])
+    rows = {r["invoiceId"]: r for r in _invoice_rows(env, "2026-11")}
+    assert set(rows) == {"CM-1", "CM-2"}
+    assert rows["CM-1"]["sek"] == {"beforeTax": "-101.20", "discounts": "0", "tax": "-25.30", "total": "-126.50"}
+    assert rows["CM-1"]["usd"]["total"] == "-12.50" and rows["CM-1"]["invoiceType"] == "CREDIT_MEMO"
+    assert rows["CM-2"]["sek"]["total"] == "-12.50"
+
+
+def test_an_invoice_without_sek_keeps_only_usd(env, invoicing):
+    from datetime import date
+    usd_only = _invoice("US-1", "AWS", ("5.00", "0", "5.00"), ("5.00", "0", "5.00"), None, payment=False, vat=None)
+    usd_only["TaxCurrencyAmount"]["CurrencyCode"] = "USD"
+    invoicing.by_month[(2026, 11)] = [usd_only]
+    env["app"].pull_invoices(date(2026, 12, 13), [])
+    row = _invoice_rows(env, "2026-11")[0]
+    assert "sek" not in row and "sekRate" not in row and row["usd"]["total"] == "5.00"
+
+
+def test_invoices_are_skipped_without_the_account_id(env):
+    from datetime import date
+    fake = FakeInvoicing({(2026, 11): list(NOVEMBER)})
+    env["app"]._clients[("invoicing", "us-east-1")] = fake
+    assert env["app"].pull_invoices(date(2026, 12, 13), []) == 0 and fake.calls == []
+
+
+def test_the_invoice_role_is_assumed_when_set(env, invoicing, monkeypatch):
+    from datetime import date
+    role = f"arn:aws:iam::{MANAGEMENT}:role/booqy-invoice-reader"
+    monkeypatch.setenv("AWS_INVOICE_ROLE_ARN", role)
+
+    class FakeSts:
+        calls = []
+
+        def assume_role(self, **kwargs):
+            self.calls.append(kwargs)
+            return {"Credentials": {"AccessKeyId": "a", "SecretAccessKey": "s", "SessionToken": "t"}}
+    sts, made = FakeSts(), []
+    env["app"]._clients[("sts", None)] = sts
+
+    def client(service, **kwargs):
+        made.append((service, kwargs))
+        return invoicing
+    monkeypatch.setattr(env["app"].boto3, "client", client)
+    assert env["app"].pull_invoices(date(2026, 12, 13), []) == 3
+    assert sts.calls == [{"RoleArn": role, "RoleSessionName": "finance-rollup"}]
+    assert made == [("invoicing", {"region_name": "us-east-1", "aws_access_key_id": "a",
+                                   "aws_secret_access_key": "s", "aws_session_token": "t"})]
+
+
+def test_an_invoicing_failure_is_a_warning_and_the_rollup_goes_on(env, invoicing):
+    from botocore.exceptions import ClientError
+    env["app"].pull_invoices(__import__("datetime").date(2026, 12, 13), [])
+    invoicing.error = ClientError({"Error": {"Code": "AccessDeniedException", "Message": "no"}}, "ListInvoiceSummaries")
+    out = env["app"].handler({}, Context())
+    assert out["days"] == MONTH_SO_FAR and out["invoices"] == 0
+    assert any(w.startswith("AWS invoices for 2026-10") for w in out["warnings"])
+    assert len(env["sns"].calls) == 1          # one email for the run
+    # a failed pull never deletes what an earlier run stored
+    assert len(_invoice_rows(env, "2026-11")) == 3
+
+
+def test_an_unexpected_invoicing_error_never_stops_the_rollup(env, invoicing, monkeypatch):
+    def boom():
+        raise RuntimeError("broken")
+    monkeypatch.setattr(env["app"], "invoicing_client", boom)
+    out = env["app"].handler({}, Context())
+    assert out["days"] == MONTH_SO_FAR and "AWS invoices: broken" in out["warnings"]
+
+
+def test_the_nightly_run_pulls_the_invoices(env, invoicing):
+    out = env["app"].handler({}, Context())
+    # 2026-10-20: October back to July, nothing for November yet
+    assert out["invoices"] == 0 and out["warnings"] == []
+    assert [c["Filter"]["BillingPeriod"]["Month"] for c in invoicing.calls] == [10, 9, 8, 7]

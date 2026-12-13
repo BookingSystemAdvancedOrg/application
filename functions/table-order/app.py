@@ -261,21 +261,26 @@ def _list(event, location_id, ctx):
     today = t.local_date(ctx.location, now)
     first = (date.fromisoformat(today) - timedelta(days=t.CLOSED_LOOKBACK_DAYS)).isoformat()
     locks = t.open_locks(location_id, now)
-    open_tabs = sorted(t.load_by_locks(location_id, locks), key=lambda x: (x.get("openedAt") or "", x["tabId"]))
-    open_ids = {x["tabId"] for x in open_tabs}
+    at_tables = t.load_by_locks(location_id, locks)
+    open_ids = {x["tabId"] for x in at_tables}
     locks = {table_id: lock for table_id, lock in locks.items() if lock.get("tabId") in open_ids}
+    # Freed from their tables when the stay ended, still to be paid (shared/table_auto_free.py).
+    parked = [x for x in t.parked_tabs(location_id) if x["tabId"] not in open_ids]
+    open_tabs = sorted(at_tables + parked, key=lambda x: (x.get("openedAt") or "", x["tabId"]))
     since_close = t.iso(now - timedelta(hours=t.CLOSED_TODAY_HOURS))
     closed = [x for x in t.tabs_between(location_id, first, today)
               if x.get("status") == t.CLOSED and (x.get("closedAt") or "") >= since_close]
     closed.sort(key=lambda x: x.get("closedAt") or "", reverse=True)
     tables = t.read_tables(location_id)
-    guests = t.guests_by_table(_guest_bookings(location_id, ctx, now, today), now, ctx.location) if tables else {}
+    bookings = _guest_bookings(location_id, ctx, now, today) if tables else []
+    guests = t.guests_by_table(bookings, now, ctx.location) if tables else {}
+    following = t.next_bookings(bookings, guests, now, ctx.location)
     return http.respond(200, {
         "version": version,
         "serverTime": t.iso(now),
         "tabs": [t.tab_view(x, _ticket_states(location_id, x["tabId"])) for x in open_tabs],
         "closedToday": [t.tab_view(x) for x in closed[:t.CLOSED_TODAY_MAX]],
-        "tables": t.table_states(tables, locks, guests),
+        "tables": t.table_states(tables, locks, guests, following),
     })
 
 
@@ -451,7 +456,7 @@ def _guest(location_id, ctx, data, table, now, today):
         seated_here = item.get("status") == reservations.ARRIVED and table["tableId"] in (item.get("tableIds") or [])
         if item.get("date") == today and item.get("status") in ("arrived", "reserved", "pending"):
             if seated_here or not needs_arrival:
-                booking = t.guest_view(item)
+                booking = t.guest_view(item, location=ctx.location)
             elif item.get("status") != reservations.ARRIVED:
                 # Staff confirmed this guest: never someone else's tab instead.
                 raise t.TabError("table_not_seated")
@@ -561,7 +566,8 @@ def _mutate(location_id, ctx, tab_id, request_id, action, apply, now, *, expecte
                t.state_op(location_id),
                t.pointer_put_op(location_id, tab, refresh=True),
                *(extra_ops(original, tab) if extra_ops else
-                 [t.lock_put_op(location_id, tab, now, own=True)] if tab["status"] == t.OPEN else [])]
+                 [t.lock_put_op(location_id, tab, now, own=True)] if tab["status"] == t.OPEN
+                 and not tab.get("parkedAt") else [])]
         try:
             t.transact(ops)
         except t.TransactionFailed as exc:
@@ -714,11 +720,13 @@ def _move(event, location_id, ctx, tab_id):
     actor = _actor(ctx)
 
     def apply(tab):
-        if tab.get("status") == t.OPEN and tab["tableId"] == target["tableId"]:
+        if tab.get("status") == t.OPEN and tab["tableId"] == target["tableId"] and not tab.get("parkedAt"):
             raise t.invalid("the tab is already at that table")
         return t.move(tab, target, actor, now)["round"]
 
     def locks(original, tab):
+        if original.get("parkedAt"):
+            return [t.parked_delete_op(location_id, tab["tabId"]), t.lock_put_op(location_id, tab, now)]
         return [t.lock_delete_op(location_id, original["tableId"], tab["tabId"]),
                 t.lock_put_op(location_id, tab, now)]
     try:
@@ -828,7 +836,9 @@ def _close(event, location_id, ctx, tab_id):
 
     def locks(original, tab):
         # Paid: the guests have left, so their booking gives the tables back
-        # in the same transaction.
+        # in the same transaction. A parked order has no table any more.
+        if original.get("parkedAt"):
+            return [t.parked_delete_op(location_id, tab["tabId"]), *_departure_ops(location_id, ctx, tab, now)]
         return [t.lock_delete_op(location_id, original["tableId"], tab["tabId"]),
                 *_departure_ops(location_id, ctx, tab, now)]
     outcome = _mutate(location_id, ctx, tab_id, request_id, "close", apply, now, expected=expected, extra_ops=locks)

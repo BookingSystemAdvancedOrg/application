@@ -274,5 +274,15 @@ def test_guest_window_from_local_times_when_no_timestamps():
     assert t.guests_by_table([res], NOW, {"timezone": "Europe/Stockholm"})["t1"]["name"] == "Maja"
 
 
+def test_guest_carries_the_booked_window_for_the_map_countdown():
+    guests = t.guests_by_table([booking("r1", ["t1"], -30, 105, "arrived")], NOW)
+    assert guests["t1"]["startsAt"] == "2026-11-19T16:30:00Z" and guests["t1"]["endsAt"] == "2026-11-19T18:15:00Z"
+    res = {"reservationId": "r2", "tableIds": ["t2"], "status": "arrived", "customerName": "Maja",
+           "partySize": 2, "date": "2026-11-19", "startTime": "23:00", "endTime": "00:30"}
+    late = t.guests_by_table([res], NOW, {"timezone": "Europe/Stockholm"})["t2"]
+    assert late["startsAt"] == "2026-11-19T22:00:00Z" and late["endsAt"] == "2026-11-19T23:30:00Z"
+    assert "endsAt" not in t.guest_view({"reservationId": "r3", "startTime": "18:00"})
+
+
 def test_table_title():
     assert t.table_title("5") == "Bord 5" and t.table_title("Bar") == "Bar"

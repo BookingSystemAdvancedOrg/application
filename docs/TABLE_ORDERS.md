@@ -166,6 +166,25 @@ nothing is released until that one is closed too. Reopening the order within
 order reopens and the booking stays ended. A seated guest without an order
 leaves with `POST /guests/{reservationId}/left`.
 
+## Stay over: tables free themselves
+
+A seated party's stay ends at its booking's `endsAt`: the booking length set
+in Inställningar (Bokningstid; a drop-in gets the same) plus any extension
+staff give from the table (Förläng, mark-arrived `endTime`, never into the
+next booking on the table, `nextStartsAt`, with 15 minutes of air). The admin
+map counts down to it. Every 15 minutes reservation-reminders runs
+`shared/table_auto_free.py` for each location:
+
+* an arrived booking past its end without an open order is marked as left;
+* an open order past its booking's end (or, without a booking, opened before
+  today) with nothing to pay is closed exactly as Stäng closes it;
+* one with something to pay is never closed or voided: it is parked
+  (`parkedAt`, a `PARKED#<tabId>` row, no table lock). The table is free, the
+  order stays in the list with the marker "Bordet frigjort" until staff close
+  it or move it to a table, and it is kept 14 days instead of 48 hours.
+
+Every write is conditional, so runs that overlap or retry do nothing twice.
+
 ## Live updates
 
 Every write bumps the location's `STATE.version`. Screens poll
@@ -179,7 +198,8 @@ WebSocket or AppSync push; there is no websocket infrastructure today.
 Table orders live in their own DynamoDB table (`table-order`) without a
 stream. Accounting (Fortnox, Visma), Statistik, finance-rollup, guest CRM,
 marketing, notification, Google Business and data-retention never read it
-(`tests/test_table_order_isolation.py`). Tickets in the print table expire
+(`tests/test_table_order_isolation.py`); reservation-reminders reads it only to
+free tables whose stay is over. Tickets in the print table expire
 after 2 days and carry no prices.
 
 Guest names on tabs are kept at most 14 days after close (`ttl`). Open tabs

@@ -1,0 +1,554 @@
+[
+ {
+  "AccountId": "388343452097",
+  "InvoiceId": "2945714341",
+  "IssuedDate": "2026-12-02T04:19:53.709000+01:00",
+  "DueDate": "2026-12-01T23:33:59.933000+01:00",
+  "BillSourceAccounts": [
+   "388343452097"
+  ],
+  "BillSourceAccountsTotalCount": 1,
+  "ReceiverRole": "BUYER",
+  "Entity": {
+   "InvoicingEntity": "Amazon Web Services, Inc.",
+   "BillingEntity": "AWS"
+  },
+  "BillingPeriod": {
+   "Month": 11,
+   "Year": 2026
+  },
+  "InvoiceFrequency": "RECURRING",
+  "BillType": "ANNIVERSARY",
+  "InvoiceType": "INVOICE",
+  "TaxAuthorityStatus": "ISSUED",
+  "BaseCurrencyAmount": {
+   "TotalAmount": "2.38",
+   "TotalAmountBeforeTax": "1.90",
+   "CurrencyCode": "USD",
+   "AmountBreakdown": {
+    "SubTotalAmount": "1.90",
+    "Discounts": {
+     "TotalAmount": "0.00"
+    },
+    "Taxes": {
+     "Breakdown": [
+      {
+       "Description": "VAT",
+       "Amount": "0.48",
+       "Rate": "0.25"
+      }
+     ],
+     "TotalAmount": "0.48"
+    },
+    "Fees": {
+     "TotalAmount": "0.00"
+    }
+   }
+  },
+  "TaxCurrencyAmount": {
+   "TotalAmount": "24.67",
+   "TotalAmountBeforeTax": "19.69",
+   "CurrencyCode": "SEK",
+   "AmountBreakdown": {
+    "SubTotalAmount": "19.69",
+    "Discounts": {
+     "TotalAmount": "0.00"
+    },
+    "Taxes": {
+     "Breakdown": [
+      {
+       "Description": "VAT",
+       "Amount": "4.98",
+       "Rate": "0.25"
+      }
+     ],
+     "TotalAmount": "4.98"
+    },
+    "Fees": {
+     "TotalAmount": "0.00"
+    }
+   },
+   "CurrencyExchangeDetails": {
+    "SourceCurrencyCode": "USD",
+    "TargetCurrencyCode": "SEK",
+    "Rate": "10.3652260002"
+   }
+  },
+  "PaymentCurrencyAmount": {
+   "TotalAmount": "24.67",
+   "TotalAmountBeforeTax": "19.69",
+   "CurrencyCode": "SEK",
+   "AmountBreakdown": {
+    "SubTotalAmount": "19.69",
+    "Discounts": {
+     "TotalAmount": "0.00"
+    },
+    "Taxes": {
+     "Breakdown": [
+      {
+       "Description": "VAT",
+       "Amount": "4.98",
+       "Rate": "0.25"
+      }
+     ],
+     "TotalAmount": "4.98"
+    },
+    "Fees": {
+     "TotalAmount": "0.00"
+    }
+   },
+   "CurrencyExchangeDetails": {
+    "SourceCurrencyCode": "USD",
+    "TargetCurrencyCode": "SEK",
+    "Rate": "10.3652260002"
+   }
+  }
+ },
+ {
+  "AccountId": "877653167825",
+  "InvoiceId": "IINSE26-19197",
+  "IssuedDate": "2026-12-02T04:24:45+01:00",
+  "ReceiverRole": "BUYER",
+  "Entity": {
+   "InvoicingEntity": "Amazon Web Services, Inc.",
+   "BillingEntity": "AWS_MARKETPLACE"
+  },
+  "BillingPeriod": {
+   "Month": 11,
+   "Year": 2026
+  },
+  "InvoiceFrequency": "RECURRING",
+  "BillType": "ANNIVERSARY",
+  "InvoiceType": "INVOICE",
+  "CommercialInvoiceId": "2945706569",
+  "TaxAuthorityStatus": "ISSUED",
+  "BaseCurrencyAmount": {
+   "TotalAmount": "5.76",
+   "TotalAmountBeforeTax": "4.61",
+   "CurrencyCode": "USD",
+   "AmountBreakdown": {
+    "SubTotalAmount": "4.61",
+    "Discounts": {
+     "TotalAmount": "0.00"
+    },
+    "Taxes": {
+     "Breakdown": [
+      {
+       "Description": "VAT",
+       "Amount": "1.15",
+       "Rate": "0.25"
+      }
+     ],
+     "TotalAmount": "1.15"
+    }
+   }
+  },
+  "TaxCurrencyAmount": {
+   "TotalAmount": "59.70",
+   "TotalAmountBeforeTax": "47.78",
+   "CurrencyCode": "SEK",
+   "AmountBreakdown": {
+    "SubTotalAmount": "47.78",
+    "Discounts": {
+     "TotalAmount": "0.00"
+    },
+    "Taxes": {
+     "Breakdown": [
+      {
+       "Description": "VAT",
+       "Amount": "11.92",
+       "Rate": "0.25"
+      }
+     ],
+     "TotalAmount": "11.92"
+    }
+   },
+   "CurrencyExchangeDetails": {
+    "SourceCurrencyCode": "USD",
+    "TargetCurrencyCode": "SEK",
+    "Rate": "10.3652260002"
+   }
+  }
+ },
+ {
+  "AccountId": "877653167825",
+  "InvoiceId": "EUINSE26-509870",
+  "IssuedDate": "2026-12-02T04:19:58.498000+01:00",
+  "DueDate": "2026-12-01T23:33:59.933000+01:00",
+  "BillSourceAccounts": [
+   "388343452097"
+  ],
+  "BillSourceAccountsTotalCount": 1,
+  "ReceiverRole": "BUYER",
+  "Entity": {
+   "InvoicingEntity": "Amazon Web Services EMEA SARL",
+   "BillingEntity": "AWS"
+  },
+  "BillingPeriod": {
+   "Month": 11,
+   "Year": 2026
+  },
+  "InvoiceFrequency": "RECURRING",
+  "BillType": "ANNIVERSARY",
+  "InvoiceType": "INVOICE",
+  "TaxAuthorityStatus": "ISSUED",
+  "BaseCurrencyAmount": {
+   "TotalAmount": "182.88",
+   "TotalAmountBeforeTax": "146.30",
+   "CurrencyCode": "USD",
+   "AmountBreakdown": {
+    "SubTotalAmount": "146.30",
+    "Discounts": {
+     "TotalAmount": "0.00"
+    },
+    "Taxes": {
+     "Breakdown": [
+      {
+       "Description": "VAT",
+       "Amount": "36.58",
+       "Rate": "0.25"
+      }
+     ],
+     "TotalAmount": "36.58"
+    },
+    "Fees": {
+     "TotalAmount": "0.00"
+    }
+   }
+  },
+  "TaxCurrencyAmount": {
+   "TotalAmount": "1856.78",
+   "TotalAmountBeforeTax": "1485.42",
+   "CurrencyCode": "SEK",
+   "AmountBreakdown": {
+    "SubTotalAmount": "1485.42",
+    "Discounts": {
+     "TotalAmount": "0.00"
+    },
+    "Taxes": {
+     "Breakdown": [
+      {
+       "Description": "VAT",
+       "Amount": "371.36",
+       "Rate": "0.25"
+      }
+     ],
+     "TotalAmount": "371.36"
+    },
+    "Fees": {
+     "TotalAmount": "0.00"
+    }
+   },
+   "CurrencyExchangeDetails": {
+    "SourceCurrencyCode": "USD",
+    "TargetCurrencyCode": "SEK",
+    "Rate": "10.15326259038"
+   }
+  },
+  "PaymentCurrencyAmount": {
+   "TotalAmount": "1856.78",
+   "TotalAmountBeforeTax": "1485.42",
+   "CurrencyCode": "SEK",
+   "AmountBreakdown": {
+    "SubTotalAmount": "1485.42",
+    "Discounts": {
+     "TotalAmount": "0.00"
+    },
+    "Taxes": {
+     "Breakdown": [
+      {
+       "Description": "VAT",
+       "Amount": "371.36",
+       "Rate": "0.25"
+      }
+     ],
+     "TotalAmount": "371.36"
+    },
+    "Fees": {
+     "TotalAmount": "0.00"
+    }
+   },
+   "CurrencyExchangeDetails": {
+    "SourceCurrencyCode": "USD",
+    "TargetCurrencyCode": "SEK",
+    "Rate": "10.15326259038"
+   }
+  }
+ },
+ {
+  "AccountId": "388343452097",
+  "InvoiceId": "EUINSE26-509869",
+  "IssuedDate": "2026-12-02T04:19:55.307000+01:00",
+  "DueDate": "2026-12-01T23:33:59.933000+01:00",
+  "BillSourceAccounts": [
+   "388343452097"
+  ],
+  "BillSourceAccountsTotalCount": 1,
+  "ReceiverRole": "BUYER",
+  "Entity": {
+   "InvoicingEntity": "Amazon Web Services EMEA SARL",
+   "BillingEntity": "AWS"
+  },
+  "BillingPeriod": {
+   "Month": 11,
+   "Year": 2026
+  },
+  "InvoiceFrequency": "RECURRING",
+  "BillType": "ANNIVERSARY",
+  "InvoiceType": "INVOICE",
+  "TaxAuthorityStatus": "ISSUED",
+  "BaseCurrencyAmount": {
+   "TotalAmount": "2.50",
+   "TotalAmountBeforeTax": "2.00",
+   "CurrencyCode": "USD",
+   "AmountBreakdown": {
+    "SubTotalAmount": "2.00",
+    "Discounts": {
+     "TotalAmount": "0.00"
+    },
+    "Taxes": {
+     "Breakdown": [
+      {
+       "Description": "VAT",
+       "Amount": "0.50",
+       "Rate": "0.25"
+      }
+     ],
+     "TotalAmount": "0.50"
+    },
+    "Fees": {
+     "TotalAmount": "0.00"
+    }
+   }
+  },
+  "TaxCurrencyAmount": {
+   "TotalAmount": "25.39",
+   "TotalAmountBeforeTax": "20.31",
+   "CurrencyCode": "SEK",
+   "AmountBreakdown": {
+    "SubTotalAmount": "20.31",
+    "Discounts": {
+     "TotalAmount": "0.00"
+    },
+    "Taxes": {
+     "Breakdown": [
+      {
+       "Description": "VAT",
+       "Amount": "5.08",
+       "Rate": "0.25"
+      }
+     ],
+     "TotalAmount": "5.08"
+    },
+    "Fees": {
+     "TotalAmount": "0.00"
+    }
+   },
+   "CurrencyExchangeDetails": {
+    "SourceCurrencyCode": "USD",
+    "TargetCurrencyCode": "SEK",
+    "Rate": "10.15326259038"
+   }
+  },
+  "PaymentCurrencyAmount": {
+   "TotalAmount": "25.39",
+   "TotalAmountBeforeTax": "20.31",
+   "CurrencyCode": "SEK",
+   "AmountBreakdown": {
+    "SubTotalAmount": "20.31",
+    "Discounts": {
+     "TotalAmount": "0.00"
+    },
+    "Taxes": {
+     "Breakdown": [
+      {
+       "Description": "VAT",
+       "Amount": "5.08",
+       "Rate": "0.25"
+      }
+     ],
+     "TotalAmount": "5.08"
+    },
+    "Fees": {
+     "TotalAmount": "0.00"
+    }
+   },
+   "CurrencyExchangeDetails": {
+    "SourceCurrencyCode": "USD",
+    "TargetCurrencyCode": "SEK",
+    "Rate": "10.15326259038"
+   }
+  }
+ },
+ {
+  "AccountId": "388343452097",
+  "InvoiceId": "2945706569",
+  "IssuedDate": "2026-12-02T04:19:42.563000+01:00",
+  "DueDate": "2026-12-01T23:33:59.933000+01:00",
+  "BillSourceAccounts": [
+   "388343452097"
+  ],
+  "BillSourceAccountsTotalCount": 1,
+  "ReceiverRole": "BUYER",
+  "Entity": {
+   "InvoicingEntity": "Amazon Web Services, Inc.",
+   "BillingEntity": "AWS_MARKETPLACE"
+  },
+  "BillingPeriod": {
+   "Month": 11,
+   "Year": 2026
+  },
+  "InvoiceFrequency": "RECURRING",
+  "BillType": "ANNIVERSARY",
+  "InvoiceType": "INVOICE",
+  "TaxAuthorityStatus": "ISSUED",
+  "BaseCurrencyAmount": {
+   "TotalAmount": "5.76",
+   "TotalAmountBeforeTax": "4.61",
+   "CurrencyCode": "USD",
+   "AmountBreakdown": {
+    "SubTotalAmount": "4.61",
+    "Discounts": {
+     "TotalAmount": "0.00"
+    },
+    "Taxes": {
+     "Breakdown": [
+      {
+       "Description": "VAT",
+       "Amount": "1.15",
+       "Rate": "0.25"
+      }
+     ],
+     "TotalAmount": "1.15"
+    },
+    "Fees": {
+     "TotalAmount": "0.00"
+    }
+   }
+  },
+  "TaxCurrencyAmount": {
+   "TotalAmount": "59.70",
+   "TotalAmountBeforeTax": "47.78",
+   "CurrencyCode": "SEK",
+   "AmountBreakdown": {
+    "SubTotalAmount": "47.78",
+    "Discounts": {
+     "TotalAmount": "0.00"
+    },
+    "Taxes": {
+     "Breakdown": [
+      {
+       "Description": "VAT",
+       "Amount": "11.92",
+       "Rate": "0.25"
+      }
+     ],
+     "TotalAmount": "11.92"
+    },
+    "Fees": {
+     "TotalAmount": "0.00"
+    }
+   },
+   "CurrencyExchangeDetails": {
+    "SourceCurrencyCode": "USD",
+    "TargetCurrencyCode": "SEK",
+    "Rate": "10.3652260002"
+   }
+  },
+  "PaymentCurrencyAmount": {
+   "TotalAmount": "59.70",
+   "TotalAmountBeforeTax": "47.78",
+   "CurrencyCode": "SEK",
+   "AmountBreakdown": {
+    "SubTotalAmount": "47.78",
+    "Discounts": {
+     "TotalAmount": "0.00"
+    },
+    "Taxes": {
+     "Breakdown": [
+      {
+       "Description": "VAT",
+       "Amount": "11.92",
+       "Rate": "0.25"
+      }
+     ],
+     "TotalAmount": "11.92"
+    },
+    "Fees": {
+     "TotalAmount": "0.00"
+    }
+   },
+   "CurrencyExchangeDetails": {
+    "SourceCurrencyCode": "USD",
+    "TargetCurrencyCode": "SEK",
+    "Rate": "10.3652260002"
+   }
+  }
+ },
+ {
+  "AccountId": "877653167825",
+  "InvoiceId": "AMCSUS-IN-SE-2026-266",
+  "IssuedDate": "2026-12-02T04:24:55+01:00",
+  "ReceiverRole": "BUYER",
+  "Entity": {
+   "InvoicingEntity": "Amazon Web Services, Inc.",
+   "BillingEntity": "AWS"
+  },
+  "BillingPeriod": {
+   "Month": 11,
+   "Year": 2026
+  },
+  "InvoiceFrequency": "RECURRING",
+  "BillType": "ANNIVERSARY",
+  "InvoiceType": "INVOICE",
+  "CommercialInvoiceId": "2945714341",
+  "TaxAuthorityStatus": "ISSUED",
+  "BaseCurrencyAmount": {
+   "TotalAmount": "2.38",
+   "TotalAmountBeforeTax": "1.90",
+   "CurrencyCode": "USD",
+   "AmountBreakdown": {
+    "SubTotalAmount": "1.90",
+    "Discounts": {
+     "TotalAmount": "0.00"
+    },
+    "Taxes": {
+     "Breakdown": [
+      {
+       "Description": "VAT",
+       "Amount": "0.48",
+       "Rate": "0.25"
+      }
+     ],
+     "TotalAmount": "0.48"
+    }
+   }
+  },
+  "TaxCurrencyAmount": {
+   "TotalAmount": "24.67",
+   "TotalAmountBeforeTax": "19.69",
+   "CurrencyCode": "SEK",
+   "AmountBreakdown": {
+    "SubTotalAmount": "19.69",
+    "Discounts": {
+     "TotalAmount": "0.00"
+    },
+    "Taxes": {
+     "Breakdown": [
+      {
+       "Description": "VAT",
+       "Amount": "4.98",
+       "Rate": "0.25"
+      }
+     ],
+     "TotalAmount": "4.98"
+    }
+   },
+   "CurrencyExchangeDetails": {
+    "SourceCurrencyCode": "USD",
+    "TargetCurrencyCode": "SEK",
+    "Rate": "10.3652260002"
+   }
+  }
+ }
+]

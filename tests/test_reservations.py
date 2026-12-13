@@ -1311,6 +1311,16 @@ def test_a_fully_booked_period_binds_online_guests_only(env):
     assert stored_item(env, rid)["startTime"] == "18:00"
 
 
+def test_a_guest_cannot_book_into_a_closed_period_or_its_lead_even_without_the_site(env):
+    # closed 15:00-19:00, 2 hour bookings: 13:00 ends exactly at 15:00, 13:30 would run into it
+    set_location(env, specialDays=[{"date": DAY, "kind": "closed_hours",
+                                    "intervals": [{"opensAt": "15:00", "closesAt": "19:00"}]}])
+    for start in ("13:30", "14:30", "15:00", "18:30"):
+        assert guest_booking(env, start=start)["statusCode"] == 400, start
+    assert guest_booking(env, start="13:00", tables=("table-c",), party=4)["statusCode"] == 201
+    assert guest_booking(env, start="19:00")["statusCode"] == 201
+
+
 def test_the_phone_assistant_is_bound_like_an_online_guest(env):
     agent = f"agent:{LOC_A}"
     env["res"].Table(USER_TABLE_DEFAULT).put_item(Item={

@@ -480,6 +480,9 @@ NOVEMBER = [
 ]
 
 
+MANAGEMENT = "388343452097"      # the management account: lists every invoice of the organization
+
+
 class FakeInvoicing:
     def __init__(self, by_month=None, error=None, page_size=2):
         self.by_month, self.error, self.page_size, self.calls = by_month or {}, error, page_size, []
@@ -499,7 +502,7 @@ class FakeInvoicing:
 
 @pytest.fixture
 def invoicing(env, monkeypatch):
-    monkeypatch.setenv("AWS_INVOICE_ACCOUNT_ID", "877653167825")
+    monkeypatch.setenv("AWS_INVOICE_ACCOUNT_ID", MANAGEMENT)
     fake = FakeInvoicing({(2026, 11): list(NOVEMBER)})
     env["app"]._clients[("invoicing", "us-east-1")] = fake
     return fake
@@ -519,7 +522,7 @@ def test_invoices_of_the_last_months_are_stored_exactly(env, invoicing):
     periods = [(c["Filter"]["BillingPeriod"]["Year"], c["Filter"]["BillingPeriod"]["Month"]) for c in invoicing.calls]
     assert periods == [(2026, 12), (2026, 11), (2026, 11), (2026, 10), (2026, 9)]
     assert invoicing.calls[2]["NextToken"] == "2"
-    assert all(c["Selector"] == {"ResourceType": "ACCOUNT_ID", "Value": "877653167825"} for c in invoicing.calls)
+    assert all(c["Selector"] == {"ResourceType": "ACCOUNT_ID", "Value": MANAGEMENT} for c in invoicing.calls)
 
     rows = {r["invoiceId"]: r for r in _invoice_rows(env, "2026-11")}
     assert set(rows) == {"EUINSE26-509870", "IINSE26-19197", "AMCSUS-IN-SE-2026-266"}
@@ -533,11 +536,86 @@ def test_invoices_of_the_last_months_are_stored_exactly(env, invoicing):
     # without a payment currency the SEK comes from the tax currency
     market = rows["IINSE26-19197"]
     assert market["sek"]["total"] == "59.70" and "paymentCurrency" not in market and "dueDate" not in market
+    assert emea["paid"] is True and market["paid"] is False
     # the exact month: summed in cents, no conversion
     total = sum(Decimal(r["sek"]["total"]) for r in rows.values())
     vat = sum(Decimal(r["sek"]["tax"]) for r in rows.values())
     assert (total, vat, total - vat) == (Decimal("1941.15"), Decimal("388.26"), Decimal("1552.89"))
     assert sum(Decimal(r["usd"]["total"]) for r in rows.values()) == Decimal("191.02")
+
+
+def _management_november():
+    """November 2026 exactly as ListInvoiceSummaries returned it from the
+    management account (aws invoicing list-invoice-summaries, Selector
+    ACCOUNT_ID=388343452097): both AWS Inc invoices appear twice, as the
+    commercial invoice and as its tax document."""
+    return json.loads((Path(__file__).parent / "fixtures" / "aws_invoices_2026_11.json").read_text(encoding="utf-8"))
+
+
+def test_the_management_accounts_november_is_the_four_card_charges(env, invoicing):
+    from datetime import date
+    summaries = _management_november()
+    assert len(summaries) == 6
+    invoicing.by_month[(2026, 11)] = summaries
+    warnings = []
+    assert env["app"].pull_invoices(date(2026, 12, 13), warnings) == 4 and warnings == []
+    rows = {r["invoiceId"]: r for r in _invoice_rows(env, "2026-11")}
+    # the tax documents stay (Swedish VAT invoice numbers), their commercial copies go
+    assert set(rows) == {"EUINSE26-509870", "EUINSE26-509869", "IINSE26-19197", "AMCSUS-IN-SE-2026-266"}
+    assert rows["IINSE26-19197"]["commercialInvoiceId"] == "2945706569"
+    assert rows["AMCSUS-IN-SE-2026-266"]["commercialInvoiceId"] == "2945714341"
+    assert "commercialInvoiceId" not in rows["EUINSE26-509870"]
+    # the four card charges: 1 856,78 + 25,39 + 24,67 + 59,70
+    assert {k: r["sek"]["total"] for k, r in rows.items()} == {
+        "EUINSE26-509870": "1856.78", "EUINSE26-509869": "25.39",
+        "IINSE26-19197": "59.70", "AMCSUS-IN-SE-2026-266": "24.67"}
+    total = sum(Decimal(r["sek"]["total"]) for r in rows.values())
+    vat = sum(Decimal(r["sek"]["tax"]) for r in rows.values())
+    assert (total, vat, total - vat) == (Decimal("1966.54"), Decimal("393.34"), Decimal("1573.20"))
+    assert sum(Decimal(r["usd"]["total"]) for r in rows.values()) == Decimal("193.52")
+    # all four are paid by card: the tax document takes the payment from its commercial invoice
+    assert all(r["paid"] is True and r["paymentCurrency"] == "SEK" for r in rows.values())
+    market = rows["IINSE26-19197"]
+    assert market["accountId"] == "877653167825" and market["dueDate"] == "2026-12-01"
+    assert market["sekRate"] == "10.3652260002" and market["vatRate"] == "0.25"
+    assert rows["EUINSE26-509869"]["accountId"] == MANAGEMENT
+
+
+def test_a_stored_commercial_copy_is_removed_once_its_tax_document_is_listed(env, invoicing):
+    from datetime import date
+    summaries = _management_november()
+    commercial = [s for s in summaries if s["InvoiceId"] in ("2945706569", "2945714341")]
+    invoicing.by_month[(2026, 11)] = commercial + [s for s in summaries if s["InvoiceId"].startswith("EUINSE")]
+    env["app"].pull_invoices(date(2026, 12, 13), [])
+    assert {"2945706569", "2945714341"} <= {r["invoiceId"] for r in _invoice_rows(env, "2026-11")}
+    invoicing.by_month[(2026, 11)] = summaries
+    env["app"].pull_invoices(date(2026, 12, 14), [])
+    rows = _invoice_rows(env, "2026-11")
+    assert len(rows) == 4 and sum(Decimal(r["sek"]["total"]) for r in rows) == Decimal("1966.54")
+
+
+def test_a_tax_document_without_sek_takes_it_from_its_commercial_invoice(env, invoicing):
+    from datetime import date
+    summaries = _management_november()
+    tax_doc = next(s for s in summaries if s["InvoiceId"] == "IINSE26-19197")
+    commercial = next(s for s in summaries if s["InvoiceId"] == "2945706569")
+    del tax_doc["TaxCurrencyAmount"]
+    invoicing.by_month[(2026, 11)] = [commercial, tax_doc]
+    env["app"].pull_invoices(date(2026, 12, 13), [])
+    rows = _invoice_rows(env, "2026-11")
+    assert [r["invoiceId"] for r in rows] == ["IINSE26-19197"]
+    assert rows[0]["sek"] == {"beforeTax": "47.78", "discounts": "0", "tax": "11.92", "total": "59.70"}
+    assert rows[0]["usd"]["total"] == "5.76" and rows[0]["paid"] is True
+
+
+def test_a_copy_without_its_partner_is_kept(env, invoicing):
+    from datetime import date
+    summaries = _management_november()
+    invoicing.by_month[(2026, 11)] = [s for s in summaries if s["InvoiceId"] in ("IINSE26-19197", "2945714341")]
+    env["app"].pull_invoices(date(2026, 12, 13), [])
+    rows = {r["invoiceId"]: r for r in _invoice_rows(env, "2026-11")}
+    assert set(rows) == {"IINSE26-19197", "2945714341"}
+    assert rows["IINSE26-19197"]["paid"] is False and rows["2945714341"]["paid"] is True
 
 
 def test_a_reissued_invoice_replaces_the_old_one(env, invoicing):
@@ -610,7 +688,7 @@ def test_invoices_are_skipped_without_the_account_id(env):
 
 def test_the_invoice_role_is_assumed_when_set(env, invoicing, monkeypatch):
     from datetime import date
-    role = "arn:aws:iam::877653167825:role/dev-aws-invoice-reader"
+    role = f"arn:aws:iam::{MANAGEMENT}:role/booqy-invoice-reader"
     monkeypatch.setenv("AWS_INVOICE_ROLE_ARN", role)
 
     class FakeSts:

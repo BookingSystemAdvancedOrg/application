@@ -61,11 +61,16 @@ PURPOSE:
          before it as PLATFORM / AWSINVOICE#<yyyy-mm>#<InvoiceId>: what the
          whole AWS Organization is billed, in USD and in AWS's own SEK
          (the tax or payment currency; sek is left out when the invoice
-         has none), with AWS's rate. A credit memo's amounts are stored
-         negative. An invoice AWS no longer lists for its month is deleted,
-         so a reissued one never counts twice. Booqy Console's AWS costs
-         page books these exact amounts. The invoices go to
-         AWS_INVOICE_ACCOUNT_ID; AWS_INVOICE_ROLE_ARN (prod) is a role in
+         has none), with AWS's rate, and paid (AWS gave a payment
+         currency amount, i.e. the card is charged). An AWS Inc invoice
+         listed twice (commercial invoice and its tax document) is stored
+         once, as the tax document with commercialInvoiceId set. A credit
+         memo's amounts are stored negative. An invoice AWS no longer
+         lists for its month (or a dropped commercial copy) is deleted, so
+         a reissued one never counts twice. Booqy Console's AWS costs page
+         books these exact amounts. The invoices go to
+         AWS_INVOICE_ACCOUNT_ID, the management account (which lists every
+         invoice of the organization); AWS_INVOICE_ROLE_ARN is a role in
          that account, assumed per run. Without the account id the step is
          skipped; a failure is a warning and never stops the rest.
 
@@ -92,7 +97,8 @@ ENV_VARS:
     (their retention, default 30: older days are not queried), COST_DAYS, USAGE_DAYS,
     COST_CLOSE_DAY (default 10), COST_ALLOCATION (JSON {baseline, email, sms}: service lists),
     ALERT_TOPIC_ARN, AWS_INVOICE_ACCOUNT_ID (the account that receives the
-    AWS invoices), AWS_INVOICE_ROLE_ARN (optional role in that account)
+    AWS invoices: the management account), AWS_INVOICE_ROLE_ARN (optional
+    role in that account)
 
 AWS RESOURCE ACCESS:
     ce:GetCostAndUsage; logs:StartQuery/StopQuery on the listed log groups
@@ -809,7 +815,7 @@ def invoice_row(summary, month, pulled_at):
             "invoicingEntity": entity.get("InvoicingEntity"), "billingEntity": entity.get("BillingEntity"),
             "accountId": summary.get("AccountId"), "usd": _money(base, sign),
             "paymentCurrency": (summary.get("PaymentCurrencyAmount") or {}).get("CurrencyCode"),
-            "pulledAt": pulled_at}
+            "paid": bool(summary.get("PaymentCurrencyAmount")), "pulledAt": pulled_at}
     if sek:
         item["sek"] = _money(sek, sign)
         rate = (sek.get("CurrencyExchangeDetails") or {}).get("Rate")
@@ -820,6 +826,34 @@ def invoice_row(summary, month, pulled_at):
         if len(rates) == 1:
             item["vatRate"] = rates.pop()
     return {k: v for k, v in item.items() if v is not None}
+
+
+def merge_invoice_copies(summaries):
+    """One summary per invoice. The management account lists an AWS Inc
+    invoice twice: the commercial invoice (InvoiceId = a number) and its
+    tax document (CommercialInvoiceId = that number, InvoiceId = the
+    Swedish VAT invoice number, e.g. IINSE26-19197). When both are in the
+    month the tax document is kept, filled from the commercial invoice
+    where it lacks something (the SEK amount, the payment currency, the
+    due date), and the commercial invoice is dropped. A copy whose partner
+    is not listed is kept as it is."""
+    by_id = {s.get("InvoiceId"): s for s in summaries if s.get("InvoiceId")}
+    dropped, merged = set(), []
+    for summary in summaries:
+        commercial_id = summary.get("CommercialInvoiceId")
+        commercial = by_id.get(commercial_id) if commercial_id and commercial_id != summary.get("InvoiceId") else None
+        if commercial is None:
+            merged.append(summary)
+            continue
+        dropped.add(commercial_id)
+        summary = dict(summary)
+        if _sek_block(summary) is None and _sek_block(commercial) is not None:
+            summary["TaxCurrencyAmount"] = _sek_block(commercial)
+        for key in ("PaymentCurrencyAmount", "DueDate"):
+            if not summary.get(key) and commercial.get(key):
+                summary[key] = commercial[key]
+        merged.append(summary)
+    return [s for s in merged if s.get("InvoiceId") not in dropped]
 
 
 def _list_invoices(client, account_id, year, month):
@@ -855,7 +889,8 @@ def pull_invoices(today, warnings):
     """Writes the AWS invoices of the current month and the INVOICE_MONTHS_BACK
     months before it (an invoice arrives around the 2nd of the next month
     and can be corrected) and deletes the rows of an invoice AWS no longer
-    lists for its month, so a reissued invoice never counts twice. Skipped
+    lists for its month (a reissued invoice, or the commercial copy of a
+    tax document), so an invoice never counts twice. Skipped
     without AWS_INVOICE_ACCOUNT_ID. Returns the number of invoices stored."""
     account_id = os.environ.get("AWS_INVOICE_ACCOUNT_ID") or ""
     if not account_id:
@@ -875,10 +910,10 @@ def pull_invoices(today, warnings):
             warnings.append(f"AWS invoices for {key}: {exc}")
             continue
         seen = set()
-        for summary in summaries:
-            invoice_id = summary.get("InvoiceId")
-            if not invoice_id or summary.get("InvoiceType") == "PAYMENT_RECEIPT":   # a receipt is no charge
-                continue
+        charges = [s for s in summaries                                  # a receipt is no charge
+                   if s.get("InvoiceId") and s.get("InvoiceType") != "PAYMENT_RECEIPT"]
+        for summary in merge_invoice_copies(charges):
+            invoice_id = summary["InvoiceId"]
             seen.add(f"AWSINVOICE#{key}#{invoice_id}")
             try:
                 table.put_item(Item=invoice_row(summary, key, pulled_at))

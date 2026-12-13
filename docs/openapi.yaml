@@ -9313,6 +9313,15 @@ components:
               type: string
             endTime:
               type: string
+            startsAt:
+              type: string
+              format: date-time
+              description: Booked start (UTC).
+            endsAt:
+              type: string
+              format: date-time
+              description: 'Booked end (UTC): the booking length set in Inställningar plus any extension. The table
+                map counts down to it.'
             status:
               type: string
               enum:

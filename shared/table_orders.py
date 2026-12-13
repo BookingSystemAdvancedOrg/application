@@ -1068,10 +1068,17 @@ def _window(reservation, location):
         return None
 
 
-def guest_view(reservation, upcoming=False):
+def guest_view(reservation, upcoming=False, location=None):
+    """A table's guest. startsAt/endsAt (UTC ISO, when the booking has a
+    window): the booked time the table is held, the restaurant's booking
+    length (Inställningar, Bokningstid) plus any extension; the admin's table
+    map counts down to endsAt."""
     out = {"reservationId": reservation["reservationId"], "name": reservation.get("customerName") or "",
            "partySize": int(reservation.get("partySize") or 0), "startTime": reservation.get("startTime") or "",
            "endTime": reservation.get("endTime") or "", "status": reservation.get("status")}
+    window = _window(reservation, location)
+    if window:
+        out["startsAt"], out["endsAt"] = (orders.iso(x) for x in window)
     if upcoming:
         out["upcoming"] = True
     return out
@@ -1120,11 +1127,11 @@ def guests_by_table(reservations, now, location=None):
     out = {}
     for table_id in set(arrived) | set(current) | set(upcoming):
         if table_id in arrived:
-            out[table_id] = guest_view(arrived[table_id][1])
+            out[table_id] = guest_view(arrived[table_id][1], location=location)
         elif table_id in current:
-            out[table_id] = guest_view(current[table_id][1])
+            out[table_id] = guest_view(current[table_id][1], location=location)
         else:
-            out[table_id] = guest_view(upcoming[table_id][1], upcoming=True)
+            out[table_id] = guest_view(upcoming[table_id][1], upcoming=True, location=location)
     return out
 
 

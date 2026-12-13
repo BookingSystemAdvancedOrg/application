@@ -451,7 +451,7 @@ def _guest(location_id, ctx, data, table, now, today):
         seated_here = item.get("status") == reservations.ARRIVED and table["tableId"] in (item.get("tableIds") or [])
         if item.get("date") == today and item.get("status") in ("arrived", "reserved", "pending"):
             if seated_here or not needs_arrival:
-                booking = t.guest_view(item)
+                booking = t.guest_view(item, location=ctx.location)
             elif item.get("status") != reservations.ARRIVED:
                 # Staff confirmed this guest: never someone else's tab instead.
                 raise t.TabError("table_not_seated")

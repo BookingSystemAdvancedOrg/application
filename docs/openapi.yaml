@@ -5593,8 +5593,8 @@ paths:
                 $ref: '#/components/schemas/TableOrderError'
         '409':
           description: table_has_open_order, table_not_found, no_tables, menu_item_unavailable, changed_retry, held_items,
-            tab_closed, reopen_expired, booking_not_found, table_not_seated, guest_moved, guest_has_open_order, table_taken
-            or booking_changed (with `tab` where it helps).
+            tab_closed, reopen_expired, booking_not_found, table_not_seated, guest_moved, guest_has_open_order, table_taken,
+            tab_parked or booking_changed (with `tab` where it helps).
           content:
             application/json:
               schema:
@@ -5879,7 +5879,8 @@ paths:
       summary: Add items to an open tab
       operationId: addTableOrderItems
       description: Items that go now are one round (kind order); held ones wait. Retried on a concurrent change (no
-        expectedVersion).
+        expectedVersion). A parked (Ej betald) tab takes nothing (409 `tab_parked`) until it is moved to a table;
+        sending its held courses is refused the same way.
       security:
       - bearerAuth: []
       x-required-groups:
@@ -6166,8 +6167,9 @@ paths:
       - Bordsbeställningar
       summary: Move the tab to another table (Flytta)
       operationId: moveTableOrder
-      description: The target must be free (409 `table_has_open_order`). Open tickets are relabelled and the stations
-        get a moved slip.
+      description: The target must be free (409 `table_has_open_order`) and no other party may be seated there (409
+        `table_taken`). A parked (Ej betald) tab may move back to a table. Open tickets are relabelled and the
+        stations get a moved slip.
       security:
       - bearerAuth: []
       x-required-groups:
@@ -10327,7 +10329,9 @@ components:
             rule to allow it, within its maxExtensionMinutes and not into a
             window without extension; otherwise 409 `not_extendable`,
             `extension_too_long` or `window_not_extendable` unless
-            overrideRule. 409 `after_closing`, `table_taken`, `already_ended`.
+            overrideRule. 409 `after_closing` (also for an end past midnight),
+            `table_taken`, `already_ended`. Needs the Bokningar area (403
+            `no_access` for staff with Planritning only).
             A walk-in may end after closing, and its quarters may also count
             from its own start (17:35 gives 19:50).
         overrideRule:

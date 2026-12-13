@@ -330,12 +330,12 @@ def test_an_open_order_lives_on_when_the_arrival_is_undone(env):
     status, added = call(env, "POST", f"{tab['tabId']}/items", {"requestId": rid(), "items": [
         {"menuItemId": "ipa", "quantity": 1}]})
     assert status == 200
+    unseat(env, "2" * 32)  # Flytta only onto a table where nobody else sits
     status, moved = call(env, "POST", f"{tab['tabId']}/move", {
         "requestId": rid(), "expectedVersion": added["tab"]["version"], "tableId": "t2"})
     assert status == 200
     status, closed = call(env, "POST", f"{tab['tabId']}/close", {
         "requestId": rid(), "expectedVersion": moved["tab"]["version"]})
-    unseat(env, "2" * 32)
     assert call(env, "POST", f"{tab['tabId']}/reopen", {"requestId": rid()})[0] == 200
     # A second order on a table that has one still answers with that tab.
     assert open_tab(env, table="t2")[1]["error"] == "table_has_open_order"
@@ -545,6 +545,11 @@ def test_move_to_a_free_table_and_not_to_an_occupied_one(env):
     status, body = call(env, "POST", f"{tab['tabId']}/move", {"requestId": rid(), "expectedVersion": tab["version"],
                                                                "tableId": "t2"})
     assert status == 409 and body["error"] == "table_has_open_order" and body["message"].startswith("Bord 2")
+    # Åsa Öberg's party is seated at t3: never onto another party's table.
+    status, body = call(env, "POST", f"{tab['tabId']}/move", {"requestId": rid(), "expectedVersion": tab["version"],
+                                                               "tableId": "t3"})
+    assert status == 409 and body["error"] == "table_taken" and "bord 3" in body["message"]
+    unseat(env, "b" * 32)
     status, body = call(env, "POST", f"{tab['tabId']}/move", {"requestId": rid(), "expectedVersion": tab["version"],
                                                                "tableId": "t3"})
     assert status == 200 and body["tab"]["tableId"] == "t3" and body["round"]["kind"] == "move"

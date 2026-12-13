@@ -298,6 +298,9 @@ def _extend(ctx, item, end_time, override, now):
     location_id, date_str = item["locationId"], item["date"]
     start = availability.minute_of_day(item["startTime"])
     end = availability.minute_of_day(r.validate_time(end_time, "endTime"))
+    if end < start:
+        # Past midnight ("00:15" after 23:00): bookings end by 24:00 on their own day.
+        raise r.InvalidState("after_closing")
     walk_in = item.get("source") == "walk_in"
     # A drop-in starts on any 5 minutes: its quarters may count from its start.
     if end % _EXTEND_STEP and not (walk_in and (end - start) % _EXTEND_STEP == 0):
@@ -532,6 +535,9 @@ def _edit(event, ctx, item, lambda_context=None):
     if "endTime" in data:
         if set(data) != {"endTime"}:
             raise ValueError("endTime is changed on its own")
+        if not ctx.allows("bokningar"):
+            # Förläng changes the booking: Planritning alone does not reach it.
+            raise tenant.TenantError(403, "no_access")
         new_item = _extend(ctx, item, data["endTime"], override, r.now_utc())
         return r.staff_view(new_item or item)
     if not data and waive and isinstance(item.get("cardNeeded"), dict):

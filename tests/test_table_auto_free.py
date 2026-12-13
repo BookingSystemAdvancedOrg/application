@@ -93,3 +93,25 @@ def test_the_list_names_the_next_booking_on_a_table(env):
     assert table["nextStartsAt"] == t.iso(NOW + timedelta(hours=2))
     assert "nextStartsAt" not in next(x for x in listed(env)["tables"] if x["tableId"] == "t1")
     assert guest_at(env, "t3")["endsAt"] == t.iso(NOW + timedelta(minutes=90))
+
+
+def test_a_parked_order_takes_nothing_until_it_is_on_a_table(env):
+    """Ej betald has no table lock: adds and sends are refused, Flytta puts it back."""
+    hold(env, "t3")
+    tab = open_tab(env, "t3")[1]["tab"]
+    env.clock["now"] = AFTER
+    auto.sweep(LOCATION, AFTER)
+    parked = next(x for x in listed(env)["tabs"] if x["tabId"] == tab["tabId"])
+    status, body = call(env, "POST", f"{tab['tabId']}/items",
+                        {"requestId": rid(), "items": [{"menuItemId": "cola", "quantity": 1}]})
+    assert status == 409 and body["error"] == "tab_parked"
+    status, body = call(env, "POST", f"{tab['tabId']}/send", {"requestId": rid(), "courses": ["mains"]})
+    assert status == 409 and body["error"] == "tab_parked"
+    held = next(i for i in parked["items"] if i["state"] == "held")
+    status, body = call(env, "PATCH", tab["tabId"], {"requestId": rid(), "expectedVersion": parked["version"],
+                                                     "items": [{"itemId": held["itemId"], "hold": False}]})
+    assert status == 409 and body["error"] == "tab_parked"
+    after = next(x for x in listed(env)["tabs"] if x["tabId"] == tab["tabId"])
+    assert after["version"] == parked["version"] and len(after["items"]) == len(parked["items"])
+    # The table stays free: nothing re-attaches the parked order to it.
+    assert next(x for x in listed(env)["tables"] if x["tableId"] == "t3")["tabId"] is None

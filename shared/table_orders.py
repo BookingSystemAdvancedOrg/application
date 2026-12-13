@@ -119,12 +119,13 @@ MESSAGES = {
     "booking_changed": "Någon annan ändrade bokningen. Försök igen.",
     "guest_moved": "Gästen sitter vid ett annat bord nu. Välj bord igen.",
     "tab_full": "Beställningen är full. Stäng den och öppna en ny för bordet.",
+    "tab_parked": "Notan är parkerad som Ej betald och har inget bord. Flytta den till ett bord först.",
     "internal": "Booqys fel.",
 }
 STATUS_OF = {"invalid_request": 400, "option_required": 400, "option_invalid": 400, "not_found": 404,
              "table_has_open_order": 409, "table_not_found": 409, "no_tables": 409, "menu_item_unavailable": 409,
              "changed_retry": 409, "held_items": 409, "tab_closed": 409, "reopen_expired": 409,
-             "booking_not_found": 409, "table_not_seated": 409, "guest_moved": 409, "guest_has_open_order": 409, "table_taken": 409, "booking_changed": 409, "tab_full": 413, "internal": 500}
+             "booking_not_found": 409, "table_not_seated": 409, "guest_moved": 409, "guest_has_open_order": 409, "table_taken": 409, "booking_changed": 409, "tab_parked": 409, "tab_full": 413, "internal": 500}
 
 
 class TabError(Exception):

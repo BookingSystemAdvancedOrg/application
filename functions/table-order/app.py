@@ -626,6 +626,13 @@ def _start(event, location_id, ctx, allowed, tab_id, action):
     return data, request_id, now, _known_request(location_id, request_id, action, tab_id)
 
 
+def _not_parked(tab):
+    """A parked (Ej betald) order has left its table and holds no table lock:
+    nothing goes to the kitchen for it until Flytta puts it on a table again."""
+    if tab.get("status") == t.OPEN and tab.get("parkedAt"):
+        raise t.TabError("tab_parked")
+
+
 def _add(event, location_id, ctx, tab_id):
     data, request_id, now, existing = _start(event, location_id, ctx, {"items"}, tab_id, "add")
     if existing:
@@ -640,6 +647,7 @@ def _add(event, location_id, ctx, tab_id):
     actor = _actor(ctx)
 
     def apply(tab):
+        _not_parked(tab)
         round_ = t.add_items(tab, copy.deepcopy(priced), actor, now, ready_courses=ready)
         return round_["round"] if round_ else None
     return _finish(ctx, location_id, _mutate(location_id, ctx, tab_id, request_id, "add", apply, now), now)
@@ -657,6 +665,7 @@ def _send(event, location_id, ctx, tab_id):
     actor = _actor(ctx)
 
     def apply(tab):
+        _not_parked(tab)
         round_ = t.fire(tab, actor, now, courses=courses, item_ids=item_ids)
         return round_["round"] if round_ else _NO_CHANGE
     return _finish(ctx, location_id, _mutate(location_id, ctx, tab_id, request_id, "fire", apply, now), now)
@@ -682,6 +691,8 @@ def _patch(event, location_id, ctx, tab_id):
     def apply(tab):
         if tab["status"] != t.OPEN:
             raise t.TabError("tab_closed")
+        if edits:
+            _not_parked(tab)  # an edit may release a held dish to the kitchen
         t.edit_tab_fields(tab, fields, actor, now)
         send_now = t.edit_held(tab, edits, actor, now)
         t._history(tab, "edit", actor, now, items=len(edits) or None, fields=sorted(fields) or None)
@@ -710,6 +721,16 @@ def _void(event, location_id, ctx, tab_id):
     return _finish(ctx, location_id, outcome, now)
 
 
+def _seated_at(location_id, ctx, table, now):
+    """The reservationId of the party seated (arrived, not left) at the table
+    now, or None. Flytta never puts an order on another party's table."""
+    today = t.local_date(ctx.location, now)
+    match = t.guests_by_table(_guest_bookings(location_id, ctx, now, today), now, ctx.location).get(table["tableId"])
+    if match and not match.get("upcoming") and match.get("status") == reservations.ARRIVED:
+        return match["reservationId"]
+    return None
+
+
 def _move(event, location_id, ctx, tab_id):
     data, request_id, now, existing = _start(event, location_id, ctx, {"expectedVersion", "tableId"}, tab_id,
                                              "move")
@@ -722,7 +743,14 @@ def _move(event, location_id, ctx, tab_id):
     def apply(tab):
         if tab.get("status") == t.OPEN and tab["tableId"] == target["tableId"] and not tab.get("parkedAt"):
             raise t.invalid("the tab is already at that table")
-        return t.move(tab, target, actor, now)["round"]
+        number = t.move(tab, target, actor, now)["round"]
+        seated = _seated_at(location_id, ctx, target, now)
+        if seated and seated != tab.get("reservationId"):
+            # Another order there says more than "guests sit there".
+            raise _open_conflict(location_id, target, now) or t.TabError(
+                "table_taken", message=f"Det sitter gäster vid {t.table_title(target['label']).lower()}. "
+                                       "Välj ett annat bord.")
+        return number
 
     def locks(original, tab):
         if original.get("parkedAt"):

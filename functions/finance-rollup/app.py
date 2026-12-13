@@ -56,6 +56,18 @@ PURPOSE:
          touched. PLATFORM / DAY#<day> gets the
          totals and PLATFORM / JOB#latest the run (warnings included: e.g.
          Cost Explorer not enabled yet).
+      5. AWS invoices (Invoicing API, us-east-1): every run stores the
+         invoices of the current month and the INVOICE_MONTHS_BACK months
+         before it as PLATFORM / AWSINVOICE#<yyyy-mm>#<InvoiceId>: what the
+         whole AWS Organization is billed, in USD and in AWS's own SEK
+         (the tax or payment currency; sek is left out when the invoice
+         has none), with AWS's rate. A credit memo's amounts are stored
+         negative. An invoice AWS no longer lists for its month is deleted,
+         so a reissued one never counts twice. Booqy Console's AWS costs
+         page books these exact amounts. The invoices go to
+         AWS_INVOICE_ACCOUNT_ID; AWS_INVOICE_ROLE_ARN (prod) is a role in
+         that account, assumed per run. Without the account id the step is
+         skipped; a failure is a warning and never stops the rest.
 
     A customer is "active on a day" from its createdAt until the day it was
     offboarded (suspended customers count: the platform still serves them).
@@ -79,14 +91,17 @@ ENV_VARS:
     LAMBDA_LOG_GROUPS (JSON list of log group names), LOG_RETENTION_DAYS
     (their retention, default 30: older days are not queried), COST_DAYS, USAGE_DAYS,
     COST_CLOSE_DAY (default 10), COST_ALLOCATION (JSON {baseline, email, sms}: service lists),
-    ALERT_TOPIC_ARN
+    ALERT_TOPIC_ARN, AWS_INVOICE_ACCOUNT_ID (the account that receives the
+    AWS invoices), AWS_INVOICE_ROLE_ARN (optional role in that account)
 
 AWS RESOURCE ACCESS:
     ce:GetCostAndUsage; logs:StartQuery/StopQuery on the listed log groups
     and logs:GetQueryResults; Query/GetItem on the tenant table (GSI1),
     Query on the location, reservation and order tables; GetItem/Query/
-    PutItem/UpdateItem on the finance table; sns:Publish on the alert
-    topic; lambda:InvokeFunction on itself (continuation). HTTPS to
+    PutItem/UpdateItem/DeleteItem on the finance table; sns:Publish on the alert
+    topic; lambda:InvokeFunction on itself (continuation);
+    invoicing:ListInvoiceSummaries, and sts:AssumeRole on AWS_INVOICE_ROLE_ARN
+    when set (that role: invoicing:ListInvoiceSummaries). HTTPS to
     api.riksbank.se (public, no key) for the USD/SEK rate.
 """
 
@@ -124,6 +139,7 @@ FX_SERIES = "SEKUSDPMI"         # Riksbank: SEK per 1 USD, daily mid rate
 FX_URL = "https://api.riksbank.se/swea/v1/Observations/{series}/{start}/{end}"
 FX_SOURCE = "Riksbank SEKUSDPMI"
 MIGRATION_SK = "MIGRATION#cost-usd"
+INVOICE_MONTHS_BACK = 3         # AWS invoices: the current month and the 3 before
 
 _clients = {}
 
@@ -706,6 +722,181 @@ def process_day(day, tenants, cost_by_service, fx, allocation, warnings, skipped
     return platform
 
 
+# --- AWS invoices (Invoicing API) ------------------------------------------------------------
+
+def invoice_months(today, back=INVOICE_MONTHS_BACK):
+    """(year, month) of the current month and the `back` months before it."""
+    out, year, month = [], today.year, today.month
+    for _ in range(back + 1):
+        out.append((year, month))
+        year, month = (year, month - 1) if month > 1 else (year - 1, 12)
+    return out
+
+
+def invoicing_client():
+    """The Invoicing API client (us-east-1): with AWS_INVOICE_ROLE_ARN the
+    role in the account that receives the invoices (assumed per run, the
+    credentials are short lived), else the function's own role."""
+    role_arn = os.environ.get("AWS_INVOICE_ROLE_ARN") or ""
+    if not role_arn:
+        return _client("invoicing", "us-east-1")
+    creds = _client("sts").assume_role(RoleArn=role_arn, RoleSessionName="finance-rollup")["Credentials"]
+    return boto3.client("invoicing", region_name="us-east-1", aws_access_key_id=creds["AccessKeyId"],
+                        aws_secret_access_key=creds["SecretAccessKey"], aws_session_token=creds["SessionToken"])
+
+
+def _amount(value):
+    """An AWS decimal string as Decimal; None stays None."""
+    return None if value is None or value == "" else Decimal(str(value))
+
+
+def _date_str(value):
+    if value is None or value == "":
+        return None
+    if isinstance(value, datetime):
+        return value.astimezone(timezone.utc).date().isoformat()
+    if isinstance(value, date):
+        return value.isoformat()
+    return str(value)[:10]
+
+
+def _money(block, sign):
+    """{beforeTax, discounts, tax, total} as decimal strings from an
+    InvoiceCurrencyAmount, times `sign` (-1 on a credit memo)."""
+    breakdown = block.get("AmountBreakdown") or {}
+    total = _amount(block.get("TotalAmount"))
+    before = _amount(block.get("TotalAmountBeforeTax"))
+    tax = _amount((breakdown.get("Taxes") or {}).get("TotalAmount"))
+    discounts = _amount((breakdown.get("Discounts") or {}).get("TotalAmount"))
+    if total is None:
+        raise ValueError("no TotalAmount")
+    if tax is None:
+        tax = total - before if before is not None else Decimal(0)
+    if before is None:
+        before = total - tax
+    signed = {k: v * sign for k, v in (("beforeTax", before), ("discounts", discounts or Decimal(0)),
+                                       ("tax", tax), ("total", total))}
+    return {k: str(v.copy_abs() if v == 0 else v) for k, v in signed.items()}     # never "-0"
+
+
+def _sek_block(summary):
+    """The invoice's own SEK amount: the tax currency when it is SEK, else
+    the payment currency when it is SEK, else None (the Console then keeps
+    its estimate)."""
+    for key in ("TaxCurrencyAmount", "PaymentCurrencyAmount"):
+        block = summary.get(key) or {}
+        if block.get("CurrencyCode") == "SEK" and block.get("TotalAmount") not in (None, ""):
+            return block
+    return None
+
+
+def invoice_row(summary, month, pulled_at):
+    """The PLATFORM / AWSINVOICE#<month>#<InvoiceId> row of one invoice
+    summary. A credit memo's amounts are stored negative (AWS may send them
+    positive), so the Console simply sums the rows of a month."""
+    invoice_type = summary.get("InvoiceType") or "INVOICE"
+    base = summary.get("BaseCurrencyAmount") or {}
+    base_total = _amount(base.get("TotalAmount")) or Decimal(0)
+    sek = _sek_block(summary)
+    sek_total = _amount(sek.get("TotalAmount")) if sek else None
+    reference = sek_total if sek_total else base_total
+    sign = -1 if invoice_type == "CREDIT_MEMO" and reference > 0 else 1
+    entity = summary.get("Entity") or {}
+    item = {"PK": "PLATFORM", "SK": f"AWSINVOICE#{month}#{summary['InvoiceId']}", "month": month,
+            "invoiceId": summary["InvoiceId"], "invoiceType": invoice_type,
+            "issuedDate": _date_str(summary.get("IssuedDate")), "dueDate": _date_str(summary.get("DueDate")),
+            "commercialInvoiceId": summary.get("CommercialInvoiceId"),
+            "invoicingEntity": entity.get("InvoicingEntity"), "billingEntity": entity.get("BillingEntity"),
+            "accountId": summary.get("AccountId"), "usd": _money(base, sign),
+            "paymentCurrency": (summary.get("PaymentCurrencyAmount") or {}).get("CurrencyCode"),
+            "pulledAt": pulled_at}
+    if sek:
+        item["sek"] = _money(sek, sign)
+        rate = (sek.get("CurrencyExchangeDetails") or {}).get("Rate")
+        if rate not in (None, ""):
+            item["sekRate"] = str(rate)
+        taxes = (((sek.get("AmountBreakdown") or {}).get("Taxes") or {}).get("Breakdown") or [])
+        rates = {str(t.get("Rate")) for t in taxes if t.get("Rate") not in (None, "")}
+        if len(rates) == 1:
+            item["vatRate"] = rates.pop()
+    return {k: v for k, v in item.items() if v is not None}
+
+
+def _list_invoices(client, account_id, year, month):
+    out, token = [], None
+    while True:
+        kwargs = {"Selector": {"ResourceType": "ACCOUNT_ID", "Value": account_id},
+                  "Filter": {"BillingPeriod": {"Month": month, "Year": year}}}
+        if token:
+            kwargs["NextToken"] = token
+        page = client.list_invoice_summaries(**kwargs)
+        out.extend(page.get("InvoiceSummaries") or [])
+        token = page.get("NextToken")
+        if not token:
+            return out
+
+
+def _stored_invoice_keys(month):
+    table = dynamo.table(os.environ["FINANCE_TABLE_NAME"])
+    keys, start = [], None
+    while True:
+        kwargs = {"KeyConditionExpression": Key("PK").eq("PLATFORM") & Key("SK").begins_with(f"AWSINVOICE#{month}#"),
+                  "ProjectionExpression": "PK, SK"}
+        if start:
+            kwargs["ExclusiveStartKey"] = start
+        page = table.query(**kwargs)
+        keys.extend(i["SK"] for i in page.get("Items", []))
+        start = page.get("LastEvaluatedKey")
+        if not start:
+            return keys
+
+
+def pull_invoices(today, warnings):
+    """Writes the AWS invoices of the current month and the INVOICE_MONTHS_BACK
+    months before it (an invoice arrives around the 2nd of the next month
+    and can be corrected) and deletes the rows of an invoice AWS no longer
+    lists for its month, so a reissued invoice never counts twice. Skipped
+    without AWS_INVOICE_ACCOUNT_ID. Returns the number of invoices stored."""
+    account_id = os.environ.get("AWS_INVOICE_ACCOUNT_ID") or ""
+    if not account_id:
+        return 0
+    try:
+        client = invoicing_client()
+    except (BotoCoreError, ClientError) as exc:
+        warnings.append(f"AWS invoices: could not reach the Invoicing API: {exc}")
+        return 0
+    table = dynamo.table(os.environ["FINANCE_TABLE_NAME"])
+    pulled_at, stored = _iso(now_utc()), 0
+    for year, month in invoice_months(today):
+        key = f"{year:04d}-{month:02d}"
+        try:
+            summaries = _list_invoices(client, account_id, year, month)
+        except (BotoCoreError, ClientError) as exc:
+            warnings.append(f"AWS invoices for {key}: {exc}")
+            continue
+        seen = set()
+        for summary in summaries:
+            invoice_id = summary.get("InvoiceId")
+            if not invoice_id or summary.get("InvoiceType") == "PAYMENT_RECEIPT":   # a receipt is no charge
+                continue
+            seen.add(f"AWSINVOICE#{key}#{invoice_id}")
+            try:
+                table.put_item(Item=invoice_row(summary, key, pulled_at))
+                stored += 1
+            except (ArithmeticError, KeyError, TypeError, ValueError, AttributeError) as exc:
+                # keep what an earlier run stored for it
+                warnings.append(f"AWS invoice {invoice_id} ({key}) could not be read: {exc}")
+            except (BotoCoreError, ClientError) as exc:
+                warnings.append(f"AWS invoice {invoice_id} ({key}) could not be stored: {exc}")
+        try:
+            for sk in _stored_invoice_keys(key):
+                if sk not in seen:
+                    table.delete_item(Key={"PK": "PLATFORM", "SK": sk})
+        except (BotoCoreError, ClientError) as exc:
+            warnings.append(f"AWS invoices for {key}: could not remove stale rows: {exc}")
+    return stored
+
+
 # --- one-time migration to USD ------------------------------------------------------------
 
 def migration_done():
@@ -782,6 +973,13 @@ def handler(event, context):
             if store_cost(day, cost[day], rates.get(day)):
                 changed.add(day)
 
+    invoices = 0
+    try:
+        invoices = pull_invoices(started.date(), warnings)
+    except Exception as exc:  # noqa: BLE001 - the invoices never stop the rollup
+        warnings.append(f"AWS invoices: {exc}")
+        logger.exception("finance-rollup could not store the AWS invoices")
+
     tenants = list_tenants()
     plans = list_plans()
     days = sorted(set(usage_days) | (changed if not event.get("from") else set()))
@@ -822,7 +1020,7 @@ def handler(event, context):
         mark_migrated(event.get("from") or done[0], done[-1])
     write_job(started, days, warnings, done)
     summary = {"days": done, "warnings": warnings, "round": round_no, "handedOver": handed_over,
-               "migration": migration}
+               "migration": migration, "invoices": invoices}
     logger.info(json.dumps(summary, default=str))
     if warnings and not handed_over:
         _notify(f"[{os.environ.get('ENVIRONMENT', 'dev')}] finance-rollup: {len(warnings)} warning(s)",

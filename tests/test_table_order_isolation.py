@@ -2,18 +2,21 @@
 Statistik, finance-rollup, guest CRM, marketing, notification and
 data-retention cannot see them (docs/TABLE_ORDERS.md). Only the table-order
 function and shared/table_orders.py (plus the ticket facade
-shared/tab_tickets.py) may read TABLE_ORDER_TABLE_NAME."""
+shared/tab_tickets.py) may read TABLE_ORDER_TABLE_NAME; reservation-reminders
+only to free tables whose stay is over (shared/table_auto_free.py, through
+shared/table_orders.py)."""
 
 from pathlib import Path
 
 ROOT = Path(__file__).parents[1]
 ALLOWED_SHARED = {"table_orders.py", "tab_tickets.py"}
+ALLOWED_FUNCTIONS = {"table-order", "reservation-reminders"}
 
 
 def test_only_the_table_order_function_and_its_modules_read_the_table():
     readers = []
     for path in sorted((ROOT / "functions").rglob("*.py")):
-        if path.relative_to(ROOT / "functions").parts[0] == "table-order":
+        if path.relative_to(ROOT / "functions").parts[0] in ALLOWED_FUNCTIONS:
             continue
         if "TABLE_ORDER_TABLE_NAME" in path.read_text(encoding="utf-8"):
             readers.append(str(path.relative_to(ROOT)))

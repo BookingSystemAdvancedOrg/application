@@ -9244,6 +9244,11 @@ components:
           format: date-time
         openedByName:
           type: string
+        parkedAt:
+          type: string
+          format: date-time
+          description: 'Set when the stay ended with something left to pay: the order left its table (the table is
+            free) and stays open in the list until staff close it (Stäng) or move it to a table.'
         closedAt:
           type: string
           format: date-time
@@ -9296,6 +9301,11 @@ components:
         tabId:
           type: string
           nullable: true
+        nextStartsAt:
+          type: string
+          format: date-time
+          description: Start (UTC) of the next reserved or pending booking on the table after its guest; absent when
+            none today. Staff may extend the stay only up to it.
         guest:
           type: object
           nullable: true

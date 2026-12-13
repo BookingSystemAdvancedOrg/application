@@ -24,6 +24,12 @@ PURPOSE:
     webhook is late is confirmed instead: Stripe is asked first when
     STRIPE_SECRET_ARN is set.
 
+    Also frees tables whose stay is over (shared/table_auto_free.py): an
+    arrived booking past its end (booking length plus extensions) is marked
+    as left, an open order with nothing to pay is closed as Stäng closes
+    it, one with something to pay is parked off the table and stays open
+    until staff settle it.
+
     Scale: locations are worked through in parallel (WORKERS threads), and
     the run stops taking new locations when the Lambda is close to its
     deadline - the next run (15 min) carries on, and since every write is
@@ -40,14 +46,17 @@ PURPOSE:
 ENV_VARS:
     ENVIRONMENT, TENANT_TABLE_NAME, LOCATION_TABLE_NAME, LOCATION_ID_INDEX_NAME,
     RESERVATION_TABLE_NAME, SLOT_OCCUPANCY_TABLE_NAME,
-    STRIPE_SECRET_ARN, STRIPE_API_VERSION (optional: the card check before expiring)
+    STRIPE_SECRET_ARN, STRIPE_API_VERSION (optional: the card check before expiring),
+    TABLE_ORDER_TABLE_NAME (optional: without it tables are not freed)
 
 AWS RESOURCE ACCESS:
     Scan on the location table (list locations), GetItem on the tenant
     table (tenant-context policy), Query/GetItem/UpdateItem/DeleteItem on
     the reservation table, BatchGetItem/UpdateItem/DeleteItem on the slot
     occupancy table (releasing expired holds); with STRIPE_SECRET_ARN,
-    secretsmanager:GetSecretValue on that secret (Stripe, read only).
+    secretsmanager:GetSecretValue on that secret (Stripe, read only);
+    Query/GetItem/BatchGetItem/PutItem/UpdateItem/DeleteItem on the
+    table-order table (open orders, their table locks, the change counter).
 """
 
 import json
@@ -61,7 +70,7 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 from boto3.dynamodb.conditions import Attr, Key
 from botocore.exceptions import ClientError
 
-from shared import dynamo, guarantee, tenant
+from shared import dynamo, guarantee, table_auto_free, tenant
 from shared import reservations as r
 from shared import stripe_client as stripe
 
@@ -233,6 +242,12 @@ def _one_location(location, tenants, now):
     except ClientError:
         failed = True
         logger.exception("expiry failed for location %s", location_id)
+    if os.environ.get("TABLE_ORDER_TABLE_NAME"):
+        try:
+            table_auto_free.sweep(location, now)
+        except ClientError:
+            failed = True
+            logger.exception("auto-free failed for location %s", location_id)
     try:
         hours = tenants.hours(tenant_id)
     except ClientError:

@@ -73,6 +73,9 @@ MAX_COVERS = 50
 REOPEN_MINUTES = 15
 CLOSED_TTL_DAYS = 14
 OPEN_TTL_HOURS = 48
+# An order with something to pay, freed from its table when the stay ended
+# (shared/table_auto_free.py), stays open this long for staff to settle.
+PARKED_TTL_DAYS = 14
 REQUEST_TTL_HOURS = 24
 CLOSED_TODAY_HOURS = 12
 CLOSED_TODAY_MAX = 30
@@ -559,7 +562,8 @@ def _touch(tab, now):
     tab["updatedAt"] = iso(now)
     tab["referenceTotal"] = reference_total(tab["items"])
     if tab.get("status") == OPEN:
-        tab["ttl"] = epoch(now + timedelta(hours=OPEN_TTL_HOURS))
+        tab["ttl"] = epoch(now + (timedelta(days=PARKED_TTL_DAYS) if tab.get("parkedAt")
+                                  else timedelta(hours=OPEN_TTL_HOURS)))
 
 
 def _new_round(tab, kind, actor, now, *, courses=(), item_ids=(), **extra):
@@ -733,6 +737,8 @@ def move(tab, table, actor, now):
                         fromLabel=old["label"], toLabel=table["label"])
     tab["tableId"] = table["tableId"]
     tab["tableLabel"] = table["label"]
+    # A parked order is back at a table.
+    tab.pop("parkedAt", None)
     if table.get("floorName"):
         tab["floorName"] = table["floorName"]
     else:
@@ -754,6 +760,7 @@ def close(tab, actor, now, *, drop_held=False):
         raise TabError("held_items", tab=tab_view(tab))
     for item in held:
         _void_item(item, VOID_CLOSED, actor, now)
+    tab.pop("parkedAt", None)
     tab.update({"status": CLOSED, "closedAt": iso(now), "closedBy": actor["sub"], "closedByName": actor["name"],
                 "closeReason": CLOSE_PAID_ELSEWHERE})
     _history(tab, "close", actor, now, dropped=len(held) or None)
@@ -894,6 +901,26 @@ def release_orphan_lock(location_id, lock):
             return False
         raise
     return True
+
+
+def parked_key(location_id, tab_id):
+    return {"PK": pk(location_id), "SK": f"PARKED#{tab_id}"}
+
+
+def parked_put_op(location_id, tab):
+    """The marker that lists a parked order (no table lock) with the open ones."""
+    return put_op({**parked_key(location_id, tab["tabId"]), "tabId": tab["tabId"], "date": tab["openedDate"],
+                   "ttl": int(tab["ttl"])})
+
+
+def parked_delete_op(location_id, tab_id):
+    return delete_op(parked_key(location_id, tab_id))
+
+
+def parked_tabs(location_id):
+    """Open orders freed from their tables, still to be settled."""
+    rows = {row["tabId"]: row for row in _query(location_id, None, prefix="PARKED#") if row.get("tabId")}
+    return [x for x in load_by_locks(location_id, rows) if x.get("parkedAt")] if rows else []
 
 
 def lock_delete_op(location_id, table_id, tab_id):
@@ -1135,6 +1162,29 @@ def guests_by_table(reservations, now, location=None):
     return out
 
 
-def table_states(tables, locks, guests):
-    return [{**t, "tabId": (locks.get(t["tableId"]) or {}).get("tabId"), "guest": guests.get(t["tableId"])}
+def next_bookings(reservations, guests, now, location=None):
+    """{tableId: UTC start} of the next reserved or pending booking on each
+    table after its guest's (not yet ended): how far a stay may be extended."""
+    out = {}
+    for res in reservations:
+        if res.get("status") not in ("reserved", "pending") or not res.get("reservationId"):
+            continue
+        window = _window(res, location)
+        if not window or window[1] <= now:
+            continue
+        for table_id in res.get("tableIds") or []:
+            guest = guests.get(table_id)
+            if guest and (guest.get("reservationId") == res["reservationId"] or guest.get("upcoming")):
+                continue
+            if guest and guest.get("startsAt") and window[0] < parse_iso(guest["startsAt"]):
+                continue
+            if table_id not in out or window[0] < out[table_id]:
+                out[table_id] = window[0]
+    return {k: iso(v) for k, v in out.items()}
+
+
+def table_states(tables, locks, guests, following=None):
+    following = following or {}
+    return [{**t, "tabId": (locks.get(t["tableId"]) or {}).get("tabId"), "guest": guests.get(t["tableId"]),
+             **({"nextStartsAt": following[t["tableId"]]} if t["tableId"] in following else {})}
             for t in tables]

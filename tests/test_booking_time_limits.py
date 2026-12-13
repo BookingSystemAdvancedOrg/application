@@ -7,9 +7,13 @@ table). Same moto setup as test_reservations."""
 from error_body import err
 from decimal import Decimal
 
+import boto3
 from boto3.dynamodb.conditions import Key
 
-from test_reservations import (DAY, LOC_A, OCCUPANCY_TABLE, OWNER_A, body_of, edit, env,  # noqa: F401
+from shared import tenant
+from tenant_support import REGION, TENANT_A, TENANT_TABLE
+
+from test_reservations import (DAY, LOC_A, OCCUPANCY_TABLE, OWNER_A, STAFF_A, body_of, edit, env,  # noqa: F401
                                event, free_tables_at, guest_booking, set_location, set_status,
                                staff_booking, staff_list)
 from test_table_holds import book_held, hold
@@ -223,3 +227,29 @@ def test_extension_after_ttl_removed_the_old_slot_row(env):
     response = extend(env, rid, "20:00")
     assert response["statusCode"] == 200, response
     assert rows(env) == [f"SLOT#{DAY}#18:00-20:00#table-b"]
+
+
+def _staff_areas(areas):
+    table = boto3.resource("dynamodb", region_name=REGION).Table(TENANT_TABLE)
+    row = table.get_item(Key={"PK": f"TENANT#{TENANT_A}", "SK": "PROFILE"})["Item"]
+    row["staffAccess"] = {"defaults": list(areas), "users": {}, "version": 1}
+    table.put_item(Item=row)
+    tenant.reset_caches()
+
+
+def test_extend_needs_bokningar_access(env):
+    """Förläng changes the booking: staff with Planritning alone may not."""
+    with_rules(env)
+    rid = booked(env)["reservationId"]
+    _staff_areas(["layout"])
+    response = edit(env, rid, {"endTime": "20:00"}, who=STAFF_A)
+    assert response["statusCode"] == 403 and body_of(response)["error"] == "no_access"
+    assert stored(env, rid)["endTime"] == "19:30"
+    _staff_areas(["bokningar"])
+    assert edit(env, rid, {"endTime": "20:00"}, who=STAFF_A)["statusCode"] == 200
+
+
+def test_an_end_past_midnight_is_after_closing(env):
+    with_rules(env)
+    rid = booked(env)["reservationId"]  # 18:00-19:30
+    assert body_of(extend(env, rid, "00:15", overrideRule=True)) == err("after_closing")

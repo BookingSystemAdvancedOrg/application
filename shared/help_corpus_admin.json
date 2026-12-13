@@ -1342,7 +1342,7 @@
    "answer": "En rätt som redan har skickats men inte ska lagas makulerar du. Köket får en bong med MAKULERAD och summan att slå in blir lägre.",
    "steps": [
     "Öppna Beställningar och fliken Bord.",
-    "Tryck på bordets kort och sedan Makulera.",
+    "Tryck på bordets kort, sedan Mer och Makulera.",
     "Välj rätten och hur många, välj varför och tryck Makulera."
    ],
    "actions": [
@@ -1373,7 +1373,7 @@
    "answer": "Byter gästerna bord flyttar du beställningen. Köket och baren får det nya bordet på sina bongar.",
    "steps": [
     "Öppna Beställningar och fliken Bord.",
-    "Tryck på bordets kort och sedan Flytta.",
+    "Tryck på bordets kort, sedan Mer och Flytta.",
     "Välj ett ledigt bord och tryck Flytta till bord."
    ],
    "actions": [
@@ -1403,12 +1403,13 @@
     "betala",
     "kassan",
     "att slå in",
-    "avsluta bord"
+    "avsluta bord",
+    "betald"
    ],
    "answer": "Booqy tar inte betalt för bordsbeställningar. Gästen betalar i er egen kassa. Under Att slå in står det du ska slå in där. När gästen har betalat stänger du bordet i Booqy.",
    "steps": [
     "Öppna Beställningar och fliken Bord.",
-    "Tryck Stäng på bordets kort.",
+    "Tryck Betald på bordets kort. Är inte all mat beställd än finns Stäng under Mer.",
     "Slå in raderna under Att slå in i er kassa.",
     "Tryck Betald i kassan, stäng. Gästen försvinner från bordet och tiden går att boka igen. Ångra går i 15 minuter."
    ],
@@ -2378,10 +2379,10 @@
     "återbetala presentkort",
     "sök presentkort"
    ],
-   "answer": "Ett sålt presentkort hittar ägaren med de fyra sista tecknen i koden.",
+   "answer": "Ett sålt presentkort hittar ägaren med de fyra sista tecknen i koden, mottagarens namn eller köparens eller mottagarens e-post.",
    "steps": [
     "Öppna Presentkort.",
-    "Sök på de fyra sista tecknen och tryck på kortet.",
+    "Sök på kod, namn eller e-post och tryck på kortet.",
     "Tryck Förläng, Skicka ny kod eller Återbetala."
    ],
    "actions": [
@@ -4283,6 +4284,19 @@
    "audience": "owner"
   },
   {
+   "id": "settings:booqy",
+   "kind": "page",
+   "route": "/installningar",
+   "hash": "booqy",
+   "title": "Booqy-åtkomst",
+   "where": "Inställningar, Personal, Booqy-åtkomst",
+   "text": "Booqy-åtkomst finns under Inställningar, Personal. Vem hos Booqy som har tillgång, öppna pass och vad som gjorts.",
+   "highlight": [
+    "help:settings-tab:booqy"
+   ],
+   "audience": "owner"
+  },
+  {
    "id": "settings:utseende",
    "kind": "page",
    "route": "/installningar",
@@ -5834,6 +5848,32 @@
    "feature": "reservations"
   },
   {
+   "id": "features-installningar-BooqyAccessCard:har-atkomst:heading",
+   "kind": "element",
+   "route": "/installningar",
+   "hash": "booqy",
+   "title": "Har åtkomst",
+   "where": "Inställningar, Personal, Booqy-åtkomst",
+   "text": "",
+   "highlight": [
+    "text:Har åtkomst"
+   ],
+   "audience": "owner"
+  },
+  {
+   "id": "features-installningar-BooqyAccessCard:oppna-pass:heading",
+   "kind": "element",
+   "route": "/installningar",
+   "hash": "booqy",
+   "title": "Öppna pass",
+   "where": "Inställningar, Personal, Booqy-åtkomst",
+   "text": "",
+   "highlight": [
+    "text:Öppna pass"
+   ],
+   "audience": "owner"
+  },
+  {
    "id": "features-installningar-CancellationPolicyCard:kort-kravs-fran-antal-personer:field",
    "kind": "element",
    "route": "/installningar",
@@ -6346,6 +6386,19 @@
    "text": "",
    "highlight": [
     "text:Datum"
+   ],
+   "audience": "owner"
+  },
+  {
+   "id": "features-installningar-SpecialDaysCard:till-och-med-valfritt:field",
+   "kind": "element",
+   "route": "/installningar",
+   "hash": "dagar",
+   "title": "Till och med (valfritt)",
+   "where": "Inställningar, Restaurangen, Öppettider och avvikande dagar",
+   "text": "",
+   "highlight": [
+    "text:Till och med (valfritt)"
    ],
    "audience": "owner"
   },
@@ -7062,7 +7115,7 @@
    "route": "/marknadsforing",
    "title": "Från (valfritt)",
    "where": "/marknadsforing",
-   "text": "Stänger gästen kortet, eller tar erbjudandet, visas det inte igen under besöket. Ett nytt besök (ny flik) visar det igen, eftersom webbplatsen inte sparar något mellan besöken och därför inte behöver någon cookieruta. En person kan bara få en kod, och koden gäller bara med den e-postadressen.",
+   "text": "",
    "highlight": [
     "text:Från (valfritt)"
    ],

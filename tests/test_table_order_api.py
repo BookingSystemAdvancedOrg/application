@@ -481,6 +481,30 @@ def test_add_fire_and_ticket_states(env):
     assert body["round"]["courses"] == ["desserts"] and [c[0] for c in env.fake.calls] == ["round"] * 4
 
 
+def test_a_dessert_ordered_after_the_mains_goes_to_the_kitchen(env):
+    """The owner's case: mains printed and served (a printer kitchen marks
+    nothing), then the guest orders dessert: it prints at once, no Vänta."""
+    status, body = open_tab(env, items=[{"menuItemId": "cod", "quantity": 2}])
+    tab_id = body["tab"]["tabId"]
+    env.fake.states[tab_id] = {1: [{"stationId": "kok", "stationName": "Kök", "status": "sent"}]}
+    status, body = call(env, "POST", f"{tab_id}/items", {"requestId": rid(), "items": [
+        {"menuItemId": "brulee", "quantity": 2}]})
+    assert status == 200 and body["round"]["courses"] == ["desserts"]
+    assert [i["state"] for i in body["tab"]["items"] if i["name"] == "Crème brûlée"] == ["sent"]
+    assert env.fake.calls[-1][2] == body["round"]["round"]
+    # Still cooking on the kitchen screen: the dessert waits, and Skicka efterrätt prints it.
+    env.fake.states[tab_id] = {1: [{"stationId": "kok", "stationName": "Kök", "status": "preparing"}]}
+    status, body = call(env, "POST", f"{tab_id}/items", {"requestId": rid(), "items": [
+        {"menuItemId": "brulee", "quantity": 1}]})
+    assert status == 200 and body["round"] is None
+    held = [i for i in body["tab"]["items"] if i["state"] == "held"]
+    assert [i["name"] for i in held] == ["Crème brûlée"]
+    status, body = call(env, "POST", f"{tab_id}/send", {"requestId": rid(), "courses": ["desserts"]})
+    assert status == 200 and body["round"]["kind"] == "fire" and body["round"]["courses"] == ["desserts"]
+    assert body["round"]["stations"][0]["stationName"] == "Kök"
+    assert env.fake.calls[-1] == ("round", tab_id, body["round"]["round"], [held[0]["itemId"]])
+
+
 def test_add_retries_when_another_waiter_wrote_in_between(env, monkeypatch):
     status, body = open_tab(env)
     tab_id = body["tab"]["tabId"]

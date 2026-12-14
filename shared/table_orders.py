@@ -439,16 +439,19 @@ def categories_with_course(row):
 
 # --- pacing defaults (the client uses the same rule, admin courses.ts) ------------------
 
-def default_hold(course, send_courses, tab_items=(), ready_courses=()):
+def default_hold(course, send_courses, tab_items=(), ready_courses=(), cooking_courses=()):
     """Whether a course waits ("Vänta") by default. Drinks, starters and
     other go now; mains wait while starters are in this send or on the tab
-    and not ready; desserts wait while the tab (or this send) has starters
-    or mains."""
+    and not ready; desserts wait while this send has starters or mains, or
+    the tab has some held or cooking (Tillagas on the kitchen screen). A
+    dessert ordered later, after the mains went out, goes now: a printed
+    ticket nobody marks says nothing about the plate."""
     on_tab = {i.get("course") for i in tab_items if i.get("state") in (HELD, SENT)}
     if course == MAINS:
         return STARTERS in send_courses or (STARTERS in on_tab and STARTERS not in ready_courses)
     if course == DESSERTS:
-        return bool({STARTERS, MAINS} & (set(send_courses) | on_tab))
+        held = {i.get("course") for i in tab_items if i.get("state") == HELD}
+        return bool({STARTERS, MAINS} & (set(send_courses) | held | set(cooking_courses)))
     return False
 
 
@@ -601,7 +604,7 @@ def new_tab(*, tab_id, tenant_id, location_id, table, actor, now, opened_date, c
     return tab
 
 
-def add_items(tab, priced, actor, now, *, ready_courses=()):
+def add_items(tab, priced, actor, now, *, ready_courses=(), cooking_courses=()):
     """Adds priced lines; lines without an explicit hold follow
     default_hold. Items that go now are one round (kind order). Returns the
     round or None (everything held)."""
@@ -615,7 +618,7 @@ def add_items(tab, priced, actor, now, *, ready_courses=()):
     for line in priced:
         hold = line.get("hold")
         if hold is None:
-            hold = default_hold(line["course"], send_courses, existing, ready_courses)
+            hold = default_hold(line["course"], send_courses, existing, ready_courses, cooking_courses)
         item = {k: v for k, v in line.items() if k != "hold"}
         item.update({"itemId": new_item_id(), "state": HELD if hold else SENT, "addedAt": iso(now),
                      "addedBy": actor["sub"], "addedByName": actor["name"]})

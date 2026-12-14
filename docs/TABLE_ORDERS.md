@@ -42,8 +42,10 @@ override it per item.
 
 Pacing defaults (server `default_hold`, admin `courses.ts`): drinks, starters
 and other go now; mains wait while starters are in the same send or on the
-tab and not ready on the kitchen display; desserts wait while the tab has
-starters or mains. A request item may set `hold` explicitly.
+tab and not ready on the kitchen display; desserts wait while the same send
+has starters or mains, or the tab has some held or cooking (Tillagas on the
+kitchen display). A dessert ordered later goes now: a printed ticket nobody
+marks says nothing about the plate. A request item may set `hold` explicitly.
 
 Rounds (`order`, `fire`, `void`, `move`) each make tickets with source id
 `<tabId>r<round>`. `dispatched` turns true once the tickets are stored.

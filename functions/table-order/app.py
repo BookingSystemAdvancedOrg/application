@@ -131,6 +131,16 @@ def _ready_courses(tab, states):
     return ready
 
 
+def _cooking_courses(tab, states):
+    """Courses with a ticket the kitchen screen shows as Tillagas."""
+    out = set()
+    for round_ in tab.get("rounds") or []:
+        if round_.get("kind") in (t.ORDER, t.FIRE) and any(
+                x.get("status") == "preparing" for x in states.get(int(round_["round"])) or []):
+            out.update(round_.get("courses") or [])
+    return out
+
+
 def _resolver(location_id):
     tt = _tickets()
     if tt is None:
@@ -641,14 +651,16 @@ def _add(event, location_id, ctx, tab_id):
     tab = t.load(location_id, tab_id)
     if tab["status"] != t.OPEN:
         raise t.TabError("tab_closed", tab=t.tab_view(tab))
-    ready = _ready_courses(tab, _ticket_states(location_id, tab_id))
+    states = _ticket_states(location_id, tab_id)
+    ready = _ready_courses(tab, states)
+    cooking = _cooking_courses(tab, states)
     priced = t.price_items(location_id, wanted, now, timezone_name=ctx.location.get("timezone"),
                            resolve=_resolver(location_id))
     actor = _actor(ctx)
 
     def apply(tab):
         _not_parked(tab)
-        round_ = t.add_items(tab, copy.deepcopy(priced), actor, now, ready_courses=ready)
+        round_ = t.add_items(tab, copy.deepcopy(priced), actor, now, ready_courses=ready, cooking_courses=cooking)
         return round_["round"] if round_ else None
     return _finish(ctx, location_id, _mutate(location_id, ctx, tab_id, request_id, "add", apply, now), now)
 

@@ -104,7 +104,11 @@ def test_default_hold_rules():
     assert t.default_hold("mains", {"mains"}, [{"course": "starters", "state": "sent"}]) is True
     assert t.default_hold("mains", {"mains"}, [{"course": "starters", "state": "sent"}], {"starters"}) is False
     assert t.default_hold("desserts", {"desserts"}) is False
-    assert t.default_hold("desserts", {"desserts"}, [{"course": "mains", "state": "sent"}]) is True
+    # A dessert ordered later goes now; it waits while mains are held, cooking or in the same send.
+    assert t.default_hold("desserts", {"desserts"}, [{"course": "mains", "state": "sent"}]) is False
+    assert t.default_hold("desserts", {"desserts"}, [{"course": "mains", "state": "held"}]) is True
+    assert t.default_hold("desserts", {"desserts"}, [{"course": "mains", "state": "sent"}], (), {"mains"}) is True
+    assert t.default_hold("desserts", {"mains", "desserts"}) is True
     assert t.default_hold("desserts", {"desserts"}, [{"course": "mains", "state": "void"}]) is False
     assert t.default_hold("other", {"starters", "mains"}) is False
 

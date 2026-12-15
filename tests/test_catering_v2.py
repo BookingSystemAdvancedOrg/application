@@ -570,6 +570,38 @@ def test_lifecycle_customer_first_timers_and_reminders(cf):
     assert cf.m["lifecycle"].handler(remind, None) == {"result": "moved_on"}
 
 
+def _remind_all(cf, rid):
+    return [cf.m["lifecycle"].handler({"action": "remind", "kind": k, "locationId": LOC_A, "requestId": rid}, None)
+            for k in ("sign", "countersign", "countersign_last", "owner", "day")]
+
+
+def test_a_declined_offer_stops_every_reminder_and_timer(cf):
+    """The restaurant declines an offer the guest has not signed: no due-date reminder or expiry is left."""
+    rid, token = locked(cf)
+    sent = c.load(LOC_A, rid)
+    _lifecycle(cf, sent, {**sent, "status": "requested", "sentToCustomerAt": None, "currentOfferVersion": 0})
+    body_of(staff(cf, "POST", "/decline", body={"reason": "Fullt"}, request_id=rid))
+    declined = c.load(LOC_A, rid)
+    _lifecycle(cf, declined, sent)
+    deleted = {x[1]["Name"] for x in cf.sched.calls if x[0] == "delete"}
+    assert {f"sign-reminder-{rid}", f"offer-expiry-{rid}"} <= deleted
+    assert _remind_all(cf, rid) == [{"result": "moved_on"}] * 5
+
+
+def test_a_declined_offer_the_guest_signed_stops_the_countersign_reminders(cf):
+    rid, token = locked(cf)
+    sent = c.load(LOC_A, rid)
+    customer_signs(cf, rid, token)
+    signed_by_customer = c.load(LOC_A, rid)
+    _lifecycle(cf, signed_by_customer, sent)
+    body_of(staff(cf, "POST", "/decline", body={"reason": "Fullt"}, request_id=rid))
+    declined = c.load(LOC_A, rid)
+    _lifecycle(cf, declined, signed_by_customer)
+    deleted = {x[1]["Name"] for x in cf.sched.calls if x[0] == "delete"}
+    assert {f"countersign-reminder-{rid}", f"countersign-lastday-{rid}", f"offer-expiry-{rid}"} <= deleted
+    assert _remind_all(cf, rid) == [{"result": "moved_on"}] * 5
+
+
 def test_expiry_from_customer_signed_is_a_countersign_expiry(cf):
     rid, token = locked(cf)
     customer_signs(cf, rid, token)

@@ -159,20 +159,26 @@ def _grant_welcome_offer(table, tenant_id, sid, order):
     """The grant in the consent log for a sign-up confirmed by using its code,
     as the email-link confirmation writes it (marketing-public). Without it
     marketing-send skips the guest while the lists count them. A failure fails
-    the stream record so it is retried up to 3 times, then dropped (no DLQ); the
-    grant is idempotent, and it runs on every delivery for a subscriber confirmed
-    via the code, so a redelivery recovers a lost grant."""
+    the stream record so it is retried up to 3 times, then dropped (no DLQ). It
+    runs on every delivery for a subscriber confirmed via the code, so a
+    redelivery recovers a lost grant; a grant this order already wrote is not
+    written again (the log is append only)."""
     name = consent.table_name()
     if not name:
         return
     row = table.get_item(Key=m.sub_key(tenant_id, sid)).get("Item") or {}
     if not row.get("email") or row.get("status") != "subscribed" or row.get("confirmedVia") != "code_used":
         return
+    log, ref = dynamo.table(name), order.get("orderId")
+    subject = consent.subject(tenant_id, consent.EMAIL, row["email"])
+    if any(r.get("action") == consent.GRANT and r.get("source") == "welcome_offer" and r.get("ref") == ref
+           for r in consent.history(log, tenant_id, subject)):
+        return
     version = row.get("consentVersion")
-    consent.grant(dynamo.table(name), tenant_id=tenant_id, restaurant=row.get("restaurantName"),
+    consent.grant(log, tenant_id=tenant_id, restaurant=row.get("restaurantName"),
                   version=version if version in consent.TEXTS else "welcome_offer_v1",
                   channels=[consent.EMAIL], email=row["email"], location_id=order.get("locationId"),
-                  source="welcome_offer", ref=order.get("orderId"))
+                  source="welcome_offer", ref=ref)
 
 
 # --- SES events -------------------------------------------------------------------------

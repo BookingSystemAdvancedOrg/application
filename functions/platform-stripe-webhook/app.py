@@ -205,7 +205,7 @@ def _publish_alert(topic, tenant_id, invoice, name, slug, headline):
     number = invoice.get("number") or invoice.get("id")
     due = billing.due_date_of(invoice)
     # A card invoice has no due date of its own: due when it was finalized.
-    due_ts = invoice.get("due_date") or (invoice.get("status_transitions") or {}).get("finalized_at") if due else None
+    due_ts = (invoice.get("due_date") or (invoice.get("status_transitions") or {}).get("finalized_at")) if due else None
     late = max(0, (time.time() - due_ts) // 86400) if isinstance(due_ts, (int, float)) else 0
     base = (os.environ.get("PLATFORM_ADMIN_APP_URL") or "").rstrip("/")
     intent = invoice.get("payment_intent")

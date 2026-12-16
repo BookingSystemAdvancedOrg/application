@@ -76,7 +76,7 @@ logger = logging.getLogger()
 logger.setLevel(logging.INFO)
 
 _SECRET_CACHE_SECONDS = 300
-_GIFT_CARD_TYPES = ("payment_intent.succeeded", "payment_intent.payment_failed", "charge.refunded",
+_FEATURE_EVENT_TYPES = ("payment_intent.succeeded", "payment_intent.payment_failed", "charge.refunded",
                     "charge.dispute.closed")
 # metadata.kind -> the stripe.event target that owns those payments (CONTRACTS.md 9.2)
 _FEATURE_KINDS = {"giftcard": "gift-cards", "ticket": "events-tickets"}
@@ -243,7 +243,7 @@ def handler(event, context):
             obj = _with_intent_metadata(obj, account)
         if not account:
             result = "ignored:no_account"
-        elif kind in _GIFT_CARD_TYPES and (obj.get("metadata") or {}).get("kind") in _FEATURE_KINDS:
+        elif kind in _FEATURE_EVENT_TYPES and (obj.get("metadata") or {}).get("kind") in _FEATURE_KINDS:
             result = _feature_payment(_FEATURE_KINDS[obj["metadata"]["kind"]], kind, account, obj)
         elif kind == "setup_intent.succeeded":
             result = _setup_succeeded(obj, account, now)

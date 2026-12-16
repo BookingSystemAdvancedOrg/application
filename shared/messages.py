@@ -83,7 +83,7 @@ _TEXT = {
         "sms.reminder": "{restaurant}: {greeting}Påminnelse om ditt bord {when}, {guests}.",
         "sms.fee_charged": "{restaurant}: {greeting}{fee_label} {amount} har debiterats för bokningen {when}.",
         "sms.fee_refunded": "{restaurant}: {greeting}Vi har betalat tillbaka {refund} av avgiften för bokningen {when}.",
-        "sms.manage": "Se/avboka: {link}",
+        "sms.manage": "Avboka: {link}",
         "fee.sentence": "Avgift vid uteblivet besök: {amount}.",
         "sms.greeting": "Hej {first}! ",
         # The link is short and plain (shared/short_link.py); two SMS parts with the fees.
@@ -161,7 +161,7 @@ _TEXT = {
         "sms.reminder": "{restaurant}: {greeting}Reminder of your table {when}, {guests}.",
         "sms.fee_charged": "{restaurant}: {greeting}{fee_label} {amount} has been charged for your booking {when}.",
         "sms.fee_refunded": "{restaurant}: {greeting}We have refunded {refund} of the fee for your booking {when}.",
-        "sms.manage": "View/cancel: {link}",
+        "sms.manage": "Cancel: {link}",
         "fee.sentence": "No-show fee: {amount}.",
         "sms.greeting": "Hi {first}! ",
         "sms.guarantee_link": ("{restaurant}: Your table {when}, {guests}, is held for {minutes} minutes. "

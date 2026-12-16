@@ -74,6 +74,7 @@ PURPOSE:
     channel worked (no contact at all, or every owner step failed and the
     record is not retried); a missing SMS number alone is no alert.
 
+    The SMS carries one link, "Avboka" (the manage link with ?steg=avboka).
     The manage link is rebuilt from the booking (shared/manage_link.py) on
     the tenant's site (shared/site.py): its own domain once attached, else
     its slug address (<slug>.booqy.se); in dev without either on
@@ -438,6 +439,8 @@ def _reservation(record):
     settings = _settings(tenant_row)
     base, slug = _site(tenant_id, tenant_row)
     link = manage_link.url(base, new, slug=slug)
+    # The SMS carries only the cancel link: the same page, opened on its cancel step.
+    sms_link = manage_link.url(base, new, slug=slug, cancel=True)
     source = _from_address(tenant_row, location)
     reply_to = _reply_to(tenant_row, location)
     sent = []
@@ -492,7 +495,7 @@ def _reservation(record):
                                 "reservationId": new.get("reservationId")}))
     if phone and sms_on:
         try:
-            _send_sms(phone, messages.guest_sms(kind, new, tenant_row, location, link), tenant_row, location_id,
+            _send_sms(phone, messages.guest_sms(kind, new, tenant_row, location, sms_link), tenant_row, location_id,
                       kind="reminder" if kind == "reminder" else "booking")
             sent.append("guest_sms")
         except (BotoCoreError, ClientError) as exc:

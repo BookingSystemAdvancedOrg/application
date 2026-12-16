@@ -88,6 +88,7 @@ Full details: docs/RESERVATIONS.md
 """
 
 import json
+import logging
 from datetime import date, timedelta
 from decimal import Decimal
 
@@ -105,7 +106,10 @@ _ARRIVE_EARLY = timedelta(hours=3)
 _EDIT_FIELDS = {"date", "startTime", "tableIds", "partySize", "name", "email",
                 "phone", "notes", "language", "notifyGuest", "endTime", "overrideRule", "waiveCard",
                 "sendCardLink"}
-_EXTEND_STEP = 15  # minutes (booking_rules.TIME_STEP)
+# Stripe's answer when the card page of a cancelled booking is closed.
+CARD_PAGE_CLOSE_SECONDS = 5
+logger = logging.getLogger()
+logger.setLevel(logging.INFO)
 
 
 def _grace(location):
@@ -303,10 +307,10 @@ def _extend(ctx, item, end_time, override, now):
         raise r.InvalidState("after_closing")
     walk_in = item.get("source") == "walk_in"
     # A drop-in starts on any 5 minutes: its quarters may count from its start.
-    if end % _EXTEND_STEP and not (walk_in and (end - start) % _EXTEND_STEP == 0):
-        raise ValueError("endTime must be in steps of 15 minutes")
+    if end % booking_rules.TIME_STEP and not (walk_in and (end - start) % booking_rules.TIME_STEP == 0):
+        raise ValueError(f"endTime must be in steps of {booking_rules.TIME_STEP} minutes")
     if end - start < booking_rules.MIN_MINUTES:
-        raise ValueError("endTime must be at least 15 minutes after startTime")
+        raise ValueError(f"endTime must be at least {booking_rules.MIN_MINUTES} minutes after startTime")
     if end == availability.minute_of_day(item["endTime"]):
         return None
     availability.set_tenant(ctx.tenant_id)
@@ -762,9 +766,9 @@ def _close_card_page(item):
     its card page (Stripe Checkout or the site's SetupIntent) is closed, so
     the guest cannot add a card to a booking that no longer holds a table.
     The cancel itself already stands; the log carries no personal data."""
-    result = guarantee.close_card_page(item, timeout=5)
+    result = guarantee.close_card_page(item, timeout=CARD_PAGE_CLOSE_SECONDS)
     if result != "none":
-        print(json.dumps({"cardPageOnCancel": result, "reservationId": item.get("reservationId")}))
+        logger.info(json.dumps({"cardPageOnCancel": result, "reservationId": item.get("reservationId")}))
 
 
 def _super_limits(event, path, item):
@@ -812,11 +816,7 @@ def handler(event, context):
         return exc.response()
     except r.NotFound:
         return http.error(404, "not found")
-    except r.InvalidState as exc:
-        return http.error(409, exc.code)
-    except refunds.Conflict as exc:
-        return http.error(409, exc.code)
-    except r.Conflict as exc:
+    except (r.InvalidState, refunds.Conflict, r.Conflict) as exc:
         return http.error(409, exc.code)
     except ValueError as exc:
         return http.error(400, str(exc))

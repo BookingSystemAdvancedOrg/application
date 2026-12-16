@@ -16,10 +16,9 @@ PURPOSE:
     layout version effective at that instant, including across a scheduled
     current-to-pending layout cutover. The implementation cross-references
     business hours, published layouts, and both reservation and manual Slot
-    Occupancy holds. Slot starts are limited to local dates from today through today + 21
-    (whole days). This route
-    intentionally has no JWT check because customers do not have Cognito
-    accounts.
+    Occupancy holds. Slot starts are limited to local dates from today
+    through today + 21 (whole days). This route intentionally has no JWT
+    check because customers do not have Cognito accounts.
 
     Multi-tenant (shared/tenant.py): the location decides the tenant. An
     unknown location, an inactive (suspended/offboarded) tenant, or a tenant
@@ -250,7 +249,6 @@ def _handle_availability(details):
     if not (details.get("walkIn") or details.get("staff")):
         # The online view (guest sites, the phone assistant); walk-ins are staff.
         slots, closed = engine.split_booked(details, location, slots)
-    now = now.astimezone(timezone.utc)
     if slots:
         slots, active_tables = _layout_slots(
             details["locationId"],

@@ -188,7 +188,7 @@ def _short(event):
     status = item.get("status")
     if row.get("purpose") == card_link.PURPOSE:
         return _card_needed_link(ctx, row, item, code, now)
-    held =isinstance(item.get("pendingExpiresAt"), str) and r.parse_iso(item["pendingExpiresAt"]) > now
+    held = isinstance(item.get("pendingExpiresAt"), str) and r.parse_iso(item["pendingExpiresAt"]) > now
     if status == r.PENDING and held and short_link.open_at(row, now):
         return _redirect(row["target"])
     if status in _BOOKED:

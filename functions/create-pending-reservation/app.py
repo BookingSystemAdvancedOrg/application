@@ -259,6 +259,8 @@ LINK_SMS_STAFF_LIMIT = (20, 60 * 60)
 LINK_SMS_CONNECT_SECONDS = 2
 LINK_SMS_READ_SECONDS = 8
 LINK_SMS_RELEASE_SECONDS = 3
+# Time kept back from the Lambda for the release (and a 1 s margin).
+_RELEASE_RESERVE = LINK_SMS_RELEASE_SECONDS + 1
 # Stripe's answer when the card page of a released booking is closed.
 CARD_PAGE_CLOSE_SECONDS = 5
 
@@ -307,12 +309,6 @@ def _create(event, *, staff, lambda_context=None):
     table_ids = r.validate_table_ids(data.get("tableIds"))
     party_size = r.validate_party_size(data.get("partySize"))
     guest = r.validate_guest(data, require_contact=not staff)
-    if not staff:
-        # Which campaign / channel brought the guest (marketing statistics).
-        # Never blocks a booking: anything malformed is just dropped.
-        attribution = marketing.validate_attribution(data.get("attribution"))
-        if attribution:
-            guest["attribution"] = attribution
     if staff:
         source = data.get("source", "phone")
         if source not in r.SOURCES - {"online"}:
@@ -320,7 +316,7 @@ def _create(event, *, staff, lambda_context=None):
         notify = r.notify_flag({"notifyGuest": data.get("notifyGuest", source != "walk_in")})
         mode = data.get("guarantee")
         if mode not in GUARANTEE_MODES:
-            raise ValueError("guarantee must be link or sms")
+            raise ValueError("guarantee must be link, sms or waived")
         if mode and source != "phone":
             raise ValueError(f"guarantee {mode} is for phone bookings")
         if mode in ("link", "sms") and not guest.get("customerPhone"):
@@ -330,6 +326,11 @@ def _create(event, *, staff, lambda_context=None):
             # confirmation go to it); only the AI agent books a hidden caller ID.
             raise ValueError("phone is required for a phone booking")
     else:
+        # Which campaign / channel brought the guest (marketing statistics).
+        # Never blocks a booking: anything malformed is just dropped.
+        attribution = marketing.validate_attribution(data.get("attribution"))
+        if attribution:
+            guest["attribution"] = attribution
         notify = True
         source = "online"
         if data.get("acceptTerms") is not True:
@@ -803,7 +804,7 @@ def _send_link(ctx, item, text, lambda_context):
         result, reason, maybe_sent = "failed", "no_time", False
     else:
         read_timeout = LINK_SMS_READ_SECONDS if seconds is None else \
-            max(1, min(LINK_SMS_READ_SECONDS, int(seconds - 4)))
+            max(1, min(LINK_SMS_READ_SECONDS, int(seconds - _RELEASE_RESERVE)))
         result, reason, maybe_sent = _text_link(ctx, item, text, read_timeout)
     (logger.info if result == "sent" else logger.warning)(json.dumps({
         "guaranteeLinkSms": result, "reservationId": item["reservationId"], "reason": reason,
@@ -1105,12 +1106,8 @@ def _book_held(event, ctx, location_id, now, hold_id, *, date_str, start_time, t
 def _confirm(event):
     """The guest finished the card form: verify the SetupIntent with Stripe
     and turn the pending booking reserved. Idempotent."""
-    location_id = http.path_id(event, "locationId")
-    ctx = tenant.for_public(location_id, feature="reservations")
     http.body(event, allowed=set(), required=False)
-    item = r.load(location_id, http.path_id(event, "reservationId"))
-    if not manage_link.matches(item, http.header(event, "x-manage-token")):
-        raise r.NotFound
+    ctx, item = _guest_booking(event)
     now = r.now_utc()
     item = guarantee.confirm_if_ready(item, now, "guest")
     return http.respond(200, r.guest_view(item, ctx.location, now=now))
@@ -1193,9 +1190,7 @@ def handler(event, context):
         return http.error(502, "sms_failed")
     except r.NotFound:
         return http.error(404, "not found")
-    except r.InvalidState as exc:
-        return http.error(409, exc.code)
-    except r.Conflict as exc:
+    except (r.InvalidState, r.Conflict) as exc:
         return http.error(409, exc.code)
     except (stripe.StripeError, stripe.StripeUnavailable):
         return http.error(503, "payment_unavailable")

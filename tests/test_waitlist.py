@@ -293,6 +293,17 @@ def test_offer_validation_state_and_foreign(env):
     assert (status, body["code"]) == (409, "table_taken")
 
 
+def test_a_layout_cutover_race_during_an_offer_answers_try_again_not_outage(env, monkeypatch):
+    walk_in(env)
+
+    def racing(*args, **kwargs):
+        raise shared_availability.AvailabilityConflict("layout cutover")
+
+    monkeypatch.setattr(shared_availability, "day_context", racing)
+    status, body = offer(env)
+    assert (status, body["error"]) == (409, "availability_changed")
+
+
 def test_two_offers_on_one_table_exactly_one_wins(env):
     walk_in(env)
     walk_in(env, entry=E2, phone="0702222222")

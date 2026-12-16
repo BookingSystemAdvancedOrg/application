@@ -608,7 +608,6 @@ def put_settings(event, ctx):
         raise wl.WaitlistError(409, "changed_retry")
     # /site-config reads this mirror (CONTRACTS.md 4 and 7): one attribute only, ReturnValues
     # left at the default NONE (the IAM policy allows nothing else).
-    from shared import dynamo
     try:
         dynamo.table(os.environ["LOCATION_TABLE_NAME"]).update_item(
             Key=ctx.location_key, UpdateExpression="SET waitlist = :w", ConditionExpression="attribute_exists(PK)",
@@ -855,7 +854,10 @@ def handler(event, context=None):
         return _err(exc.status, exc.code, exc.field)
     except bot_check.Unavailable:
         return _err(503, "service_unavailable")
-    except (availability.AvailabilityConflict, availability.AvailabilityServiceFailure) as exc:
+    except availability.AvailabilityConflict as exc:
+        logger.warning(json.dumps({"route": route, "availability": "AvailabilityConflict", "detail": str(exc)}))
+        return _err(409, "availability_changed")
+    except availability.AvailabilityServiceFailure as exc:
         logger.error(json.dumps({"route": route, "availability": type(exc).__name__}))
         return _err(503, "service_unavailable")
     except r.NotFound:

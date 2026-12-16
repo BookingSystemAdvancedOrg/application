@@ -29,6 +29,7 @@ Full details: docs/LAMBDA_REFERENCE.md #15.
 
 import hashlib
 import json
+import logging
 import os
 import re
 from datetime import datetime, timedelta, timezone
@@ -40,6 +41,9 @@ from botocore.exceptions import BotoCoreError, ClientError
 from shared.availability import layout_cutover_floor
 from shared.dynamo import client as dynamodb_client
 from shared.dynamo import table
+
+logger = logging.getLogger()
+logger.setLevel(logging.INFO)
 
 ENVIRONMENT = os.environ["ENVIRONMENT"]
 PUBLISHED_LAYOUT_SNAPSHOT_TABLE_NAME = os.environ[
@@ -841,7 +845,7 @@ def handler(event, context):
         pending["status"] == _SCHEDULING
         and now >= pending["parsedCutover"] + _SCHEDULING_RECOVERY_WINDOW
     ):
-        print(
+        logger.info(
             "layout cutover skipped: scheduling intent abandoned "
             f"(location {details['locationId']}, cutover {pending['cutoverAt']})"
         )

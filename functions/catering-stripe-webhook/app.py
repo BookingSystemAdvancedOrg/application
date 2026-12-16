@@ -57,6 +57,7 @@ import time
 import boto3
 from botocore.exceptions import BotoCoreError, ClientError
 
+from shared import dynamo
 from shared import catering as c
 from shared import catering_refunds as cr
 from shared import catering_stripe as cs
@@ -114,7 +115,7 @@ def _audit(item, stripe_event, now, result):
     try:
         c.dynamo.table(c.history_table()).put_item(Item=entry, ConditionExpression="attribute_not_exists(SK)")
     except ClientError as exc:
-        if exc.response.get("Error", {}).get("Code") != "ConditionalCheckFailedException":
+        if not dynamo.conditional_failed(exc):
             raise
     return result
 

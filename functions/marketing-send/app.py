@@ -86,7 +86,7 @@ def _rate():
 
 
 def _conditional_failed(exc):
-    return isinstance(exc, ClientError) and exc.response.get("Error", {}).get("Code") == "ConditionalCheckFailedException"
+    return isinstance(exc, ClientError) and dynamo.conditional_failed(exc)
 
 
 def _lease(table, tenant_id, campaign_id, now):

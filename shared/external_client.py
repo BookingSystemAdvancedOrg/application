@@ -1,9 +1,9 @@
 """Picking an external client: simulator or real (CONTRACTS.md section 13).
 
-One env var per client, set by a
-validated Terraform variable (`<x>_client`, default "simulator"). The
-simulator is refused at runtime when ENVIRONMENT=prod, so prod keeps
-planning while the features are off; an unknown value raises.
+One env var per client, set by a validated Terraform variable (`<x>_client`,
+default "simulator"). The simulator is refused at runtime when
+ENVIRONMENT=prod, so prod keeps planning while the features are off; an
+unknown value raises.
 """
 
 import os

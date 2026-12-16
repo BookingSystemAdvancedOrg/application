@@ -95,9 +95,6 @@ def local_day(at: datetime, tz_name="Europe/Stockholm") -> str:
     return at.astimezone(ZoneInfo(tz_name or "Europe/Stockholm")).date().isoformat()
 
 
-conditional_failed = dynamo.conditional_failed
-
-
 def plain(value):
     if isinstance(value, Decimal):
         return int(value) if value == value.to_integral_value() else float(value)

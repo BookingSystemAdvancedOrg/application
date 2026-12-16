@@ -184,8 +184,9 @@ def test_malformed_signature_header_is_unauthorized_not_a_crash():
         with pytest.raises(VoiceProviderError) as raised:
             voice.parse_webhook({"ElevenLabs-Signature": header}, "{}")
         assert raised.value.code == "unauthorized"
-    with pytest.raises(VoiceProviderError):
+    with pytest.raises(VoiceProviderError) as raised:
         voice.parse_webhook({"X-Booqy-Webhook-Token": "\u00e5"}, "{}")
+    assert raised.value.code == "unauthorized"
 
 
 def test_initiation_webhook_needs_the_token_and_answers_initiation_data():

@@ -216,9 +216,6 @@ def plain(value):
     return value
 
 
-conditional_failed = dynamo.conditional_failed
-
-
 def cancelled_txn(exc: ClientError) -> bool:
     return exc.response.get("Error", {}).get("Code") == "TransactionCanceledException"
 

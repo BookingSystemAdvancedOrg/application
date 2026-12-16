@@ -39,6 +39,7 @@ from http import HTTPStatus
 
 from botocore.exceptions import BotoCoreError, ClientError
 
+from shared import dynamo
 from shared import console_invoke, image_focus, menu, prices, tenant
 from shared.auth import Unauthorized, get_claims, get_sub
 from shared.dynamo import table
@@ -740,7 +741,7 @@ def _put_categories(event, location_id, caller_sub):
                 "ConditionExpression": "version = :v", "ExpressionAttributeValues": {":v": version}}),
         )
     except ClientError as exc:
-        if exc.response.get("Error", {}).get("Code") == "ConditionalCheckFailedException":
+        if dynamo.conditional_failed(exc):
             return _menu_response(
                 HTTPStatus.CONFLICT.value,
                 {"error": "categories were changed by someone else", "code": "stale_categories",

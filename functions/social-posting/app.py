@@ -165,7 +165,7 @@ def _save(post, version, *, allowed_from):
                             ExpressionAttributeNames={"#s": "status"},
                             ExpressionAttributeValues={":v": version, **states})
     except ClientError as exc:
-        if not sp.conditional_failed(exc):
+        if not dynamo.conditional_failed(exc):
             raise
         raise sp.PostError(409, "changed_retry")
     return post
@@ -226,7 +226,7 @@ def create_post(event, ctx):
     try:
         sp.table().put_item(Item=item, ConditionExpression="attribute_not_exists(PK)")
     except ClientError as exc:
-        if not sp.conditional_failed(exc):
+        if not dynamo.conditional_failed(exc):
             raise
         item = sp.get_post(ctx.tenant_id, post_id)
     return http.respond(201, sp.view(item))
@@ -264,7 +264,7 @@ def drafts_from_menu(event, ctx):
         try:
             sp.table().put_item(Item=row, ConditionExpression="attribute_not_exists(PK)")
         except ClientError as exc:
-            if not sp.conditional_failed(exc):
+            if not dynamo.conditional_failed(exc):
                 raise
             row = sp.get_post(ctx.tenant_id, post_id)
         out.append(sp.view(row))
@@ -376,7 +376,7 @@ def delete_post(event, ctx):
         sp.table().delete_item(Key=sp.post_key(ctx.tenant_id, post_id), ConditionExpression="#s = :d",
                                ExpressionAttributeNames={"#s": "status"}, ExpressionAttributeValues={":d": "draft"})
     except ClientError as exc:
-        if not sp.conditional_failed(exc):
+        if not dynamo.conditional_failed(exc):
             raise
         raise sp.PostError(409, "invalid_state")
     return {"statusCode": 204, "headers": {"Cache-Control": "no-store"}, "body": ""}
@@ -407,7 +407,7 @@ def _set_channel(post, channel, state, expect=None):
                                UpdateExpression="SET #ch.#n = :c", ConditionExpression=condition,
                                ExpressionAttributeNames=names, ExpressionAttributeValues=values)
     except ClientError as exc:
-        if sp.conditional_failed(exc):
+        if dynamo.conditional_failed(exc):
             return False
         raise
     post["channels"][channel] = state
@@ -537,7 +537,7 @@ def on_disconnected(detail):
                                    ExpressionAttributeValues={":d": "draft", ":sch": "scheduled", ":one": 1})
             moved += 1
         except ClientError as exc:
-            if not sp.conditional_failed(exc):
+            if not dynamo.conditional_failed(exc):
                 raise
         _delete_schedule(post["postId"])
     return {"result": "drafted", "count": moved}

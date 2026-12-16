@@ -143,7 +143,7 @@ def callback(event, ctx):
                                 ExpressionAttributeNames={"#sub": "sub", "#ttl": "ttl"},
                                 ExpressionAttributeValues={":sub": ctx.sub, ":now": now_epoch})
     except ClientError as exc:
-        if not ads.conditional_failed(exc):
+        if not dynamo.conditional_failed(exc):
             raise
         raise ads.AdsError(400, "invalid_state", "state")
     token = ads.graph().exchange_code(code, os.environ.get("META_REDIRECT_URI", ""))
@@ -235,7 +235,7 @@ def put_connection(event, ctx):
                                        ConditionExpression="version = :v", ExpressionAttributeValues=values,
                                        ReturnValues="ALL_NEW")["Attributes"]
     except ClientError as exc:
-        if not ads.conditional_failed(exc):
+        if not dynamo.conditional_failed(exc):
             raise
         raise ads.AdsError(409, "changed_retry")
     if item.get("adAccountId") and not connection.get("adAccountId"):
@@ -309,7 +309,7 @@ def copy(event, ctx):
                                                            ":ttl": int((ads.now() + timedelta(
                                                                days=ads.COPYUSE_TTL_DAYS)).timestamp())})
     except ClientError as exc:
-        if not ads.conditional_failed(exc):
+        if not dynamo.conditional_failed(exc):
             raise
         raise ads.AdsError(429, "quota_exceeded")
     prompt = json.dumps({"restaurang": ctx.tenant.get("name") or "", "rätt": dish.get("name") or "",
@@ -410,7 +410,7 @@ def create_campaign(event, ctx):
     try:
         ads.table().put_item(Item=item, ConditionExpression="attribute_not_exists(PK)")
     except ClientError as exc:
-        if not ads.conditional_failed(exc):
+        if not dynamo.conditional_failed(exc):
             raise
         return http.respond(202, ads.campaign_view(ads.get_campaign(ctx.tenant_id, campaign_id)))
     _start(ctx, campaign_id)
@@ -493,7 +493,7 @@ def activate(event, ctx):
                                        ":at": ads.iso(ads.now())},
             ReturnValues="ALL_NEW")["Attributes"]
     except ClientError as exc:
-        if not ads.conditional_failed(exc):
+        if not dynamo.conditional_failed(exc):
             raise
         # Lost the race (a pause, a cap sweep or another activate). Meta is
         # ACTIVE now; put it back unless the winner was an activate.

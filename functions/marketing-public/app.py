@@ -92,7 +92,7 @@ def _track(event):
                                  ConditionExpression="attribute_exists(PK)",
                                  ExpressionAttributeNames={"#v": "views"}, ExpressionAttributeValues={":one": 1})
         except ClientError as exc:
-            if exc.response.get("Error", {}).get("Code") != "ConditionalCheckFailedException":
+            if not dynamo.conditional_failed(exc):
                 raise
         return http.respond(204, {})
     if kind not in ("visit", "page"):
@@ -132,7 +132,7 @@ def _campaign_allowed(tenant_id, day, key):
                                        ":ttl": int(time.time()) + 3 * 86400})
         return True
     except ClientError as exc:
-        if exc.response.get("Error", {}).get("Code") == "ConditionalCheckFailedException":
+        if dynamo.conditional_failed(exc):
             return False
         raise
 
@@ -246,7 +246,7 @@ def _new_code(table, ctx, item, sid, owner, expires):
                            ConditionExpression="attribute_not_exists(PK)")
             return code
         except ClientError as exc:
-            if exc.response.get("Error", {}).get("Code") != "ConditionalCheckFailedException":
+            if not dynamo.conditional_failed(exc):
                 raise
     raise ClientError({"Error": {"Code": "CodeCollision", "Message": "no free code"}}, "PutItem")
 
@@ -274,7 +274,7 @@ def _pending_subscriber(table, ctx, sid, email, name, location_id):
                                        ":loc": {location_id}})
         return "pending"
     except ClientError as exc:
-        if exc.response.get("Error", {}).get("Code") != "ConditionalCheckFailedException":
+        if not dynamo.conditional_failed(exc):
             raise
     return (table.get_item(Key=m.sub_key(ctx.tenant_id, sid)).get("Item") or {}).get("status")
 
@@ -329,7 +329,7 @@ def _signup(event):
         table.put_item(Item={**offer.email_key(ctx.tenant_id, owner), "code": code, "createdAt": m.now_iso()},
                        ConditionExpression="attribute_not_exists(PK)")
     except ClientError as exc:
-        if exc.response.get("Error", {}).get("Code") != "ConditionalCheckFailedException":
+        if not dynamo.conditional_failed(exc):
             raise
         table.delete_item(Key=offer.code_key(ctx.tenant_id, code))  # a parallel sign-up won
         return sent
@@ -433,7 +433,7 @@ def _click(token):
             ExpressionAttributeValues={":now": m.now_iso()})
         m.bump_campaign(table, tenant_id, campaign_id, clicked=1)
     except ClientError as exc:
-        if exc.response.get("Error", {}).get("Code") != "ConditionalCheckFailedException":
+        if not dynamo.conditional_failed(exc):
             raise
     return {"statusCode": 302, "headers": {"Location": links[index], "Cache-Control": "no-store",
                                            "Referrer-Policy": "no-referrer"}, "body": ""}
@@ -475,7 +475,7 @@ def _unsubscribe(event, token, method):
             if row.get("email"):
                 _log_consent("withdraw", tenant_id, row["email"], source="unsubscribe_link")
         except ClientError as exc:
-            if exc.response.get("Error", {}).get("Code") != "ConditionalCheckFailedException":
+            if not dynamo.conditional_failed(exc):
                 raise
     return _html(200, "Avregistrerad",
                  f"<h1 style='font-size:20px;margin:0 0 8px'>Klart, du är avregistrerad</h1>"
@@ -558,7 +558,7 @@ def _unsubscribe_row(tenant_id, email, *, via):
             ExpressionAttributeValues={":u": "unsubscribed", ":s": "subscribed", ":p": "pending",
                                        ":now": m.now_iso(), ":via": via})
     except ClientError as exc:
-        if exc.response.get("Error", {}).get("Code") != "ConditionalCheckFailedException":
+        if not dynamo.conditional_failed(exc):
             raise
 
 

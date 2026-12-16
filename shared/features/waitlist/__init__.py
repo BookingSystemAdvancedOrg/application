@@ -32,7 +32,6 @@ from typing import Optional
 from zoneinfo import ZoneInfo
 
 from boto3.dynamodb.conditions import Key
-from botocore.exceptions import ClientError
 
 from shared import dynamo, manage_link, safe_compare
 
@@ -79,9 +78,6 @@ def parse_iso(value) -> Optional[datetime]:
         return datetime.fromisoformat(str(value).replace("Z", "+00:00")).astimezone(timezone.utc)
     except ValueError:
         return None
-
-
-conditional_failed = dynamo.conditional_failed
 
 
 def plain(value):

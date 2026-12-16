@@ -200,7 +200,7 @@ def _ses(detail):
             ExpressionAttributeNames={"#st": "status"},
             ExpressionAttributeValues={":s": status, ":now": m.now_iso()})
     except ClientError as exc:
-        if exc.response.get("Error", {}).get("Code") != "ConditionalCheckFailedException":
+        if not dynamo.conditional_failed(exc):
             raise
     m.bump_campaign(table, tenant_id, campaign_id, **{status: 1})
     logger.info(json.dumps({"marketing": status, "tenantId": tenant_id, "campaignId": campaign_id}))

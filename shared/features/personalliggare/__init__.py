@@ -116,9 +116,6 @@ def parse_iso(value) -> Optional[datetime]:
     return parsed.astimezone(timezone.utc)
 
 
-conditional_failed = dynamo.conditional_failed
-
-
 def plain(value):
     if isinstance(value, Decimal):
         return int(value) if value == value.to_integral_value() else str(value)
@@ -1021,7 +1018,7 @@ def guard_attempt(tenant_id: str, location_id: str, sub, ip) -> list:
                                                ":ttl": (bucket + 1) * LOCK_WINDOW_SECONDS + 3600})
                 counted.append(key)
             except ClientError as exc:
-                if not conditional_failed(exc):
+                if not dynamo.conditional_failed(exc):
                     raise
                 # A device (user session or IP) that trips locks both: a new session on the same
                 # IP is no way round it. Counts start again once the lock ends.
@@ -1049,7 +1046,7 @@ def guard_refund(counted: list) -> None:
                                       ConditionExpression="attribute_exists(attempts)",
                                       ExpressionAttributeValues={":m": -1})
         except ClientError as exc:
-            if not conditional_failed(exc):
+            if not dynamo.conditional_failed(exc):
                 raise
 
 

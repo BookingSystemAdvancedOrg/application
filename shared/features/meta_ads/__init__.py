@@ -136,9 +136,6 @@ def valid_client_id(value) -> bool:
     return isinstance(value, str) and bool(_CLIENT_ID.fullmatch(value))
 
 
-conditional_failed = dynamo.conditional_failed
-
-
 def plain(value):
     """Decimal-free copy for JSON answers."""
     if isinstance(value, Decimal):
@@ -387,15 +384,15 @@ def pause_campaign(tenant_id, item, by: str, token=None) -> Optional[dict]:
                                        ":at": iso(now())},
             ReturnValues="ALL_NEW")
     except ClientError as exc:
-        if not conditional_failed(exc):
+        if not dynamo.conditional_failed(exc):
             raise
         return None
     try:
         events.publish(FEATURE_ID, "MetaCampaign.Paused", {"tenantId": tenant_id, "campaignId": item["campaignId"],
                                                            "by": by})
     except Exception as exc:  # a lost event never fails the pause, but it is logged
-        logger.warning(json.dumps({"event": "MetaCampaign.Paused", "publish": "failed",
-                                   "type": type(exc).__name__}))
+        logger.warning(json.dumps({"event": "meta_campaign_paused_publish_failed", "tenantId": tenant_id,
+                                   "campaignId": item["campaignId"], "type": type(exc).__name__}))
     return answer["Attributes"]
 
 

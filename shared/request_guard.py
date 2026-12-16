@@ -24,6 +24,7 @@ import os
 
 from botocore.exceptions import BotoCoreError, ClientError
 
+from shared import dynamo
 from shared.dynamo import table
 
 logger = logging.getLogger(__name__)
@@ -76,7 +77,7 @@ def check(limits, now):
             )
             counted.append(key)
         except ClientError as exc:
-            if exc.response.get("Error", {}).get("Code") == "ConditionalCheckFailedException":
+            if dynamo.conditional_failed(exc):
                 logger.warning(json.dumps({"limited": kind}))
                 refund(counted)
                 raise Limited(kind, window_end - seconds) from None
@@ -102,7 +103,7 @@ def refund(counted):
                 ExpressionAttributeValues={":minus": -1, ":zero": 0},
             )
         except ClientError as exc:
-            if exc.response.get("Error", {}).get("Code") != "ConditionalCheckFailedException":
+            if not dynamo.conditional_failed(exc):
                 logger.error(json.dumps({"guard": "refund_failed",
                                          "code": exc.response.get("Error", {}).get("Code")}))
         except BotoCoreError:
@@ -138,7 +139,7 @@ def consume(kind, value, amount, max_amount, window, now):
         )
         return True
     except ClientError as exc:
-        if exc.response.get("Error", {}).get("Code") == "ConditionalCheckFailedException":
+        if dynamo.conditional_failed(exc):
             logger.warning(json.dumps({"budget": "exhausted", "kind": kind}))
             return False
         logger.error(json.dumps({"guard": "unavailable", "kind": kind,
@@ -163,7 +164,7 @@ def give_back(kind, value, amount, window, now):
             ExpressionAttributeValues={":minus": -amount, ":n": amount},
         )
     except ClientError as exc:
-        if exc.response.get("Error", {}).get("Code") != "ConditionalCheckFailedException":
+        if not dynamo.conditional_failed(exc):
             logger.error(json.dumps({"guard": "refund_failed",
                                      "code": exc.response.get("Error", {}).get("Code")}))
     except BotoCoreError:

@@ -74,7 +74,7 @@ def _store(tenant_id, campaign_id, field, value):
                                 ConditionExpression="attribute_not_exists(meta.#f)",
                                 ExpressionAttributeNames={"#f": field}, ExpressionAttributeValues={":v": value})
     except ClientError as exc:
-        if not ads.conditional_failed(exc):
+        if not dynamo.conditional_failed(exc):
             raise
 
 
@@ -173,7 +173,7 @@ def mark_paused(tenant_id, campaign_id, item):
                                 ConditionExpression="#s = :publishing", ExpressionAttributeNames={"#s": "status"},
                                 ExpressionAttributeValues={":p": "paused", ":publishing": "publishing", ":one": 1})
     except ClientError as exc:
-        if not ads.conditional_failed(exc):
+        if not dynamo.conditional_failed(exc):
             raise
         return  # already marked: a retried task
     _publish("MetaCampaign.Created", {"tenantId": tenant_id, "campaignId": campaign_id,
@@ -198,7 +198,7 @@ def mark_failed(tenant_id, campaign_id, item, error):
                                 ExpressionAttributeValues={":f": "failed", ":e": {"code": code},
                                                            ":publishing": "publishing", ":one": 1})
     except ClientError as exc:
-        if not ads.conditional_failed(exc):
+        if not dynamo.conditional_failed(exc):
             raise
 
 
@@ -318,7 +318,7 @@ def sync_tenant(tenant_id, day: date) -> int:
                                     ExpressionAttributeValues={":at": ads.iso(ads.now())})
             _warn_owner(tenant_id, month_ore // 100, cap_sek)
         except ClientError as exc:
-            if not ads.conditional_failed(exc):
+            if not dynamo.conditional_failed(exc):
                 raise
     for item in live:  # finished campaigns
         if item["endDate"] < ads.now().date().isoformat() and item.get("status") in ("active", "paused"):
@@ -389,7 +389,7 @@ def restart_stranded(tenant_id) -> dict:
                                                                    ":publishing": "publishing", ":one": 1})
                 failed += 1
             except ClientError as cond:
-                if not ads.conditional_failed(cond):
+                if not dynamo.conditional_failed(cond):
                     raise
             continue
         try:
@@ -397,7 +397,7 @@ def restart_stranded(tenant_id) -> dict:
                                     ConditionExpression="attribute_not_exists(executionArn)",
                                     ExpressionAttributeValues={":a": arn})
         except ClientError as cond:
-            if not ads.conditional_failed(cond):
+            if not dynamo.conditional_failed(cond):
                 raise
         started += 1
     return {"started": started, "failed": failed}

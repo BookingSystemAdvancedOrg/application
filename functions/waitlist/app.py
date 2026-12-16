@@ -48,7 +48,7 @@ from zoneinfo import ZoneInfo
 import boto3
 from botocore.exceptions import BotoCoreError, ClientError
 
-from shared import availability, booking_rules, events, guarantee, http, manage_link, request_guard, site, tenant
+from shared import availability, booking_rules, dynamo, events, guarantee, http, manage_link, request_guard, site, tenant
 from shared import bot_check, console_invoke, table_names
 from shared import reservations as r
 from shared.features import waitlist as wl
@@ -118,7 +118,7 @@ def _notify(ctx_tenant, entry, location, kind):
             ExpressionAttributeValues={":n": {"kind": kind, "at": wl.iso(at)}, ":v": entry["version"]},
             ReturnValues="ALL_NEW")["Attributes"]
     except ClientError as exc:
-        if wl.conditional_failed(exc):
+        if dynamo.conditional_failed(exc):
             return entry  # changed meanwhile: the newer state sends its own notice
         raise
     link = _site_link(entry["tenantId"], ctx_tenant, wl.token_for(entry["locationId"], entry["date"],
@@ -458,7 +458,7 @@ def _join(ctx, location_id, *, entry_id, name, party, phone, email, note, source
     try:
         wl.table().put_item(Item=item, ConditionExpression="attribute_not_exists(PK)")
     except ClientError as exc:
-        if not wl.conditional_failed(exc):
+        if not dynamo.conditional_failed(exc):
             raise
         return wl.get_entry(ctx.tenant_id, location_id, day, entry_id), False
     _publish("Waitlist.Joined", item, source=source, partySize=party)
@@ -603,7 +603,7 @@ def put_settings(event, ctx):
     try:
         wl.table().put_item(Item=item, **condition)
     except ClientError as exc:
-        if not wl.conditional_failed(exc):
+        if not dynamo.conditional_failed(exc):
             raise
         raise wl.WaitlistError(409, "changed_retry")
     # /site-config reads this mirror (CONTRACTS.md 4 and 7): one attribute only, ReturnValues
@@ -629,7 +629,7 @@ def _undo_settings(previous, saved):
         else:
             wl.table().put_item(Item=previous, **guard)
     except ClientError as exc:
-        if not wl.conditional_failed(exc):
+        if not dynamo.conditional_failed(exc):
             raise
 
 

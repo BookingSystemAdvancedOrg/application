@@ -144,9 +144,6 @@ def _key(location_id, sk):
     return {"PK": pk(location_id), "SK": sk}
 
 
-_conditional = dynamo.conditional_failed
-
-
 def _ms(now):
     return f"{int(now.timestamp() * 1000):013d}"
 
@@ -194,8 +191,8 @@ def get_settings(location_id, *, setup=False):
         except Exception as exc:  # noqa: BLE001 - never let the stations sync stop a poll or an order
             # The token stays, so the next read tries again; printing goes on
             # with the stations as they were.
-            logger.warning(json.dumps({"print": "sync_routing_failed", "locationId": location_id,
-                                       "error": type(exc).__name__}))
+            logger.warning(json.dumps({"event": "print_sync_routing_failed", "locationId": location_id,
+                                       "type": type(exc).__name__}))
     out = {"autoPrint": bool(item.get("autoPrint", False)), "printerId": item.get("printerId"),
            "paperWidth": int(item.get("paperWidth") or 80), "version": int(item.get("version") or 0)}
     if setup:
@@ -219,7 +216,7 @@ def sync_routing(location_id, settings_item, now):
         _table().update_item(Key=_key(location_id, "SETTINGS"), UpdateExpression="REMOVE syncRouting",
                              ConditionExpression="syncRouting = :t", ExpressionAttributeValues={":t": token})
     except ClientError as exc:
-        if not _conditional(exc):
+        if not dynamo.conditional_failed(exc):
             raise
 
 
@@ -275,7 +272,7 @@ def put_settings(tenant_id, location_id, settings, actor, now):
                                        ":by": actor, ":next": expected + 1, ":expected": expected},
         )
     except ClientError as exc:
-        if _conditional(exc):
+        if dynamo.conditional_failed(exc):
             raise Conflict("changed_retry") from None
         raise
     return {**settings, "version": expected + 1}
@@ -296,7 +293,7 @@ def _set_printer_if_unset(tenant_id, location_id, device_id, now, *, auto=False)
                                        ":one": 1, ":null": "NULL", **({":true": True} if auto else {})},
         )
     except ClientError as exc:
-        if not _conditional(exc):
+        if not dynamo.conditional_failed(exc):
             raise
 
 
@@ -459,7 +456,7 @@ def remove_device(location_id, device_id, now):
                                            ":p": device_id},
             )
     except ClientError as exc:
-        if not _conditional(exc):
+        if not dynamo.conditional_failed(exc):
             raise
     routing.drop_printer(location_id, device_id, now)
     if removed.get("kind") or any(d.get("kind") for d in rest):
@@ -489,7 +486,7 @@ def seen(device, now, *, mac=None, status_code=None):
         _table().update_item(Key={"PK": device["PK"], "SK": device["SK"]}, UpdateExpression="SET " + ", ".join(sets),
                              ConditionExpression=condition, ExpressionAttributeValues=values)
     except ClientError as exc:
-        if not _conditional(exc):
+        if not dynamo.conditional_failed(exc):
             raise
 
 
@@ -535,7 +532,7 @@ def _put_once(item):
         _table().put_item(Item=item, ConditionExpression="attribute_not_exists(PK)")
         return True
     except ClientError as exc:
-        if _conditional(exc):
+        if dynamo.conditional_failed(exc):
             return False
         raise
 
@@ -669,7 +666,7 @@ def close_job(job, status, now, *, expected):
         )
         return True
     except ClientError as exc:
-        if _conditional(exc):
+        if dynamo.conditional_failed(exc):
             return False
         raise
 
@@ -774,7 +771,7 @@ def fail(job, now, *, expected):
                                        ":expected": expected},
         )
     except ClientError as exc:
-        if _conditional(exc):
+        if dynamo.conditional_failed(exc):
             return False
         raise
     metric("PrintJobFailed")
@@ -804,7 +801,7 @@ def lease(job, device_id, now):
             ReturnValues="ALL_NEW",
         )["Attributes"]
     except ClientError as exc:
-        if _conditional(exc):
+        if dynamo.conditional_failed(exc):
             return None
         raise
 
@@ -830,7 +827,7 @@ def confirm(job, device_id, ok, now):
                                        ":due": iso(now + timedelta(seconds=wait))},
         )
     except ClientError as exc:
-        if not _conditional(exc):
+        if not dynamo.conditional_failed(exc):
             raise
         return (get_job(job["locationId"], job["SK"]) or {}).get("status")
     return PENDING

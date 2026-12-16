@@ -503,8 +503,9 @@ def handler(event, context=None):
         if exc.code in gbp.REAUTH_CODES and ctx is not None:
             try:  # D1 then shows needs_reauth and the owner connects again
                 gbp.mark_needs_reauth(ctx.tenant_id)
-            except (BotoCoreError, ClientError):
-                pass
+            except (BotoCoreError, ClientError) as mark_exc:
+                logger.warning(json.dumps({"route": route, "google": "mark_reauth_failed",
+                                           "type": type(mark_exc).__name__}))
             return _err(409, "not_connected")
         if exc.code == "not_connected":
             return _err(409, "not_connected")

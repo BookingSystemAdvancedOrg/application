@@ -1177,8 +1177,20 @@ def domain_live(tenant_id, gh=None):
     return {"repo": name, "result": "done", "committed": committed}
 
 
-ACTIONS = {"provision": provision, "archive": archive, "delete": delete, "status": status, "domainLive": domain_live,
-           "twinContent": twin_content}
+# action -> callable(tenant_id, event); every action runs inside the same ClientError wrapper.
+ACTIONS = {
+    "provision": lambda t, e: provision(t),
+    "archive": lambda t, e: archive(t),
+    "delete": lambda t, e: delete(t),
+    "status": lambda t, e: status(t),
+    "domainLive": lambda t, e: domain_live(t),
+    "twinContent": lambda t, e: twin_content(t),
+    "invite": lambda t, e: invite(t, e.get("username")),
+    "devDomain": lambda t, e: dev_domain(t, e.get("op"), e.get("host")),
+    "linkProvision": lambda t, e: link_provision(t, e.get("repo")),
+    "testHost": lambda t, e: test_host(t, e.get("op"), e.get("label")),
+    "redeploy": lambda t, e: redeploy(t, branch=e.get("branch")),
+}
 
 
 def handler(event, context):
@@ -1186,19 +1198,9 @@ def handler(event, context):
     tenant_id = event.get("tenantId")
     if not isinstance(tenant_id, str) or not tenant_id:
         raise SiteRepoError("tenantId missing")
-    if action == "invite":
-        return invite(tenant_id, event.get("username"))
-    if action == "devDomain":
-        return dev_domain(tenant_id, event.get("op"), event.get("host"))
     try:
-        if action == "linkProvision":
-            return link_provision(tenant_id, event.get("repo"))
-        if action == "testHost":
-            return test_host(tenant_id, event.get("op"), event.get("label"))
-        if action == "redeploy":
-            return redeploy(tenant_id, branch=event.get("branch"))
         if action not in ACTIONS:
             raise SiteRepoError(f"unknown action {action!r}")
-        return ACTIONS[action](tenant_id)
+        return ACTIONS[action](tenant_id, event)
     except ClientError as exc:
         raise SiteRepoError(f"AWS: {exc.response['Error'].get('Code')}: {exc.response['Error'].get('Message')}") from exc

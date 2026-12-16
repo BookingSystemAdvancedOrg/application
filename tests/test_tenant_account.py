@@ -274,7 +274,7 @@ def test_account_link_is_for_the_callers_stripe_account(app, monkeypatch):
     assert payload["account"] == "acct_A"
     onboarding = payload["use_case"]["account_onboarding"]
     assert onboarding["configurations"] == ["merchant"]
-    assert onboarding["return_url"] == f"{ADMIN_URL}/settings/payments?stripe=return"
+    assert onboarding["return_url"] == f"{ADMIN_URL}/installningar?stripe=return"
 
 
 def test_account_link_without_stripe_account_is_409(app):
@@ -310,6 +310,13 @@ def test_dynamodb_failure_is_sanitized_503(app, monkeypatch):
     response = module.handler(make_event(), None)
 
     assert response["statusCode"] == 503 and "secret detail" not in response["body"]
+
+
+def test_trailing_slash_path_is_not_a_route(app):
+    """http.route does not strip a trailing slash (the old _route did): pinned on purpose,
+    API Gateway only sends the routes in the table."""
+    module, _ = app
+    assert module.handler(make_event("GET", "/tenant/"), None)["statusCode"] == 404
 
 
 def test_unknown_route_and_method(app):

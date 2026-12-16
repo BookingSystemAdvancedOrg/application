@@ -47,7 +47,7 @@ import logging
 import os
 
 from boto3.dynamodb.types import TypeDeserializer
-from botocore.exceptions import BotoCoreError, ClientError
+from botocore.exceptions import ClientError
 
 from shared import consent, dynamo, marketing as m, tenant
 from shared import marketing_offer as offer
@@ -149,29 +149,30 @@ def _redeem(table, tenant_id, order, discount, total):
     code_item = table.get_item(Key=offer.code_key(tenant_id, discount["code"])).get("Item") or {}
     if code_item.get("subscriberId"):
         # Using the code proves the address is theirs: a pending sign-up counts as confirmed.
-        if m.confirm_subscriber(table, tenant_id, code_item["subscriberId"], via="code_used"):
-            _grant_welcome_offer(table, tenant_id, code_item["subscriberId"], order)
+        m.confirm_subscriber(table, tenant_id, code_item["subscriberId"], via="code_used")
+        # Not tied to the confirm's result: that is a conditional update and returns
+        # False on a retry, which would never recover a lost grant.
+        _grant_welcome_offer(table, tenant_id, code_item["subscriberId"], order)
 
 
 def _grant_welcome_offer(table, tenant_id, sid, order):
-    """The confirmed sign-up's grant in the consent log, as the email-link
-    confirmation writes it (marketing-public). Without it marketing-send skips
-    the guest while the lists count them. Never fails the stream record: the
-    subscriber row is already updated; the failure is logged without the address."""
+    """The grant in the consent log for a sign-up confirmed by using its code,
+    as the email-link confirmation writes it (marketing-public). Without it
+    marketing-send skips the guest while the lists count them. A failure fails
+    the stream record so it is retried up to 3 times, then dropped (no DLQ); the
+    grant is idempotent, and it runs on every delivery for a subscriber confirmed
+    via the code, so a redelivery recovers a lost grant."""
     name = consent.table_name()
     if not name:
         return
-    try:
-        row = table.get_item(Key=m.sub_key(tenant_id, sid)).get("Item") or {}
-        if not row.get("email"):
-            return
-        version = row.get("consentVersion")
-        consent.grant(dynamo.table(name), tenant_id=tenant_id, restaurant=row.get("restaurantName"),
-                      version=version if version in consent.TEXTS else "welcome_offer_v1",
-                      channels=[consent.EMAIL], email=row["email"], location_id=order.get("locationId"),
-                      source="welcome_offer", ref=order.get("orderId"))
-    except Exception:  # noqa: BLE001
-        logger.exception("consent grant failed (welcome offer code used)")
+    row = table.get_item(Key=m.sub_key(tenant_id, sid)).get("Item") or {}
+    if not row.get("email") or row.get("status") != "subscribed" or row.get("confirmedVia") != "code_used":
+        return
+    version = row.get("consentVersion")
+    consent.grant(dynamo.table(name), tenant_id=tenant_id, restaurant=row.get("restaurantName"),
+                  version=version if version in consent.TEXTS else "welcome_offer_v1",
+                  channels=[consent.EMAIL], email=row["email"], location_id=order.get("locationId"),
+                  source="welcome_offer", ref=order.get("orderId"))
 
 
 # --- SES events -------------------------------------------------------------------------
@@ -224,7 +225,12 @@ def handler(event, context):
     for record in event.get("Records") or []:
         try:
             ddb = record.get("dynamodb") or {}
-            new, old = _image(ddb.get("NewImage")), _image(ddb.get("OldImage"))
+            try:
+                new, old = _image(ddb.get("NewImage")), _image(ddb.get("OldImage"))
+            except (KeyError, TypeError, ValueError):
+                # a record that cannot be read never will be: skip, do not block the stream
+                logger.exception("marketing-sync skipped an unreadable record")
+                continue
             if not new:
                 continue
             name = _table_name_of(record.get("eventSourceARN"))
@@ -232,12 +238,10 @@ def handler(event, context):
                 _reservation(new, old)
             elif name == orders:
                 _order(new, old)
-        except (BotoCoreError, ClientError):
+        except Exception:  # noqa: BLE001  any failure while handling a record is retried up to 3 times, then dropped
             logger.exception("marketing-sync record failed")
             seq = (record.get("dynamodb") or {}).get("SequenceNumber")
             if seq:
                 failures.append({"itemIdentifier": seq})
-        except Exception:  # a malformed record must not block the stream
-            logger.exception("marketing-sync skipped a record")
     return {"batchItemFailures": failures}
 

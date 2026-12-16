@@ -573,18 +573,30 @@ def _campaigns(ctx, method, rest, event):
         if campaign.get("status") not in _EDITABLE:
             return http.error(409, "campaign_not_draft")
         data = _validate_campaign(ctx, http.body(event, allowed=_CAMPAIGN_FIELDS))
-        out = table.update_item(
-            Key=key, ConditionExpression="#st = :draft",
-            UpdateExpression="SET #n = :n, templateId = :t, subject = :s, audience = :a, updatedAt = :u",
-            ExpressionAttributeNames={"#n": "name", "#st": "status"},
-            ExpressionAttributeValues={":n": data["name"], ":t": data["templateId"], ":s": data["subject"],
-                                       ":a": data["audience"], ":u": m.now_iso(), ":draft": "draft"},
-            ReturnValues="ALL_NEW")
+        try:
+            out = table.update_item(
+                Key=key, ConditionExpression="#st = :draft",
+                UpdateExpression="SET #n = :n, templateId = :t, subject = :s, audience = :a, updatedAt = :u",
+                ExpressionAttributeNames={"#n": "name", "#st": "status"},
+                ExpressionAttributeValues={":n": data["name"], ":t": data["templateId"], ":s": data["subject"],
+                                           ":a": data["audience"], ":u": m.now_iso(), ":draft": "draft"},
+                ReturnValues="ALL_NEW")
+        except ClientError as exc:
+            if exc.response.get("Error", {}).get("Code") != "ConditionalCheckFailedException":
+                raise
+            return http.error(409, "campaign_not_draft")  # a send started in between
         return _ok(200, _cmp_view(out["Attributes"]))
     if method == "DELETE":
         if campaign.get("status") not in _EDITABLE:
             return http.error(409, "campaign_not_draft")
-        table.delete_item(Key=key)
+        try:
+            table.delete_item(Key=key, ConditionExpression="#st = :draft",
+                              ExpressionAttributeNames={"#st": "status"},
+                              ExpressionAttributeValues={":draft": "draft"})
+        except ClientError as exc:
+            if exc.response.get("Error", {}).get("Code") != "ConditionalCheckFailedException":
+                raise
+            return http.error(409, "campaign_not_draft")
         return http.respond(204, {})
     return http.error(405, "method not allowed")
 

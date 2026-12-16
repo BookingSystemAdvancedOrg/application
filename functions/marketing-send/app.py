@@ -345,7 +345,9 @@ def _run_campaign(table, campaign, schedule_sk, deadline):
                     return "paused", cursor
                 counts["targeted"] += 1
                 counts[result] += 1
-                if with_code and result == "sent":
+                if with_code:
+                    # Every code issued and not released: a send that failed may still
+                    # have been delivered, so its code counts as in circulation.
                     counts["codes"] += 1
                 spent = time.monotonic() - started
                 if spent < interval:

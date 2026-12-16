@@ -74,7 +74,7 @@ def test_campaign_that_names_another_percent_is_refused(env):
     admin(fn, "PUT", f"/marketing/campaigns/{cid}", {"name": "x", "templateId": tpl2["templateId"],
                                                     "discount": {**DISCOUNT, "percent": 15}})
     refused = admin(fn, "POST", f"/marketing/campaigns/{cid}/send", {})
-    assert refused["statusCode"] == 400 and "20 %" in refused["body"]
+    assert refused["statusCode"] == 400 and "discount_claim_mismatch" in refused["body"]
 
 
 def test_test_send_shows_a_sample_code_that_can_never_be_used(env):
@@ -117,7 +117,7 @@ def test_a_resumed_run_mails_the_same_code_and_never_two(env):
     terms = {"percent": 10, "minOrderOre": 0, "validDays": 14}
     first = offer.issue_campaign_code(env.table, TENANT_A, "c" * 16, sub, "anna@example.se", terms, NOW)
     again = offer.issue_campaign_code(env.table, TENANT_A, "c" * 16, sub, "Anna@Example.se", terms, NOW)
-    assert first == again and first[1] == "2026-12-15T12:00:00Z"
+    assert first == again and first[1] == "2026-12-15T22:59:59Z"
     other_campaign = offer.issue_campaign_code(env.table, TENANT_A, "d" * 16, sub, "anna@example.se", terms, NOW)
     assert other_campaign[0] != first[0]
     codes = [i for i in env.table.scan()["Items"] if i["SK"].startswith("CODE#")]
@@ -145,3 +145,42 @@ def test_redeeming_counts_on_the_campaign_not_the_welcome_offer(env):
     # The welcome-offer branch is skipped: no consent grant, no change to the subscriber.
     assert env.table.get_item(Key=m.sub_key(TENANT_A, m.subscriber_id(TENANT_A, "guest0@example.se")))["Item"].get(
         "confirmedVia") is None
+
+
+def test_the_code_works_through_the_whole_last_day_swedish_time():
+    late = datetime(2026, 12, 1, 23, 30, tzinfo=timezone.utc)  # 00:30 on 2 Dec in Sweden
+    stamp = offer.expires_at(30, late)
+    assert stamp == "2027-01-01T22:59:59Z"  # 23:59:59 Swedish time on 1 Jan 2027 (UTC+1)
+    assert offer.last_day(stamp) == "2027-01-01"
+    summer = offer.expires_at(30, datetime(2026, 6, 1, 8, 0, tzinfo=timezone.utc))
+    assert summer == "2026-07-01T21:59:59Z" and offer.last_day(summer) == "2026-07-01"
+    assert "gäller till och med 2027-01-01" in offer.code_note({"percent": 10}, stamp)
+
+
+def test_a_percent_in_the_preheader_or_alt_text_is_refused():
+    base = {"preheader": "", "blocks": [{"type": "text", "text": "Hej"}]}
+    offer.check_campaign_claims(base, "Hej", 10)
+    for bad in ({**base, "preheader": "20 % rabatt i helgen"},
+                {**base, "blocks": [{"type": "image", "alt": "20 % rabatt"}]}):
+        with pytest.raises(offer.DiscountClaimMismatch):
+            offer.check_campaign_claims(bad, "Hej", 10)
+
+
+def test_a_wrong_percent_at_send_has_a_stable_error_code(env):
+    fn = load("marketing")
+    cid = discount_campaign(env, fn)
+    tpl = body_of(admin(fn, "POST", "/marketing/templates",
+                        {"name": "Fel", "subject": "Hej", "preheader": "20 % i helgen",
+                         "blocks": [{"type": "text", "text": "Hej"}]}))
+    admin(fn, "PUT", f"/marketing/campaigns/{cid}", {"name": "x", "templateId": tpl["templateId"], "discount": DISCOUNT})
+    refused = admin(fn, "POST", f"/marketing/campaigns/{cid}/send", {})
+    assert refused["statusCode"] == 400 and "discount_claim_mismatch" in refused["body"]
+
+
+def test_a_missing_campaign_row_does_not_stop_the_code_being_spent(env):
+    sub = m.subscriber_id(TENANT_A, "anna@example.se")
+    code, _ = offer.issue_campaign_code(env.table, TENANT_A, "e" * 16, sub, "anna@example.se",
+                                        {"percent": 10, "minOrderOre": 0, "validDays": 14}, NOW)
+    assert offer.redeem_code(env.table, TENANT_A, code, "o9", 20000, 2000, campaign_id="e" * 16) == "redeemed"
+    assert env.table.get_item(Key=offer.code_key(TENANT_A, code))["Item"]["status"] == "redeemed"
+    assert offer.redeem_code(env.table, TENANT_A, code, "o9", 20000, 2000, campaign_id="e" * 16) == "already"

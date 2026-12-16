@@ -96,7 +96,7 @@ import os
 from datetime import datetime, timedelta, timezone
 
 import boto3
-from boto3.dynamodb.conditions import Key
+from boto3.dynamodb.conditions import Attr, Key
 from botocore.exceptions import BotoCoreError, ClientError
 
 from shared import catering, consent, dynamo, feature_hooks, http, marketing, orders, privacy_notice, retention
@@ -448,6 +448,24 @@ def _marketing_rows(tenant_id, email):
     return sub, address, code
 
 
+def _campaign_codes(tenant_id, email):
+    """The codes campaigns mailed to this address (their ownerKey is a hash of
+    it). Reads the tenant's code partition, filtered: rare, owner-triggered."""
+    if not email or not os.environ.get("MARKETING_TABLE_NAME"):
+        return []
+    table = dynamo.table(os.environ["MARKETING_TABLE_NAME"])
+    request = {"KeyConditionExpression": Key("PK").eq(offer.code_pk(tenant_id)) & Key("SK").begins_with("CODE#"),
+               "FilterExpression": Attr("ownerKey").eq(offer.owner_key(tenant_id, email))
+               & Attr("campaignId").exists(), "ConsistentRead": True}
+    found = []
+    while True:
+        page = table.query(**request)
+        found.extend(page.get("Items") or [])
+        if "LastEvaluatedKey" not in page:
+            return found
+        request["ExclusiveStartKey"] = page["LastEvaluatedKey"]
+
+
 def _hook(ctx, name, email, phone):
     """privacy.export / privacy.erase on every deployed feature. A failure
     or a refusal raises HookFailed (the caller answers 503)."""
@@ -474,6 +492,9 @@ def _export(ctx, email, phone):
     out["welcomeOfferCode"] = ({k: _plain(code.get(k)) for k in ("code", "percent", "status", "expiresAt",
                                                                 "createdAt", "redeemedAt") if code.get(k) is not None}
                                if code else None)
+    out["campaignCodes"] = [{k: _plain(c.get(k)) for k in ("code", "campaignId", "percent", "status", "expiresAt",
+                                                          "createdAt", "redeemedAt") if c.get(k) is not None}
+                            for c in _campaign_codes(ctx.tenant_id, email)]
     keys = {kind: key for kind, _, _, key in _GUEST_ROWS}
     for kind, _, item in _guest_rows(ctx, email, phone):
         out[keys[kind]].append(_catering_export(item) if kind == "catering" else _export_view(item))
@@ -512,7 +533,7 @@ def _anonymise(name, kind, item, now, note=None):
 
 def _delete_marketing(tenant_id, email):
     sub, address, code = _marketing_rows(tenant_id, email)
-    table = dynamo.table(os.environ["MARKETING_TABLE_NAME"]) if (sub or address) else None
+    table = dynamo.table(os.environ["MARKETING_TABLE_NAME"])
     deleted = 0
     if sub and sub.get("status") in retention.SUBSCRIBER_SUPPRESSED:
         # Bounced/complained: keep the hashed block (as data-retention does), drop the address.
@@ -539,6 +560,22 @@ def _delete_marketing(tenant_id, email):
         except ClientError as exc:
             if not consent.conditional_failed(exc):
                 raise
+    # Codes a campaign mailed to this address, and the rows that remember them.
+    pointer_sid = marketing.subscriber_id(tenant_id, email)
+    for campaign_code in _campaign_codes(tenant_id, email):
+        if campaign_code.get("status") in ("reserved", "redeemed"):
+            continue  # in use by an order, or evidence of a paid one
+        try:
+            table.delete_item(Key={"PK": campaign_code["PK"], "SK": campaign_code["SK"]}, ConditionExpression="#s = :s",
+                              ExpressionAttributeNames={"#s": "status"},
+                              ExpressionAttributeValues={":s": campaign_code.get("status")})
+            deleted += 1
+        except ClientError as exc:
+            if not consent.conditional_failed(exc):
+                raise
+            continue
+        table.delete_item(Key=offer.campaign_code_key(tenant_id, campaign_code["campaignId"], pointer_sid))
+        deleted += 1
     return deleted
 
 

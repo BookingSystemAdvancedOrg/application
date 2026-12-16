@@ -201,7 +201,7 @@ def _mail(ctx, sid, email, name, template):
 def _code_template(ctx, terms, code, expires, *, confirm_url):
     restaurant = ctx.tenant.get("name") or "Restaurangen"
     percent = int(terms["percent"])
-    notes = [f"Gäller till och med {expires[:10]}"]
+    notes = [f"Gäller till och med {offer.last_day(expires)}"]
     if int(terms.get("minOrderOre") or 0):
         notes.append(f"vid beställning för minst {offer.kronor(terms['minOrderOre'])}")
     notes.append("en gång, med den här e-postadressen")

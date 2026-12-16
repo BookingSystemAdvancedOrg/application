@@ -755,6 +755,8 @@ def handler(event, context):
         return exc.response()
     except _Refused as exc:
         return http.error(exc.status, exc.code)
+    except offer.DiscountClaimMismatch:
+        return http.error(400, "discount_claim_mismatch")
     except ValueError as exc:
         return http.error(400, str(exc))
     except feature_hooks.HookFailed:

@@ -82,12 +82,15 @@ def matches(item, token):
     return safe_compare.equal(token_for(item), token)
 
 
-def url(site_base, item, *, slug=None):
+def url(site_base, item, *, slug=None, cancel=False):
     """Absolute manage link, or None when the site's address is unknown.
     ``slug`` is for sites that can't tell the restaurant from their host
-    (dev on *.cloudfront.net): the site reads ``?restaurang=<slug>``."""
+    (dev on *.cloudfront.net): the site reads ``?restaurang=<slug>``.
+    ``cancel`` (the SMS link) adds ``steg=avboka``: the same page opens
+    straight on its cancel confirmation. The token stays in the hash."""
     if not site_base:
         return None
-    query = f"?restaurang={slug}" if slug else ""
+    params = ([f"restaurang={slug}"] if slug else []) + (["steg=avboka"] if cancel else [])
+    query = "?" + "&".join(params) if params else ""
     return (f"{site_base.rstrip('/')}/bokning/{item['locationId']}/{item['reservationId']}"
             f"{query}#{token_for(item)}")

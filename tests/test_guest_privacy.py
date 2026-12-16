@@ -285,3 +285,21 @@ def test_catering_export_has_no_per_dish_prices(env, guest):
         assert key not in text, key
     assert "draft" not in req and req["offer"]["lines"] == [{"name": "Oxfilé", "quantity": 30, "dishId": "d1"}]
     assert req["offer"]["totals"] == {"total": 527250, "vat": 56491, "discountPercent": 5}
+
+
+def test_campaign_codes_are_exported_and_erased_unless_in_use(env, guest):
+    mk = env["marketing"]
+    sid = m.subscriber_id(TENANT_A, "anna@example.se")
+    owner = offer.owner_key(TENANT_A, "anna@example.se")
+    for code, cid, status in (("AAAA-BBBB", "c1", "issued"), ("CCCC-DDDD", "c2", "redeemed")):
+        mk.put_item(Item={**offer.code_key(TENANT_A, code), "code": code, "ownerKey": owner, "campaignId": cid,
+                          "status": status, "percent": Decimal(15)})
+        mk.put_item(Item={**offer.campaign_code_key(TENANT_A, cid, sid), "code": code})
+    mk.put_item(Item={**offer.code_key(TENANT_A, "EEEE-FFFF"), "code": "EEEE-FFFF", "ownerKey": "someone-else",
+                      "campaignId": "c1", "status": "issued", "percent": Decimal(15)})
+    exported = call(env, "GET", "/privacy/guests", query={"email": "anna@example.se"})[1]
+    assert sorted(c["code"] for c in exported["campaignCodes"]) == ["AAAA-BBBB", "CCCC-DDDD"]
+    call(env, "POST", "/privacy/guests/erase", {"email": "anna@example.se"})
+    left = sorted(i["SK"] for i in mk.scan()["Items"])
+    # The unused code and its pointer are gone; the redeemed one stays as evidence of a paid order; others untouched.
+    assert left == sorted([f"CODE#CCCC-DDDD", f"CMP#c2#{sid}", "CODE#EEEE-FFFF"])

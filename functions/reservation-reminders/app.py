@@ -68,7 +68,7 @@ from datetime import datetime, timedelta, timezone
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from boto3.dynamodb.conditions import Attr, Key
-from botocore.exceptions import ClientError
+from botocore.exceptions import BotoCoreError, ClientError
 
 from shared import dynamo, guarantee, table_auto_free, tenant
 from shared import reservations as r
@@ -239,18 +239,18 @@ def _one_location(location, tenants, now):
     failed = False
     try:
         expired = expire_pending(location_id, now)
-    except ClientError:
+    except (BotoCoreError, ClientError):
         failed = True
         logger.exception("expiry failed for location %s", location_id)
     if os.environ.get("TABLE_ORDER_TABLE_NAME"):
         try:
             table_auto_free.sweep(location, now)
-        except ClientError:
+        except (BotoCoreError, ClientError):
             failed = True
             logger.exception("auto-free failed for location %s", location_id)
     try:
         hours = tenants.hours(tenant_id)
-    except ClientError:
+    except (BotoCoreError, ClientError):
         logger.exception("tenant lookup failed for location %s", location_id)
         return marked, expired, True
     if not hours:
@@ -263,7 +263,7 @@ def _one_location(location, tenants, now):
         for item in _candidates(location_id, zone, now, hours):
             if is_due(item, now, hours) and _mark(item, now):
                 marked += 1
-    except ClientError:
+    except (BotoCoreError, ClientError):
         # One location's failure must not stop the others; the next run
         # (15 min) picks its bookings up again - nothing was marked.
         failed = True

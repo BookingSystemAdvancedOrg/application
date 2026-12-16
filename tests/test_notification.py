@@ -263,6 +263,14 @@ def test_sms_carries_one_cancel_link_the_email_keeps_the_plain_manage_link(env):
     assert "steg=avboka" not in email["Message"]["Body"]["Text"]["Data"]
 
 
+def test_english_sms_says_cancel_with_the_same_link(env):
+    module, ses, sns = env
+    run(module, record(booking(language="en"), event_name="INSERT"))
+    message = sns.calls[0]["Message"]
+    assert "Cancel: https://" in message and "Avboka" not in message
+    assert message.count("https://") == 1 and message.count("steg=avboka") == 1
+
+
 def test_same_notice_id_is_never_sent_twice(env):
     module, ses, sns = env
     item = booking()

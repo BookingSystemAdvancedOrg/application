@@ -235,22 +235,6 @@ def _info_template(ctx, used):
                        {"type": "text", "text": "Har du inte bett om det här? Då kan du strunta i mejlet."}]}
 
 
-def _new_code(table, ctx, item, sid, owner, expires):
-    for _ in range(5):
-        code = offer.new_code()
-        try:
-            table.put_item(Item={**offer.code_key(ctx.tenant_id, code), "code": code, "tenantId": ctx.tenant_id,
-                                 "subscriberId": sid, "ownerKey": owner, "percent": int(item["percent"]),
-                                 "minOrderOre": int(item.get("minOrderOre") or 0), "expiresAt": expires,
-                                 "status": "issued", "createdAt": m.now_iso()},
-                           ConditionExpression="attribute_not_exists(PK)")
-            return code
-        except ClientError as exc:
-            if not dynamo.conditional_failed(exc):
-                raise
-    raise ClientError({"Error": {"Code": "CodeCollision", "Message": "no free code"}}, "PutItem")
-
-
 def _pending_subscriber(table, ctx, sid, email, name, location_id):
     """Double opt-in: the sign-up is stored as a pending consent (text and
     version kept). The address becomes "subscribed" only when its owner
@@ -324,7 +308,7 @@ def _signup(event):
         return sent
 
     expires = offer.expires_at(item.get("validDays") or 30, now)
-    code = _new_code(table, ctx, item, sid, owner, expires)
+    code = offer.issue_code(table, ctx.tenant_id, item, owner, expires, subscriberId=sid)
     try:
         table.put_item(Item={**offer.email_key(ctx.tenant_id, owner), "code": code, "createdAt": m.now_iso()},
                        ConditionExpression="attribute_not_exists(PK)")

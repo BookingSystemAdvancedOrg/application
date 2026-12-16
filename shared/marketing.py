@@ -467,6 +467,15 @@ def _ink_on(color):
     return "#1a1a1a" if (0.299 * r + 0.587 * g + 0.114 * b) > 160 else "#fdfaf6"
 
 
+def with_code_block(template, code, note):
+    """The template with a personal discount code box (the platform's own
+    "code" block) before its first button, or last when it has none."""
+    block = {"type": "code", "code": code, "label": "Din rabattkod", "note": note}
+    blocks = list(template["blocks"])
+    at = next((i for i, b in enumerate(blocks) if b["type"] == "button"), len(blocks))
+    return {**template, "blocks": blocks[:at] + [block] + blocks[at:]}
+
+
 def fill(text, values):
     """{förnamn} / {restaurang} placeholders; unknown ones are left as is."""
     def repl(match):
@@ -575,7 +584,7 @@ def render_email(template, *, tenant_row, restaurant, values, menu_items, site_u
                 + '</td></tr></table>')
             parts_text += [f"{item.get('name')}{' - ' + price_text if price_text else ''}", ""]
         elif kind == "code":
-            # Only built by the platform (welcome offer email), never by a template.
+            # Only built by the platform (welcome offer, campaign codes), never by a template.
             code = block["code"]
             parts_html.append(
                 f'<div style="margin:4px 0 20px;padding:18px;border:2px dashed {color};border-radius:8px;text-align:center">'
@@ -780,4 +789,5 @@ def bump_campaign(table, tenant_id, campaign_id, **counts):
 
 
 EMPTY_CAMPAIGN_STATS = {k: 0 for k in ("targeted", "sent", "failed", "delivered", "bounced", "complained", "clicked",
-                                      "unsubscribed", "bookings", "guests", "orders", "revenueOre")}
+                                      "unsubscribed", "bookings", "guests", "orders", "revenueOre",
+                                      "codes", "codesRedeemed", "codeRevenueOre", "codeDiscountOre")}

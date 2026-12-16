@@ -61,7 +61,13 @@ tags:
   - name: Reservations
     description: Guest table bookings, the guest manage link, and staff booking management.
   - name: Marketing
-    description: Cookieless visit statistics, email templates, campaigns and subscribers (plan feature "marketing").
+    description: |
+      Cookieless visit statistics, email templates, campaigns and subscribers (plan feature "marketing").
+      Owner routes (ANY /marketing/{proxy+}, see functions/marketing): a campaign may carry
+      `discount` {percent 5-50, minOrderOre 0-500000, validDays 7-90}. Every recipient then gets their own
+      single-use code in the email, bound to their address and frozen when the campaign is sent; checkout's
+      discountCode enforces owner, expiry, minimum and single use (payment-intent is unchanged). The
+      campaign's `stats` carry codes, codesRedeemed, codeRevenueOre and codeDiscountOre.
   - name: Insights
     description: The restaurant's own figures for a period (Statistik in the admin app).
   - name: Accounting

@@ -14,8 +14,8 @@ TRIGGER:
     GET    /marketing/audience?type=&days=&locationId= how many subscribers an audience reaches
            (type=segment&exportId=: a Guest CRM segment export, guestCrm only)
     GET    /marketing/campaigns
-    POST   /marketing/campaigns                        {name, templateId, subject?, audience}
-    GET    /marketing/campaigns/{id}
+    POST   /marketing/campaigns                        {name, templateId, subject?, audience, discount?}
+    GET    /marketing/campaigns/{id}                   stats include codes sent and redeemed
     PUT    /marketing/campaigns/{id}                   drafts only
     DELETE /marketing/campaigns/{id}                   drafts only
     POST   /marketing/campaigns/{id}/test              one email to the signed-in owner
@@ -77,7 +77,7 @@ MAX_CAMPAIGNS = 500
 RESUME_DAYS = 31  # a paused campaign can be continued the next month, not much later
 _DAY = re.compile(r"\d{4}-\d{2}-\d{2}")
 _SID = re.compile(r"[0-9a-f]{24}")
-_CAMPAIGN_FIELDS = {"name", "templateId", "subject", "audience"}
+_CAMPAIGN_FIELDS = {"name", "templateId", "subject", "audience", "discount"}
 _EXPORT_ID = re.compile(r"[A-Za-z0-9_-]{1,64}")
 
 
@@ -382,7 +382,7 @@ def _cmp_key(tenant_id, campaign_id):
 
 
 def _cmp_view(item, *, full=False):
-    keys = ("campaignId", "name", "templateId", "subject", "audience", "status", "scheduledAt", "startedAt",
+    keys = ("campaignId", "name", "templateId", "subject", "audience", "discount", "status", "scheduledAt", "startedAt",
             "sentAt", "finishedAt", "createdAt", "updatedAt", "stats")
     view = {k: item.get(k) for k in keys}
     if full and item.get("content"):
@@ -406,13 +406,16 @@ def _validate_campaign(ctx, data):
         subject = subject.strip()
     else:
         subject = None
+    discount = offer.validate_campaign_discount(data.get("discount"))
     raw = data.get("audience") or {"type": "all"}
     if isinstance(raw, dict) and raw.get("type") == "segment":
-        return {"name": name, "templateId": template_id, "subject": subject, "audience": _segment(ctx, raw)[0]}
-    audience = m.validate_audience(raw)
-    if audience.get("locationId") and not tenant.get_location(ctx.tenant_id, audience["locationId"]):
-        raise ValueError("audience.locationId is not one of the restaurant's locations")
-    return {"name": name, "templateId": template_id, "subject": subject, "audience": audience}
+        audience = _segment(ctx, raw)[0]
+    else:
+        audience = m.validate_audience(raw)
+        if audience.get("locationId") and not tenant.get_location(ctx.tenant_id, audience["locationId"]):
+            raise ValueError("audience.locationId is not one of the restaurant's locations")
+    return {"name": name, "templateId": template_id, "subject": subject, "audience": audience,
+            "discount": discount}
 
 
 def _frozen_template(ctx, campaign):
@@ -437,6 +440,11 @@ def _campaign_action(ctx, campaign, action, event):
         if not m.valid_email(to):
             raise ValueError("your account has no email address to send a test to")
         template = _frozen_template(ctx, campaign)
+        discount = campaign.get("discount")
+        if discount:
+            # A sample code ("0" is not in the code alphabet): it can never be used.
+            template = m.with_code_block(template, "TEST-0000",
+                                         offer.code_note(discount, offer.expires_at(discount["validDays"])))
         snapshot = _sender_snapshot(ctx, template)
         links = m.campaign_links(template, snapshot["siteUrl"], m.slug(campaign["name"]), campaign["campaignId"],
                                  snapshot["siteQuery"])
@@ -459,7 +467,13 @@ def _campaign_action(ctx, campaign, action, event):
             if when < now - timedelta(minutes=1) or when > now + timedelta(days=90):
                 raise ValueError("scheduledAt must be between now and 90 days ahead")
         template = _frozen_template(ctx, campaign)
+        discount = campaign.get("discount")
+        if discount:
+            offer.check_campaign_claims(template, template["subject"], int(discount["percent"]))
         snapshot = _sender_snapshot(ctx, template, when)
+        if discount:
+            # Frozen with the content: marketing-send issues each recipient's code from this.
+            snapshot["discount"] = {k: int(discount[k]) for k in ("percent", "minOrderOre", "validDays")}
         if not snapshot["postalAddress"]:
             raise ValueError("the restaurant has no legal name and address for the footer")
         if not snapshot["siteUrl"] and any(b["type"] == "button" and b.get("destination") != "custom"
@@ -539,7 +553,7 @@ def _campaigns(ctx, method, rest, event):
     if not rest:
         if method == "GET":
             items = _query_all(table, KeyConditionExpression=Key("PK").eq(m.cmp_pk(ctx.tenant_id)),
-                               ProjectionExpression="campaignId, #n, templateId, subject, audience, #st, scheduledAt, "
+                               ProjectionExpression="campaignId, #n, templateId, subject, audience, discount, #st, scheduledAt, "
                                                     "startedAt, sentAt, finishedAt, createdAt, updatedAt, stats",
                                ExpressionAttributeNames={"#n": "name", "#st": "status"})
             items.sort(key=lambda i: i.get("createdAt") or "", reverse=True)
@@ -576,10 +590,12 @@ def _campaigns(ctx, method, rest, event):
         try:
             out = table.update_item(
                 Key=key, ConditionExpression="#st = :draft",
-                UpdateExpression="SET #n = :n, templateId = :t, subject = :s, audience = :a, updatedAt = :u",
+                UpdateExpression="SET #n = :n, templateId = :t, subject = :s, audience = :a, updatedAt = :u"
+                                 + (", discount = :d" if data["discount"] else " REMOVE discount"),
                 ExpressionAttributeNames={"#n": "name", "#st": "status"},
                 ExpressionAttributeValues={":n": data["name"], ":t": data["templateId"], ":s": data["subject"],
-                                           ":a": data["audience"], ":u": m.now_iso(), ":draft": "draft"},
+                                           ":a": data["audience"], ":u": m.now_iso(), ":draft": "draft",
+                                           **({":d": data["discount"]} if data["discount"] else {})},
                 ReturnValues="ALL_NEW")
         except ClientError as exc:
             if exc.response.get("Error", {}).get("Code") != "ConditionalCheckFailedException":

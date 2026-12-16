@@ -233,7 +233,7 @@ def test_sms_link_without_a_slug_site_goes_to_the_shared_dev_site(env, monkeypat
     assert link.scheme == "https" and link.netloc == "dev123.cloudfront.net"
     route = _GUEST_ROUTE.fullmatch(link.path)
     assert route and route["location"] == LOC_A and route["reservation"] == "a" * 32
-    assert parse_qs(link.query) == {"restaurang": ["roma"]}
+    assert parse_qs(link.query) == {"restaurang": ["roma"], "steg": ["avboka"]}
     assert manage_link.matches(item, link.fragment)
 
 
@@ -246,10 +246,21 @@ def test_sms_link_with_a_slug_site_resolves_to_the_guest_route(env, monkeypatch)
     item = booking()
     run(module, record(item, event_name="INSERT"))
     link = urlsplit(_sms_link(sns.calls[0]["Message"]))
-    assert link.netloc == "roma.dev.booqy.se" and link.query == ""
+    assert link.netloc == "roma.dev.booqy.se" and parse_qs(link.query) == {"steg": ["avboka"]}
     route = _GUEST_ROUTE.fullmatch(link.path)
     assert route and route["location"] == LOC_A and route["reservation"] == "a" * 32
     assert manage_link.matches(item, link.fragment)
+
+
+def test_sms_carries_one_cancel_link_the_email_keeps_the_plain_manage_link(env):
+    module, ses, sns = env
+    item = booking()
+    run(module, record(item, event_name="INSERT"))
+    message = sns.calls[0]["Message"]
+    assert "Avboka: https://" in message and "Se/avboka" not in message
+    assert message.count("https://") == 1 and message.count("steg=avboka") == 1
+    email = next(c for c in ses.calls if c["Destination"]["ToAddresses"] == ["anna@example.se"])
+    assert "steg=avboka" not in email["Message"]["Body"]["Text"]["Data"]
 
 
 def test_same_notice_id_is_never_sent_twice(env):

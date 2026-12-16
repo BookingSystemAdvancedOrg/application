@@ -384,7 +384,7 @@ def test_the_read_timeout_follows_the_time_left(gs):
     ({"source": "staff"}, "guarantee sms is for phone bookings"),
     ({"phone": None}, "guarantee sms needs the guest's phone number"),
     ({"source": "walk_in", "guarantee": "waived"}, "guarantee waived is for phone bookings"),
-    ({"guarantee": "deposit"}, "guarantee must be link or sms"),
+    ({"guarantee": "deposit"}, "guarantee must be link, sms or waived"),
 ])
 def test_sms_mode_is_for_phone_bookings(gs, extra, message):
     response, body = sms_book(gs, **extra)

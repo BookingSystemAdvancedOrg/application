@@ -360,6 +360,35 @@ def test_cost_explorer_failure_is_a_warning_and_uses_stored_cost(env):
     assert env["sns"].calls and "warning" in env["sns"].calls[0]["Subject"]
 
 
+def test_a_failed_log_query_keeps_the_stored_counts_instead_of_a_partial_one(env, monkeypatch):
+    first = env["app"].handler({"from": "2026-10-18", "to": "2026-10-18"}, Context())
+    assert first["days"] == ["2026-10-18"]
+    stored = _row(env, f"TENANT#{A}", "DAY#2026-10-18")["requests"]
+    assert stored == 300
+    from botocore.exceptions import ClientError
+
+    def fail(**kwargs):
+        raise ClientError({"Error": {"Code": "ThrottlingException", "Message": "slow down"}}, "StartQuery")
+
+    monkeypatch.setattr(env["logs"], "start_query", fail)
+    out = env["app"].handler({"from": "2026-10-18", "to": "2026-10-18"}, Context())
+    assert any(w.startswith("request count failed for 2026-10-18") for w in out["warnings"])
+    assert _row(env, f"TENANT#{A}", "DAY#2026-10-18")["requests"] == stored
+
+
+def test_a_tenant_whose_locations_cannot_be_read_fails_the_day_instead_of_storing_zeros(env, monkeypatch):
+    from botocore.exceptions import ClientError
+
+    def fail(tenant_id):
+        raise ClientError({"Error": {"Code": "ProvisionedThroughputExceededException", "Message": "x"}}, "Query")
+
+    monkeypatch.setattr(env["app"], "list_locations", fail)
+    out = env["app"].handler({"from": "2026-10-18", "to": "2026-10-18"}, Context())
+    assert out["days"] == [] and any(w.startswith("2026-10-18:") for w in out["warnings"])
+    row = env["t"]["finance"].get_item(Key={"PK": f"TENANT#{A}", "SK": "DAY#2026-10-18"}).get("Item") or {}
+    assert "bookings" not in row and "computedAt" not in row
+
+
 def test_missing_log_group_is_skipped(env):
     env["logs"].missing = {"/aws/lambda/dev-b"}
     out = env["app"].handler({"from": "2026-10-18", "to": "2026-10-18"}, Context())

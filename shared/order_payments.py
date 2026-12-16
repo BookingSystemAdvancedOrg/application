@@ -94,9 +94,7 @@ def session_matches(session, item):
             and (session.get("currency") or "").lower() == o.CURRENCY)
 
 
-def _conditional_failed(exc):
-    return isinstance(exc, ClientError) and \
-        exc.response.get("Error", {}).get("Code") == "ConditionalCheckFailedException"
+_conditional_failed = dynamo.conditional_failed
 
 
 def settle_paid(item, session, now, actor, *, method="online"):

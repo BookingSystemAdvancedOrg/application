@@ -51,6 +51,7 @@ from datetime import datetime, timezone
 
 import boto3
 
+from shared import safe_compare
 from shared.voice_provider import SipTarget, TransferResult, VoiceEvent, VoiceProvider, VoiceProviderError, _header
 
 API_BASE = "https://api.elevenlabs.io"          # EU residency: https://api.eu.residency.elevenlabs.io
@@ -307,12 +308,12 @@ class RealVoiceProvider(VoiceProvider):
         secret = str(self.secret.get("webhookSecret") or "")
         parts = dict(p.split("=", 1) for p in str(header or "").split(",") if "=" in p)
         stamp, given = parts.get("t", ""), parts.get("v0", "")
-        if not secret or not stamp.isdigit() or not given:
+        if not secret or not re.fullmatch(r"[0-9]{1,12}", stamp) or not given:
             raise VoiceProviderError("unauthorized")
         if abs(self._now() - int(stamp)) > SIGNATURE_TOLERANCE_S:
             raise VoiceProviderError("unauthorized")
         wanted = hmac.new(secret.encode(), f"{stamp}.{raw}".encode(), hashlib.sha256).hexdigest()
-        if not hmac.compare_digest(wanted, given):
+        if not safe_compare.equal(wanted, given):
             raise VoiceProviderError("unauthorized")
 
     def parse_webhook(self, headers, body, **request):
@@ -323,7 +324,7 @@ class RealVoiceProvider(VoiceProvider):
             return self._post_call(_json(raw))
         token = str(_header(headers, TOKEN_HEADER) or "")
         expected = str(self.secret.get("initiationToken") or "")
-        if not expected or not hmac.compare_digest(token.encode(), expected.encode()):
+        if not expected or not safe_compare.equal(expected, token):
             raise VoiceProviderError("unauthorized")
         data = _json(raw)
         call_ref = data.get("conversation_id") or data.get("call_sid")

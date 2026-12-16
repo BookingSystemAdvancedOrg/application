@@ -116,8 +116,7 @@ def _epoch(at: datetime) -> int:
     return int(at.timestamp())
 
 
-def _conditional_failed(exc: ClientError) -> bool:
-    return exc.response.get("Error", {}).get("Code") == "ConditionalCheckFailedException"
+_conditional_failed = dynamo.conditional_failed
 
 
 def _put_already_exists(exc: ClientError) -> bool:

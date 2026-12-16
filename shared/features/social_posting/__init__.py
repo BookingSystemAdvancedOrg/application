@@ -76,8 +76,7 @@ def parse_iso(value) -> Optional[datetime]:
         return None
 
 
-def conditional_failed(exc: ClientError) -> bool:
-    return exc.response.get("Error", {}).get("Code") == "ConditionalCheckFailedException"
+conditional_failed = dynamo.conditional_failed
 
 
 def plain(value):

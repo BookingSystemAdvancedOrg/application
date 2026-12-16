@@ -54,3 +54,13 @@ def test_ticket_link_and_scan_with_non_ascii_mac_are_rejected(monkeypatch):
     assert qr.read_token(f"{body}.åå") is None
     monkeypatch.setattr(qr, "scan_key", lambda tenant_id, occ_id: "00" * 32)
     assert qr.verify(TENANT, "occ", "abc123", "å" * 16) is False
+
+
+def test_waitlist_token_non_ascii_is_invalid(monkeypatch):
+    from shared.features import waitlist
+    monkeypatch.setattr(waitlist, "_mac", lambda body: "mac")
+    good = waitlist.token_for("loc-1", "2027-01-01", "entry12345")
+    assert waitlist.read_token(good) == ("loc-1", "2027-01-01", "entry12345")
+    body = good.split(".")[0]
+    assert waitlist.read_token(f"{body}.\u00e5\u00e5") is None
+    assert waitlist.read_token("\u00e5." + good.split(".")[1]) is None

@@ -95,8 +95,7 @@ def local_day(at: datetime, tz_name="Europe/Stockholm") -> str:
     return at.astimezone(ZoneInfo(tz_name or "Europe/Stockholm")).date().isoformat()
 
 
-def conditional_failed(exc: ClientError) -> bool:
-    return exc.response.get("Error", {}).get("Code") == "ConditionalCheckFailedException"
+conditional_failed = dynamo.conditional_failed
 
 
 def plain(value):

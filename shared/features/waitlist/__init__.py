@@ -34,7 +34,7 @@ from zoneinfo import ZoneInfo
 from boto3.dynamodb.conditions import Key
 from botocore.exceptions import ClientError
 
-from shared import dynamo, manage_link
+from shared import dynamo, manage_link, safe_compare
 
 FEATURE_ID = "waitlist"
 FEATURE_KEY = "waitlist"
@@ -81,8 +81,7 @@ def parse_iso(value) -> Optional[datetime]:
         return None
 
 
-def conditional_failed(exc: ClientError) -> bool:
-    return exc.response.get("Error", {}).get("Code") == "ConditionalCheckFailedException"
+conditional_failed = dynamo.conditional_failed
 
 
 def plain(value):
@@ -306,10 +305,10 @@ def token_for(location_id, day, entry_id) -> str:
 
 def read_token(token):
     """(locationId, day, entryId) of a valid token, or None."""
-    if not isinstance(token, str) or len(token) > 400 or token.count(".") != 1:
+    if not isinstance(token, str) or len(token) > 400 or not token.isascii() or token.count(".") != 1:
         return None
     body, mac = token.split(".")
-    if not hmac.compare_digest(_mac(body), mac):
+    if not safe_compare.equal(_mac(body), mac):
         return None
     try:
         payload = json.loads(base64.urlsafe_b64decode(body + "=" * (-len(body) % 4)))

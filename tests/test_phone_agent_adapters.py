@@ -178,6 +178,16 @@ def test_post_call_webhook_is_verified_and_becomes_disclosure_evidence_and_the_e
     assert voice.parse_webhook(headers, raw) == []
 
 
+def test_malformed_signature_header_is_unauthorized_not_a_crash():
+    voice = provider(Http([]), now=lambda: 1_800_000_100)
+    for header in ("t=1800000000,v0=\u00e5", "t=\u0661\u0662\u0663,v0=abc", "t=" + "9" * 30 + ",v0=abc"):
+        with pytest.raises(VoiceProviderError) as raised:
+            voice.parse_webhook({"ElevenLabs-Signature": header}, "{}")
+        assert raised.value.code == "unauthorized"
+    with pytest.raises(VoiceProviderError):
+        voice.parse_webhook({"X-Booqy-Webhook-Token": "\u00e5"}, "{}")
+
+
 def test_initiation_webhook_needs_the_token_and_answers_initiation_data():
     voice = provider(Http([]))
     body = json.dumps({"caller_id": "+46701112233", "called_number": "+46101234567", "agent_id": "ag",

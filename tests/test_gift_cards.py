@@ -347,7 +347,9 @@ def test_list_detail_and_liability(env):
     issue(env, P2, amount=250)
     status, body = http_call(env, "GET", "/tenant/gift-cards", claims=OWNER_A)
     assert status == 200 and body["liabilitySek"] == 750 and len(body["cards"]) == 2
-    assert http_call(env, "GET", "/tenant/gift-cards", query={"status": "nope"}, claims=OWNER_A)[0] == 400
+    status, err = http_call(env, "GET", "/tenant/gift-cards", query={"status": "nope"}, claims=OWNER_A)
+    assert status == 400 and err["code"] == "invalid_status" and err["field"] == "status"
+    assert http_call(env, "GET", "/tenant/gift-cards", query={"x": "1"}, claims=OWNER_A)[1]["code"] == "unsupported_query"
     assert http_call(env, "GET", "/tenant/gift-cards", claims=STAFF_A)[1]["error"] == "no_access"
     card_id = gc.card_id_for(P1)
     status, card = http_call(env, "GET", "/tenant/gift-cards/{cardId}", params={"cardId": card_id}, claims=OWNER_A)

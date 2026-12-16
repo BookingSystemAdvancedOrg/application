@@ -859,3 +859,35 @@ def test_subscriber_lookup_by_email_and_suppressed_group(env):
     assert admin(fn, "GET", "/marketing/subscribers", query={"email": "nope"})["statusCode"] == 400
     blocked = body_of(admin(fn, "GET", "/marketing/subscribers", query={"status": "suppressed"}))
     assert sorted(s["status"] for s in blocked["subscribers"]) == ["bounced", "complained"]
+
+
+def test_stream_retries_a_code_failure_and_skips_an_unreadable_record(env, monkeypatch):
+    sync = load("marketing-sync")
+
+    def regression(*args, **kwargs):
+        raise TypeError("regression")
+
+    monkeypatch.setattr(sync, "_reservation", regression)
+    assert sync.handler(stream(RES_TABLE, booking()), None) == {"batchItemFailures": [{"itemIdentifier": "1"}]}
+    unreadable = stream(RES_TABLE, booking())
+    unreadable["Records"][0]["dynamodb"]["NewImage"] = {"x": {"BOGUS": "1"}}
+    assert sync.handler(unreadable, None) == {"batchItemFailures": []}
+
+
+def test_campaign_edit_and_delete_lose_a_race_with_a_send_as_409(env, monkeypatch):
+    fn = load("marketing")
+    _, cmp = draft(env, fn)
+    path = f"/marketing/campaigns/{cmp['campaignId']}"
+    key = {"PK": m.cmp_pk(TENANT_A), "SK": f"CMP#{cmp['campaignId']}"}
+    real = fn._validate_campaign
+
+    def sending_started(ctx, data):  # the send flips the status between the read and the write
+        env.table.update_item(Key=key, UpdateExpression="SET #st = :q", ExpressionAttributeNames={"#st": "status"},
+                              ExpressionAttributeValues={":q": "queued"})
+        return real(ctx, data)
+
+    monkeypatch.setattr(fn, "_validate_campaign", sending_started)
+    out = admin(fn, "PUT", path, {"name": "Nytt namn", "templateId": cmp["templateId"], "audience": {"type": "all"}})
+    assert out["statusCode"] == 409 and body_of(out)["error"] == "campaign_not_draft"
+    assert admin(fn, "DELETE", path)["statusCode"] == 409
+    assert env.table.get_item(Key=key)["Item"]["status"] == "queued"

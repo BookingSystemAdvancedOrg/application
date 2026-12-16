@@ -50,7 +50,6 @@ ENV_VARS:
 """
 
 import copy
-import importlib
 import json
 import logging
 import os
@@ -59,7 +58,7 @@ from datetime import date, timedelta
 from boto3.dynamodb.conditions import Key
 from botocore.exceptions import BotoCoreError, ClientError
 
-from shared import availability, departure, dynamo, http, menu, reservations, tenant
+from shared import availability, departure, dynamo, http, menu, reservations, routing, tab_tickets as tt, tenant
 from shared import table_orders as t
 from shared import super_access
 
@@ -73,17 +72,6 @@ _names = {}
 
 
 # --- collaborators -------------------------------------------------------------------
-
-def _tickets():
-    """shared/tab_tickets.py (tickets, stations, menu view), imported when
-    needed; None when this build does not have it (writes still work, rounds
-    stay "not dispatched")."""
-    try:
-        return importlib.import_module("shared.tab_tickets")
-    except ImportError:
-        logger.error(json.dumps({"tableOrder": "tab_tickets_missing"}))
-        return None
-
 
 def _actor(ctx):
     sub = ctx.sub
@@ -102,9 +90,6 @@ def _actor(ctx):
 
 
 def _ticket_states(location_id, tab_id):
-    tt = _tickets()
-    if tt is None:
-        return {}
     try:
         states = tt.round_ticket_states(location_id, tab_id) or {}
     except Exception:  # noqa: BLE001 - ticket states are a hint, never fail the screen
@@ -142,11 +127,7 @@ def _cooking_courses(tab, states):
 
 
 def _resolver(location_id):
-    tt = _tickets()
-    if tt is None:
-        return None
     try:
-        from shared import routing
         config = routing.get_config(location_id)
     except Exception:  # noqa: BLE001 - the facade loads its own config then
         logger.exception("routing config unavailable")
@@ -162,13 +143,6 @@ def _resolver(location_id):
 
 
 # --- responses -----------------------------------------------------------------------
-
-def _round_view(tab, number):
-    if number is None:
-        return None
-    view = t.tab_view(tab)
-    return next((r for r in view["rounds"] if int(r["round"]) == int(number)), None)
-
 
 def _send_result(location_id, tab, round_number, warnings, *, replayed=False, status=200):
     view = t.tab_view(tab, _ticket_states(location_id, tab["tabId"]))
@@ -194,7 +168,7 @@ def _warning_texts(result_warnings, stations):
                      "Koppla en skrivare i Inställningar > Skrivare.")
         else:
             code = "dispatch_failed"
-            text = "Bongen kunde inte skickas. Tryck Skicka igen."
+            text = _DISPATCH_FAILED_TEXT
         out.append({"code": code, **({"stationId": warning["stationId"]} if warning.get("stationId") else {}),
                     "text": text})
     for station in stations:
@@ -204,16 +178,14 @@ def _warning_texts(result_warnings, stations):
     return out
 
 
-_FAILED = [{"code": "dispatch_failed", "text": "Bongen kunde inte skickas. Tryck Skicka igen."}]
+_DISPATCH_FAILED_TEXT = "Bongen kunde inte skickas. Tryck Skicka igen."
+_FAILED = [{"code": "dispatch_failed", "text": _DISPATCH_FAILED_TEXT}]
 
 
 def _dispatch(ctx, location_id, tab, round_number, now):
     """Tickets for one round, then rounds[n].dispatched. Returns (tab,
     warnings). Print problems never fail the request."""
     round_ = next(r for r in tab["rounds"] if int(r["round"]) == int(round_number))
-    tt = _tickets()
-    if tt is None:
-        return tab, list(_FAILED)
     fn = {t.ORDER: "dispatch_round", t.FIRE: "dispatch_round", t.VOID_ROUND: "dispatch_void",
           t.MOVE: "dispatch_move"}[round_["kind"]]
     try:
@@ -337,35 +309,7 @@ def _menu(location_id, ctx):
     rows, categories_row = _menu_rows(location_id)
     items = _available(rows, categories_row, now, ctx.location.get("timezone"))
     categories = t.categories_with_course(categories_row)
-    tt = _tickets()
-    if tt is not None:
-        return http.respond(200, tt.menu_view(location_id, items, categories))
-    return http.respond(200, _plain_menu(items, categories))
-
-
-def _plain_menu(items, categories):
-    """The menu without stations (only when shared/tab_tickets.py is missing)."""
-    by_id = {c["categoryId"]: c for c in categories}
-    out = []
-    for row in items:
-        try:
-            price = t._price(row.get("price"))
-        except ValueError:
-            continue
-        cat = row.get("category")
-        options = menu.options_view(row)
-        out.append({
-            "menuItemId": row["menuItemId"], "name": row.get("name") or "", "description": row.get("description") or "",
-            "price": price, "categoryId": cat, "alcohol": row.get("alcohol") is True,
-            "allergens": options["allergens"],
-            "options": [{**g, "choices": [{"name": c["name"], "price": t._price(c["price"])} for c in g["choices"]]}
-                        for g in options["options"]],
-            "imageKey": row.get("imageKey"), "imageFocus": row.get("imageFocus"),
-            "course": t.course_of(by_id.get(cat), category_id=cat, alcohol=row.get("alcohol") is True,
-                                  category_name=(by_id.get(cat) or {}).get("name")),
-            "stationId": None, "stationName": None,
-        })
-    return {"categories": categories, "items": t._plain(out), "stations": []}
+    return http.respond(200, tt.menu_view(location_id, items, categories))
 
 
 def _get(location_id, tab_id):
@@ -464,7 +408,8 @@ def _guest(location_id, ctx, data, table, now, today):
             # Paid and gone: the table is free for someone else.
             raise t.TabError("table_not_seated")
         seated_here = item.get("status") == reservations.ARRIVED and table["tableId"] in (item.get("tableIds") or [])
-        if item.get("date") == today and item.get("status") in ("arrived", "reserved", "pending"):
+        if item.get("date") == today and item.get("status") in (
+                reservations.ARRIVED, reservations.RESERVED, reservations.PENDING):
             if seated_here or not needs_arrival:
                 booking = t.guest_view(item, location=ctx.location)
             elif item.get("status") != reservations.ARRIVED:
@@ -571,13 +516,15 @@ def _mutate(location_id, ctx, tab_id, request_id, action, apply, now, *, expecte
             raise _with_tab(exc, original)
         if number is _NO_CHANGE:
             return tab, None
-        ops = [t.request_op(location_id, request_id, tab_id, number, action, now),
-               t.tab_put_op(location_id, tab, before),
-               t.state_op(location_id),
-               t.pointer_put_op(location_id, tab, refresh=True),
-               *(extra_ops(original, tab) if extra_ops else
+        tab_put = t.tab_put_op(location_id, tab, before)
+        base = [t.request_op(location_id, request_id, tab_id, number, action, now), tab_put,
+                t.state_op(location_id), t.pointer_put_op(location_id, tab, refresh=True)]
+        tab_op = next(i for i, op in enumerate(base) if op is tab_put)
+        # After the base ops come the table locks, the only ops a lock conflict can fail.
+        locks = (extra_ops(original, tab) if extra_ops else
                  [t.lock_put_op(location_id, tab, now, own=True)] if tab["status"] == t.OPEN
-                 and not tab.get("parkedAt") else [])]
+                 and not tab.get("parkedAt") else [])
+        ops = base + locks
         try:
             t.transact(ops)
         except t.TransactionFailed as exc:
@@ -585,7 +532,7 @@ def _mutate(location_id, ctx, tab_id, request_id, action, apply, now, *, expecte
             if existing:
                 return "replay", existing
             failed = [r == "ConditionalCheckFailed" for r in exc.reasons]
-            if len(failed) > 4 and not failed[1] and any(failed[4:]):
+            if len(failed) > len(base) and not failed[tab_op] and any(failed[len(base):]):
                 raise _LockConflict(original) from None
             if expected is not None:
                 fresh = t.load(location_id, tab_id)

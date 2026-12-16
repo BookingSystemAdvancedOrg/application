@@ -18,9 +18,11 @@ TRIGGER:
 
 PURPOSE:
     The printer's side of kitchen printing (shared/printing.py). Secrets are
-    compared by SHA-256 in constant time; the printer's MAC address is bound
-    on its first poll and required on every request after that (POST body
-    printerMAC, GET/DELETE ?mac=). Failed logins are counted per IP address
+    compared by SHA-256 in constant time. On Star CloudPRNT the printer's MAC
+    address is bound on its first poll and required on every request after
+    that (POST body printerMAC, GET/DELETE ?mac=); Epson Server Direct Print
+    sends no MAC, so an Epson device authenticates with its secret only (a
+    device bound through Star cannot switch to Epson). Failed logins are counted per IP address
     after the check fails (shared/request_guard.py): past the limit the
     answer is 429 instead of 401. The secret is 256 random bits, so the
     counter limits noise and cost, not guessing; counting before every check
@@ -32,8 +34,8 @@ PURPOSE:
     Tickets are rendered at fetch time (shared/print_ticket.py): a station
     ticket from its TICKET item (shared/routing.py) and the order (name), so
     the job itself holds no personal data; a ticket that was cancelled, or
-    whose order is no longer open, is dropped instead of printed. An automatic job whose order
-    is already completed or cancelled is dropped instead of printed.
+    whose order is no longer open (completed or cancelled), is dropped instead
+    of printed.
 
 ENV_VARS:
     ENVIRONMENT, TENANT_TABLE_NAME, LOCATION_TABLE_NAME, LOCATION_ID_INDEX_NAME,

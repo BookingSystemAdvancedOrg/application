@@ -854,7 +854,8 @@ def handler(event, context=None):
         return _err(exc.status, exc.code, exc.field)
     except bot_check.Unavailable:
         return _err(503, "service_unavailable")
-    except availability.AvailabilityConflict:
+    except availability.AvailabilityConflict as exc:
+        logger.warning(json.dumps({"route": route, "availability": "AvailabilityConflict", "detail": str(exc)}))
         return _err(409, "availability_changed")
     except availability.AvailabilityServiceFailure as exc:
         logger.error(json.dumps({"route": route, "availability": type(exc).__name__}))

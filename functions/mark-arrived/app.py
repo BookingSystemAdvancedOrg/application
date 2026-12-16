@@ -310,7 +310,7 @@ def _extend(ctx, item, end_time, override, now):
     if end % booking_rules.TIME_STEP and not (walk_in and (end - start) % booking_rules.TIME_STEP == 0):
         raise ValueError(f"endTime must be in steps of {booking_rules.TIME_STEP} minutes")
     if end - start < booking_rules.MIN_MINUTES:
-        raise ValueError("endTime must be at least 15 minutes after startTime")
+        raise ValueError(f"endTime must be at least {booking_rules.MIN_MINUTES} minutes after startTime")
     if end == availability.minute_of_day(item["endTime"]):
         return None
     availability.set_tenant(ctx.tenant_id)

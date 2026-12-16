@@ -299,7 +299,7 @@ def test_a_layout_cutover_race_during_an_offer_answers_try_again_not_outage(env,
     def racing(*args, **kwargs):
         raise shared_availability.AvailabilityConflict("layout cutover")
 
-    monkeypatch.setitem(env.api.ROUTES, "POST /locations/{locationId}/waitlist/{entryId}/offer", racing)
+    monkeypatch.setattr(shared_availability, "day_context", racing)
     status, body = offer(env)
     assert (status, body["error"]) == (409, "availability_changed")
 

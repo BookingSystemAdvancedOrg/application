@@ -274,7 +274,7 @@ def test_account_link_is_for_the_callers_stripe_account(app, monkeypatch):
     assert payload["account"] == "acct_A"
     onboarding = payload["use_case"]["account_onboarding"]
     assert onboarding["configurations"] == ["merchant"]
-    assert onboarding["return_url"] == f"{ADMIN_URL}/settings/payments?stripe=return"
+    assert onboarding["return_url"] == f"{ADMIN_URL}/installningar?stripe=return#betalningar"
 
 
 def test_account_link_without_stripe_account_is_409(app):

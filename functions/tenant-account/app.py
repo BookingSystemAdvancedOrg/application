@@ -16,8 +16,8 @@ PURPOSE:
     usage, Stripe onboarding status, domains and the locations the caller may
     work with (GET - owner and staff; staff see only their assigned
     location), the
-    few fields an owner may edit themselves (PATCH: senderName,
-    replyToEmail, branding, notifications, insights) and a fresh Stripe onboarding link (POST, owner).
+    few fields an owner may edit themselves (PATCH: see _EDITABLE) and a fresh
+    Stripe onboarding link (POST, owner).
     POST /tenant/dpa/accept (owner): accepts the current personuppgifts-
     biträdesavtal (shared/dpa.py) - an append-only DPA#<tenant> row with version,
     time and the accepting user, plus the `dpa` summary on PROFILE.
@@ -52,9 +52,9 @@ ENV_VARS:
 AWS RESOURCE ACCESS:
     Tenant table GetItem/Query; location table Query on the caller's own
     TENANT# partition / GetItem; user table GetItem of the caller's own
-    profile (staff); UpdateItem limited by IAM to senderName,
-    replyToEmail, branding, notifications, insights, updatedAt, updatedBy with ReturnValues
-    NONE/UPDATED_*; GetSecretValue on the platform Stripe key. DPA accept:
+    profile (staff); UpdateItem limited by IAM to the _EDITABLE
+    fields plus updatedAt, updatedBy (infrastructure tenant-account IAM) with
+    ReturnValues NONE/UPDATED_*; GetSecretValue on the platform Stripe key. DPA accept:
     PutItem of a new DPA# row and UpdateItem of `dpa` on PROFILE, in one
     transaction (infrastructure dpa-iam.tf); terms accept the same with
     TERMS# and `terms` (terms-iam.tf). Billing: Stripe API calls only (the
@@ -79,10 +79,9 @@ import boto3
 from boto3.dynamodb.conditions import Key
 from botocore.exceptions import BotoCoreError, ClientError
 
-from shared import console_invoke, dpa, staff_access, tenant, terms
+from shared import console_invoke, dpa, http, staff_access, tenant, terms
 from shared import stripe_client, stripe_mode
 from shared.dynamo import table
-from shared.responses import json_response
 from shared import super_access, super_context
 
 ENVIRONMENT = os.environ["ENVIRONMENT"]
@@ -117,30 +116,6 @@ _stripe_key = None
 
 class _ServiceFailure(Exception):
     """A dependency answered something unusable."""
-
-
-def _response(status, body, headers=None):
-    return json_response(
-        status, body, headers={"Cache-Control": "no-store", **(headers or {})}
-    )
-
-
-def _error(status, message):
-    return _response(status, {"error": message})
-
-
-def _route(event):
-    request_context = event.get("requestContext") or {}
-    http = request_context.get("http") if isinstance(request_context, dict) else None
-    http = http if isinstance(http, dict) else {}
-    method = http.get("method")
-    method = method.upper() if isinstance(method, str) else ""
-    route_key = event.get("routeKey")
-    if isinstance(route_key, str) and " " in route_key:
-        path = route_key.split(" ", 1)[1]
-    else:
-        path = http.get("path") if isinstance(http.get("path"), str) else ""
-    return method, path.rstrip("/") or "/"
 
 
 def _now():
@@ -226,7 +201,7 @@ def _booqy_access(ctx, row):
     log = table(super_access.log_table_name()).query(
         KeyConditionExpression=Key("PK").eq(tenant.tenant_pk(ctx.tenant_id)),
         ScanIndexForward=False, Limit=100).get("Items", [])
-    return _response(HTTPStatus.OK.value, {
+    return http.respond(HTTPStatus.OK.value, {
         "grants": sorted(({"name": g.get("name"), "grantedAt": g.get("grantedAt")} for g in grants.values()),
                          key=lambda g: str(g["grantedAt"])),
         "sessions": sorted(({"name": s.get("name"), "reason": s.get("reason"), "openedAt": s.get("openedAt"),
@@ -538,7 +513,7 @@ def _accept_dpa(ctx, event):
     if set(body) - {"version"}:
         raise ValueError("only version may be sent")
     if body.get("version") != dpa.CURRENT_VERSION:
-        return _response(
+        return http.respond(
             HTTPStatus.CONFLICT.value,
             {"error": "dpa_version_outdated", "currentVersion": dpa.CURRENT_VERSION},
         )
@@ -575,7 +550,7 @@ def _accept_dpa(ctx, event):
         ]
     )
     tenant.invalidate(ctx.tenant_id)
-    return _response(HTTPStatus.OK.value, _public_tenant(ctx, _fresh_profile(ctx.tenant_id)))
+    return http.respond(HTTPStatus.OK.value, _public_tenant(ctx, _fresh_profile(ctx.tenant_id)))
 
 
 # --- POST /tenant/terms/accept ---------------------------------------------------
@@ -585,7 +560,7 @@ def _accept_terms(ctx, event):
     if set(body) - {"version"}:
         raise ValueError("only version may be sent")
     if body.get("version") != terms.CURRENT_VERSION:
-        return _response(
+        return http.respond(
             HTTPStatus.CONFLICT.value,
             {"error": "terms_version_outdated", "currentVersion": terms.CURRENT_VERSION},
         )
@@ -611,7 +586,7 @@ def _accept_terms(ctx, event):
         ]
     )
     tenant.invalidate(ctx.tenant_id)
-    return _response(HTTPStatus.OK.value, _public_tenant(ctx, _fresh_profile(ctx.tenant_id)))
+    return http.respond(HTTPStatus.OK.value, _public_tenant(ctx, _fresh_profile(ctx.tenant_id)))
 
 
 # --- Booqy's subscription: GET /tenant/billing, POST /tenant/billing/card-session --
@@ -633,7 +608,7 @@ def _stripe_v1(method, path, params=None, idempotency_key=None):
 def _open_invoices(ctx, row):
     customer = _billing_customer(row)
     if not customer:
-        return _response(HTTPStatus.OK.value, {"billing": _billing_summary(row), "invoices": []})
+        return http.respond(HTTPStatus.OK.value, {"billing": _billing_summary(row), "invoices": []})
     page = _stripe_v1("GET", "/v1/invoices", {"customer": customer, "status": "open", "limit": 20})
     now = datetime.now(timezone.utc).timestamp()
     invoices = []
@@ -654,14 +629,14 @@ def _open_invoices(ctx, row):
             "description": inv.get("description"),
         })
     invoices.sort(key=lambda i: i["dueDate"] or "")
-    return _response(HTTPStatus.OK.value, {"billing": _billing_summary(row, invoices), "invoices": invoices})
+    return http.respond(HTTPStatus.OK.value, {"billing": _billing_summary(row, invoices), "invoices": invoices})
 
 
 def _card_session(ctx, row):
     customer = _billing_customer(row)
     if not customer:
         # Booqy creates the billing customer when the agreement starts.
-        return _error(HTTPStatus.CONFLICT.value, "no_billing_customer")
+        return http.error(HTTPStatus.CONFLICT.value, "no_billing_customer")
     base = os.environ["ADMIN_APP_URL"].rstrip("/")
     minute = int(datetime.now(timezone.utc).timestamp() // 60)
     session = _stripe_v1("POST", "/v1/checkout/sessions", {
@@ -674,7 +649,7 @@ def _card_session(ctx, row):
     }, idempotency_key=f"card-session-{ctx.tenant_id}-{minute}")
     if not isinstance(session, dict) or not isinstance(session.get("url"), str):
         raise _ServiceFailure
-    return _response(HTTPStatus.OK.value, {"url": session["url"]})
+    return http.respond(HTTPStatus.OK.value, {"url": session["url"]})
 
 
 # --- POST /tenant/stripe/account-link --------------------------------------------
@@ -713,7 +688,7 @@ def _account_link(ctx):
     account_id = (ctx.tenant.get("stripe") or {}).get("accountId")
     if not account_id:
         # Onboarding creates the account; until then there is nothing to link.
-        return _error(HTTPStatus.CONFLICT.value, "no_stripe_account")
+        return http.error(HTTPStatus.CONFLICT.value, "no_stripe_account")
     base = os.environ["ADMIN_APP_URL"].rstrip("/")
     link = _stripe_v2_post("/v2/core/account_links", {
         "account": account_id,
@@ -721,14 +696,14 @@ def _account_link(ctx):
             "type": "account_onboarding",
             "account_onboarding": {
                 "configurations": ["merchant"],
-                "refresh_url": f"{base}/settings/payments?stripe=refresh",
-                "return_url": f"{base}/settings/payments?stripe=return",
+                "refresh_url": f"{base}/installningar?stripe=refresh#betalningar",
+                "return_url": f"{base}/installningar?stripe=return#betalningar",
             },
         },
     })
     if not isinstance(link, dict) or not isinstance(link.get("url"), str):
         raise _ServiceFailure
-    return _response(
+    return http.respond(
         HTTPStatus.OK.value,
         {"url": link["url"], "expiresAt": link.get("expires_at")},
     )
@@ -743,43 +718,43 @@ def handler(event, context):
     try:
         event = console_invoke.unwrap(event)
     except console_invoke.Refused as exc:
-        return _error(HTTPStatus.BAD_REQUEST.value, str(exc))
+        return http.error(HTTPStatus.BAD_REQUEST.value, str(exc))
     if console_invoke.is_operator():
-        method, path = _route(event)
+        method, path = http.route(event)
         body = json.loads(event.get("body") or "null")
         # Dev twins (dev only): the seeder accepts the DPA for Booqy's own twin.
         dev_twin_dpa = (method, path) == ("POST", "/tenant/dpa/accept") and \
             os.environ.get("ENVIRONMENT") == "dev"
         if not dev_twin_dpa and (path != "/tenant" or method not in ("GET", "PATCH") or (
                 method == "PATCH" and (not isinstance(body, dict) or set(body) != {"staffAccess"}))):
-            return _error(HTTPStatus.FORBIDDEN.value, "console may only read the account and edit staffAccess")
-    method, path = _route(event)
+            return http.error(HTTPStatus.FORBIDDEN.value, "console may only read the account and edit staffAccess")
+    method, path = http.route(event)
     if (method, path) not in _ROUTES:
         allowed = sorted(m for m, p in _ROUTES if p == path)
         if allowed:
-            return _response(
+            return http.respond(
                 HTTPStatus.METHOD_NOT_ALLOWED.value,
                 {"error": "method not allowed"},
                 headers={"Allow": ", ".join(allowed)},
             )
-        return _error(HTTPStatus.NOT_FOUND.value, "not found")
+        return http.error(HTTPStatus.NOT_FOUND.value, "not found")
 
     try:
         # Reading is for everyone in the restaurant; changing is owner only.
         ctx = tenant.for_jwt(event, owner_only=method != "GET")
         if path == "/tenant/billing" or path == "/tenant/billing/card-session":
             if ctx.role != "owner_user":
-                return _error(HTTPStatus.FORBIDDEN.value, "owner only")
+                return http.error(HTTPStatus.FORBIDDEN.value, "owner only")
             row = _fresh_profile(ctx.tenant_id)
             return _open_invoices(ctx, row) if method == "GET" else _card_session(ctx, row)
         if path == "/tenant/booqy-access":
             if not ctx.is_owner:
-                return _error(HTTPStatus.FORBIDDEN.value, "owner only")
+                return http.error(HTTPStatus.FORBIDDEN.value, "owner only")
             return _booqy_access(ctx, _fresh_profile(ctx.tenant_id))
         if method == "GET":
             # Fresh, not the per-container cache: the owner must see a change
             # (an edit, a new location, Stripe onboarding) immediately.
-            return _response(
+            return http.respond(
                 HTTPStatus.OK.value, _public_tenant(ctx, _fresh_profile(ctx.tenant_id))
             )
         if method == "PATCH":
@@ -797,7 +772,7 @@ def handler(event, context):
                     raise
             finally:
                 tenant.invalidate(ctx.tenant_id)
-            return _response(
+            return http.respond(
                 HTTPStatus.OK.value, _public_tenant(ctx, _fresh_profile(ctx.tenant_id))
             )
         if path == "/tenant/dpa/accept":
@@ -810,11 +785,11 @@ def handler(event, context):
     except tenant.TenantError as exc:
         return exc.response()
     except staff_access.Conflict:
-        return _error(HTTPStatus.CONFLICT.value, "changed_retry")
+        return http.error(HTTPStatus.CONFLICT.value, "changed_retry")
     except ValueError as exc:
-        return _error(HTTPStatus.BAD_REQUEST.value, str(exc))
+        return http.error(HTTPStatus.BAD_REQUEST.value, str(exc))
     except (BotoCoreError, ClientError, _ServiceFailure, KeyError):
-        return _error(
+        return http.error(
             HTTPStatus.SERVICE_UNAVAILABLE.value,
             "account service unavailable",
         )

@@ -22,11 +22,16 @@ ENV_VARS:
     CATERING_DISCOUNT_TIERS_TABLE_NAME
 """
 
+import logging
+
 from botocore.exceptions import BotoCoreError, ClientError
 
 from shared import catering as c
 from shared import console_invoke, dynamo, http, tenant
 from shared import super_access
+
+logger = logging.getLogger()
+logger.setLevel(logging.INFO)
 
 _COLLECTION = "/locations/{locationId}/catering/discount-tiers"
 _ITEM = "/locations/{locationId}/catering/discount-tiers/{tierId}"
@@ -43,10 +48,7 @@ def _owner(event):
     return location_id
 
 
-# Booqy Console's dev twin seeder may call this as the twin's owner (dev only,
-# shared/console_invoke.py), and only for the routes it seeds with; any other
-# console call (refunds, resends, messages to guests) is refused. Everything
-# else is API Gateway, hooks and schedules as before.
+# Dev twin seeder routes (see console_invoke.dev_twin_entry).
 TWIN_ROUTES = frozenset({
     "GET /locations/{locationId}/catering/discount-tiers",
     "POST /locations/{locationId}/catering/discount-tiers",
@@ -93,11 +95,13 @@ def handler(event, context):
                 raise
             return http.respond(200, {"tierId": tier_id, **tier})
         if path in (_COLLECTION, _ITEM):
-            return http.respond(405, {"error": "method not allowed"})
+            return http.respond(405, {"error": "method not allowed"},
+                                {"Allow": "GET, POST" if path == _COLLECTION else "PUT, DELETE"})
         return http.error(404, "not found")
     except tenant.TenantError as exc:
         return exc.response()
     except ValueError as exc:
-        return http.error(400, str(exc))
+        return c.bad_request(exc)
     except (BotoCoreError, ClientError):
+        logger.exception("catering service unavailable")
         return http.error(503, "catering service unavailable")

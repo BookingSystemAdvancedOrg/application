@@ -47,6 +47,7 @@ AWS RESOURCE ACCESS:
     location as cateringOrigin {text, position} so quotes need not geocode it)
 """
 
+import logging
 import os
 from decimal import Decimal
 
@@ -56,6 +57,9 @@ from shared import catering as c
 from shared import console_invoke, dynamo, geo, http, tenant
 from shared.reservations import normalize_phone
 from shared import super_access
+
+logger = logging.getLogger()
+logger.setLevel(logging.INFO)
 
 _PATH = "/locations/{locationId}/catering/settings"
 _MENU = "/locations/{locationId}/catering/menu"
@@ -210,6 +214,7 @@ def handler(event, context):
     except tenant.TenantError as exc:
         return exc.response()
     except ValueError as exc:
-        return http.error(400, str(exc))
+        return c.bad_request(exc)
     except (BotoCoreError, ClientError):
+        logger.exception("catering service unavailable")
         return http.error(503, "catering service unavailable")

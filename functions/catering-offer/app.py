@@ -86,7 +86,6 @@ import json
 import logging
 import os
 from datetime import date, timedelta
-from zoneinfo import ZoneInfo
 
 import boto3
 from botocore.exceptions import BotoCoreError, ClientError
@@ -147,17 +146,13 @@ def _load(event, location_id, ctx):
     return item
 
 
-def _today(location, now):
-    return now.astimezone(ZoneInfo(location.get("timezone") or "Europe/Stockholm")).date()
-
-
 def _leverans(data, item, location, now):
     """Leverans on the offer (S9): the guest's date and time unless the owner
     moves them; then not in the past, within a year, not a closed day and,
     today, at least an hour ahead. The owner is not bound by the lead time."""
     day = data.get("deliveryDate") or item.get("deliveryDate")
     time_ = data.get("deliveryTime") or item.get("deliveryTime")
-    today = _today(location, now)
+    today = c.local_today(location, now)
     if data.get("deliveryDate") is not None:
         try:
             wanted = date.fromisoformat(str(data["deliveryDate"]))
@@ -225,7 +220,7 @@ def _offer_from(data, item, settings, location, now):
     service = data.get("serviceIncluded", item.get("serviceIncluded", settings["defaultServiceIncluded"]))
     if not isinstance(service, bool):
         raise ValueError("serviceIncluded must be true or false")
-    today = _today(location, now)
+    today = c.local_today(location, now)
     delivery_date, delivery_time = _leverans(data, item, location, now)
     rate = c.vat_rate_for(service, date.fromisoformat(delivery_date) if delivery_date else today)
     for line in lines:
@@ -273,7 +268,7 @@ def _complete_draft(draft, item, settings, location, now):
     """A saved draft at lock: drafts from before Leverans, the trays and the
     invoice date get the defaults; every date is checked again, so a stale
     draft is never sent already expired."""
-    today = _today(location, now)
+    today = c.local_today(location, now)
     offer = dict(draft)
     offer.setdefault("deliveryDate", item.get("deliveryDate"))
     offer.setdefault("deliveryTime", item.get("deliveryTime"))
@@ -285,7 +280,7 @@ def _complete_draft(draft, item, settings, location, now):
 
 
 def _check_valid_until(valid, item, location, now, *, legacy=False):
-    c.check_valid_until(valid, item.get("deliveryDate"), _today(location, now), legacy=legacy)
+    c.check_valid_until(valid, item.get("deliveryDate"), c.local_today(location, now), legacy=legacy)
 
 
 def _staff(item):
@@ -383,7 +378,7 @@ def _version(event):
     if item["status"] not in _EDITABLE:
         raise c.InvalidState("not_editable")
     now = c.now_utc()
-    today = _today(ctx.location, now)
+    today = c.local_today(ctx.location, now)
     settings = c.settings_of(ctx.location)
     body = http.body(event, required=False)
     if body:
@@ -525,7 +520,7 @@ def _restaurant_sign(event):
     location_id, ctx = _ctx(event, owner=True)
     item = _load(event, location_id, ctx)
     http.body(event, allowed=set(), required=False)
-    today = _today(ctx.location, c.now_utc())
+    today = c.local_today(ctx.location, c.now_utc())
     if sign.customer_first(item):
         # The customer signs first; then the restaurant until countersignBy.
         if item["status"] == c.OFFER_SENT:

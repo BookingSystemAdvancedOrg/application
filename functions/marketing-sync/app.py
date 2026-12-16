@@ -138,15 +138,18 @@ def _order(new, old):
 
 
 def _redeem(table, tenant_id, order, discount, total):
+    code_item = table.get_item(Key=offer.code_key(tenant_id, discount["code"]), ConsistentRead=True).get("Item") or {}
+    campaign_id = code_item.get("campaignId")
     outcome = offer.redeem_code(table, tenant_id, discount["code"], order.get("orderId"), total,
-                                int(discount.get("amount") or 0))
+                                int(discount.get("amount") or 0), campaign_id=campaign_id)
     if outcome == "other":
         # Two paid orders on one code: should never happen (checkout holds
         # it). Logged as an error so the alarm on errors catches it.
         logger.error(json.dumps({"marketing": "code_used_twice", "tenantId": tenant_id, "code": discount["code"],
                                  "orderId": order.get("orderId")}))
         return
-    code_item = table.get_item(Key=offer.code_key(tenant_id, discount["code"])).get("Item") or {}
+    if campaign_id:
+        return  # a campaign's code goes to an address that is already subscribed: nothing to confirm
     if code_item.get("subscriberId"):
         # Using the code proves the address is theirs: a pending sign-up counts as confirmed.
         m.confirm_subscriber(table, tenant_id, code_item["subscriberId"], via="code_used")

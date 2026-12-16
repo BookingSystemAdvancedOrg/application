@@ -64,6 +64,7 @@ from boto3.dynamodb.conditions import Key
 from botocore.exceptions import BotoCoreError, ClientError
 
 from shared import consent, dynamo, feature_hooks, finance, marketing as m, marketing_mail
+from shared import marketing_offer as offer
 
 logger = logging.getLogger()
 logger.setLevel(logging.INFO)
@@ -190,10 +191,17 @@ def _deliver(table, campaign, subscriber):
     try:
         unsubscribe_url = f"{base}/m/u/{m.sign({'k': 'u', 't': tenant_id, 's': sid, 'c': campaign_id})}"
         snapshot = campaign["content"]
+        template = snapshot["template"]
+        discount = snapshot.get("discount")
+        if discount:
+            # A personal code, bound to this address. The same code on a retry or a resumed run.
+            code, expires = offer.issue_campaign_code(table, tenant_id, campaign_id, sid, subscriber["email"],
+                                                      discount, datetime.now(timezone.utc))
+            template = m.with_code_block(template, code, offer.code_note(discount, expires))
         values = {"förnamn": m.first_name(subscriber.get("name")) or "där",
                   "restaurang": snapshot.get("restaurant") or ""}
         subject, text, html_body = m.render_email(
-            snapshot["template"], tenant_row={"branding": snapshot.get("branding") or {}},
+            template, tenant_row={"branding": snapshot.get("branding") or {}},
             restaurant=snapshot.get("restaurant") or "", values=values, menu_items=snapshot.get("dishes") or {},
             site_url=snapshot.get("siteUrl"), link_for=link_for, unsubscribe_url=unsubscribe_url,
             postal_address=snapshot.get("postalAddress") or "")
@@ -299,7 +307,8 @@ def _run_campaign(table, campaign, schedule_sk, deadline):
     today = datetime.now(timezone.utc).date()
     cursor = campaign.get("cursor")
     interval = 1.0 / _rate()
-    counts = {"sent": 0, "failed": 0, "targeted": 0}
+    counts = {"sent": 0, "failed": 0, "targeted": 0, "codes": 0}
+    with_code = bool((campaign.get("content") or {}).get("discount"))
     try:
         while True:
             # Avbryt takes effect within one page (at most PAGE emails).
@@ -336,6 +345,10 @@ def _run_campaign(table, campaign, schedule_sk, deadline):
                     return "paused", cursor
                 counts["targeted"] += 1
                 counts[result] += 1
+                if with_code:
+                    # Every code issued and not released: a send that failed may still
+                    # have been delivered, so its code counts as in circulation.
+                    counts["codes"] += 1
                 spent = time.monotonic() - started
                 if spent < interval:
                     time.sleep(interval - spent)

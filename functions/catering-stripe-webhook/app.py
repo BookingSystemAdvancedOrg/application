@@ -37,10 +37,10 @@ PURPOSE:
     by card; best effort, the payment settles regardless.
 
     Matched by metadata (locationId, requestId) and the event's connected
-    account = the request's stripeAccountId. Every event is written first
-    as AUDIT#STRIPE#<event id> in the history after it was handled; every
-    handler is idempotent (conditional status writes, plain mirrors), so a
-    redelivered event changes nothing.
+    account = the request's stripeAccountId. Every handled event is then
+    written as AUDIT#STRIPE#<event id> in the history (a record only, never
+    read for dedupe); every handler is idempotent (conditional status
+    writes, plain mirrors), so a redelivered event changes nothing.
 
 ENV_VARS:
     ENVIRONMENT, TENANT_TABLE_NAME, LOCATION_TABLE_NAME, LOCATION_ID_INDEX_NAME,
@@ -64,6 +64,11 @@ from shared import catering_stripe as cs
 from shared import payment_methods as pm
 from shared import refunds
 from shared import stripe_client as stripe
+
+
+class RetryLater(Exception):
+    """The request changed under us three times in a row: answer 500 so Stripe redelivers."""
+
 
 logger = logging.getLogger()
 logger.setLevel(logging.INFO)
@@ -150,7 +155,7 @@ def _session(kind, session, account, stripe_event, now):
             if _update(item, to_status=c.CONFIRMED, sets=sets, values=values):
                 return _audit(item, stripe_event, now, "confirmed")
             item = c.load(item["locationId"], item["requestId"])  # lost a race: settle against the new state
-        raise ClientError({"Error": {"Code": "Conflict", "Message": "retry"}}, "UpdateItem")
+        raise RetryLater("the request kept changing under the update")
     # expired / failed: the signature stays, the guest pays again from the link
     return _audit(item, stripe_event, now, "payment_not_completed")
 
@@ -208,7 +213,7 @@ def _invoice(kind, invoice, account, stripe_event, now):
             return _audit(item, stripe_event, now, status)
         item = c.load(item["locationId"], item["requestId"])
         to_status = c.CLOSED if kind == "invoice.paid" and item["status"] == c.DELIVERED else None
-    raise ClientError({"Error": {"Code": "Conflict", "Message": "retry"}}, "UpdateItem")
+    raise RetryLater("the request kept changing under the update")
 
 
 def _invoice_intent(account, invoice):
@@ -257,7 +262,7 @@ def _refund_failed(refund, account, stripe_event, now):
         logger.error(json.dumps({"refundFailed": item["requestId"], "locationId": item["locationId"],
                                  "amount": entry["amount"], "reason": refund.get("failure_reason")}))
         return _audit(item, stripe_event, now, "refund_failed")
-    raise ClientError({"Error": {"Code": "Conflict", "Message": "retry"}}, "UpdateItem")
+    raise RetryLater("the request kept changing under the update")
 
 
 def _refund(kind, obj, account, stripe_event, now):
@@ -310,7 +315,8 @@ def handler(event, context):
             result = _refund_failed(obj, account, stripe_event, now)
         else:
             result = "ignored:type"
-    except (BotoCoreError, ClientError, stripe.StripeError, stripe.StripeUnavailable, refunds.Changed):
+    except (BotoCoreError, ClientError, stripe.StripeError, stripe.StripeUnavailable, refunds.Changed,
+            RetryLater):
         logger.exception("webhook %s failed transiently", stripe_event.get("id"))
         return _respond(500, {"error": "retry"})
     logger.info(json.dumps({"event": stripe_event.get("id"), "type": kind, "result": result}))

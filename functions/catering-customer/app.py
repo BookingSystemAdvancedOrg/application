@@ -61,7 +61,6 @@ ENV_VARS:
 import json
 import logging
 from datetime import date
-from zoneinfo import ZoneInfo
 
 from botocore.exceptions import BotoCoreError, ClientError
 
@@ -100,12 +99,8 @@ def _context(event):
     return ctx, item
 
 
-def _today(location, now):
-    return now.astimezone(ZoneInfo(location.get("timezone") or "Europe/Stockholm")).date()
-
-
 def _offer_still_valid(item, location, now):
-    if not item.get("validUntil") or date.fromisoformat(item["validUntil"]) < _today(location, now):
+    if not item.get("validUntil") or date.fromisoformat(item["validUntil"]) < c.local_today(location, now):
         raise c.InvalidState("offer_expired")
 
 
@@ -114,7 +109,7 @@ def _binding_checks(item, location, now):
     signature makes it binding; customer first, the restaurant must still be
     able to countersign (checked again then), so the guest never signs a
     contract that can no longer become binding."""
-    if not c.invoice_due_ok(item, _today(location, now)):
+    if not c.invoice_due_ok(item, c.local_today(location, now)):
         raise c.InvalidState("invoice_due_passed")
 
 
@@ -257,7 +252,7 @@ def _checkout(event):
     now = c.now_utc()
     # Customer first: pay by payBy (the restaurant may sign after the guest's validUntil). Legacy: validUntil.
     deadline = item.get("payBy") if sign.customer_first(item) else item.get("validUntil")
-    if not deadline or date.fromisoformat(deadline) < _today(ctx.location, now):
+    if not deadline or date.fromisoformat(deadline) < c.local_today(ctx.location, now):
         raise c.InvalidState("offer_expired")
     account = item.get("stripeAccountId")
     if not account or not account.startswith("acct_"):

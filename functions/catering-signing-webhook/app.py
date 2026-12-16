@@ -116,7 +116,7 @@ def handler(event, context):
         if dynamo.conditional_failed(exc):
             return _respond(200, {"result": "duplicate"})
         return _failed(item, exc)
-    except (BotoCoreError, signing.SigningUnavailable, signing.SigningRejected, c.InvalidState, c.Unavailable,
+    except (BotoCoreError, signing.SigningUnavailable, signing.SigningRejected, c.Unavailable,
             RuntimeError) as exc:
         return _failed(item, exc)
     logger.info(json.dumps({"signingWebhook": "handled", "requestId": item["requestId"], "recorded": done}))

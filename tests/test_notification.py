@@ -3,6 +3,7 @@ SMS and restaurant email. SES/SNS are fakes; DynamoDB and Secrets Manager
 are moto, so tenant/location/domain lookups and the manage link are real."""
 
 import email
+import json
 import importlib.util
 import re
 from datetime import datetime, timedelta, timezone
@@ -848,3 +849,41 @@ def test_a_change_texted_with_the_card_link_sends_only_the_email(env):
     assert run(module, record(item)) == {"batchItemFailures": []}
     assert sns.calls == []
     assert [c["Destination"]["ToAddresses"] for c in ses.calls] == [["anna@example.se"]]
+
+
+def test_stale_reservation_notice_logs_type_id_and_tenant(env, caplog):
+    module, ses, _ = env
+    new = booking(notice={"id": "x" * 32, "type": "reminder", "at": "2026-09-16T00:00:00Z"})
+    with caplog.at_level("WARNING"):
+        run(module, record(new, old=booking(notice={"id": "o" * 32, "type": "confirmed", "at": "2026-09-01T00:00:00Z"})))
+    assert ses.calls == []
+    line = next(m for m in caplog.messages if "stale_notice" in m)
+    assert json.loads(line) == {"skip": "stale_notice", "notice": "reminder", "id": "x" * 32, "tenantId": TENANT_A}
+
+
+def test_an_aws_error_that_stops_a_record_logs_only_its_code(env, caplog, monkeypatch):
+    module, _, _ = env
+    refused = ClientError({"Error": {"Code": "MessageRejected",
+                                     "Message": "Email address failed the check: anna@example.se"}}, "SendEmail")
+
+    def boom(record):
+        raise refused
+    monkeypatch.setattr(module, "_reservation", boom)
+    with caplog.at_level("ERROR"):
+        result = run(module, record(booking(), event_name="INSERT", seq="7"))
+    assert result == {"batchItemFailures": [{"itemIdentifier": "7"}]}
+    assert "anna@example.se" not in caplog.text and "Traceback" not in caplog.text
+    assert json.loads(next(m for m in caplog.messages if '"failed": "record"' in m)) == {
+        "failed": "record", "sequence": "7", "code": "MessageRejected"}
+
+
+def test_a_plain_bug_that_stops_a_record_keeps_its_traceback(env, caplog, monkeypatch):
+    module, _, _ = env
+
+    def boom(record):
+        raise KeyError("oops")
+    monkeypatch.setattr(module, "_reservation", boom)
+    with caplog.at_level("ERROR"):
+        result = run(module, record(booking(), event_name="INSERT", seq="8"))
+    assert result == {"batchItemFailures": [{"itemIdentifier": "8"}]}
+    assert "Traceback" in caplog.text and "KeyError" in caplog.text

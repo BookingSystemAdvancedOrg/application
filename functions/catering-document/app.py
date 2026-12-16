@@ -17,14 +17,14 @@ PURPOSE:
     as they were signed (unit prices, "Giltig till och med"). Writes
     it to <tenantId>/offers/<requestId>/v<NNNN>.pdf, tagged retention=offer
     (the bucket's lifecycle expires unsigned offers after 13 months; a signed
-    one is copied to signed/ with its lock by catering-customer).
+    one is copied to signed/ with its lock by shared/catering_signing.py).
     Answers {"key", "versionId", "sha256", "size", "pdf": base64}: the SHA-256
     of these exact bytes (that S3 version) is what the parties sign.
 
     {"mode": "signed_appendix", "requestId", "pdf": base64 of the signed offer,
      "appendix": {"offerVersion", "pdfSha256", "signatures": [{"role", "name",
      "method", "signedAt", "bankidOrderRef"?}]}}
-        (catering-offer, once the contract is binding): the signed offer's
+        (shared/catering_signing.py, once the contract is binding): the signed offer's
         pages unchanged plus one "Signaturer" page (who signed, when, how, the
         document hash and BankID's orderRef; never a personal number, the guest
         is served this PDF and the evidence holds the identity). Stores nothing; answers
@@ -86,9 +86,12 @@ def short_day(value, weekday=False):
     return f"{_WEEKDAYS[d.weekday()]} {text}" if weekday else text
 
 
-CSS = """
-@page { size: A4; margin: 22mm 18mm 20mm; @bottom-right { content: "Sida " counter(page) " av " counter(pages);
+PAGE_CSS = "@page { size: A4; margin: 22mm 18mm 20mm; }\n"
+# The offer counts its pages; the signature appendix is one more page of the same PDF and does not.
+PAGE_NUMBER_CSS = """@page { @bottom-right { content: "Sida " counter(page) " av " counter(pages);
   font-size: 8pt; color: #6b625c; } }
+"""
+BASE_CSS = """
 body { font-family: "DejaVu Sans", sans-serif; font-size: 9.5pt; color: #1d1a18; line-height: 1.45; }
 h1 { font-size: 20pt; margin: 0 0 2mm; color: #350001; letter-spacing: -0.01em; }
 h2 { font-size: 11pt; margin: 8mm 0 2mm; color: #350001; }
@@ -108,6 +111,7 @@ td { padding: 1.6mm 0; border-bottom: 0.3pt solid #e4ddd6; vertical-align: top; 
 .dates div { flex: 1; border: 0.6pt solid #b9aea6; padding: 2.5mm 3mm; }
 .dates strong { display: block; font-size: 8pt; text-transform: uppercase; letter-spacing: 0.04em; color: #6b625c; }
 """
+CSS = PAGE_CSS + PAGE_NUMBER_CSS + BASE_CSS
 
 
 def render_html(doc, restaurant):
@@ -323,7 +327,7 @@ def render_appendix_html(request_id, appendix):
                  f"<td><strong>{_e(sig.get('name'))}</strong></td>"
                  f"<td>{_e(_METHODS.get(sig.get('method'), sig.get('method')))}{ref}</td>"
                  f"<td>{_signed_at(sig.get('signedAt'))}</td></tr>")
-    css = CSS.replace('@bottom-right { content: "Sida " counter(page) " av " counter(pages);\n  font-size: 8pt; color: #6b625c; } ', "")
+    css = PAGE_CSS + BASE_CSS
     return f"""<!doctype html><html lang="sv"><head><meta charset="utf-8"><style>{css}</style></head><body>
 <h1>Signaturer</h1>
 <p class="muted">Bilaga till offert {_e(request_id)}, version {_e(appendix.get('offerVersion'))}</p>

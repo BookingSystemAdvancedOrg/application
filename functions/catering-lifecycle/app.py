@@ -404,16 +404,12 @@ def _cert_check():
     if days is None:
         logger.info(json.dumps({"certCheck": "not_configured"}))
         return "not_configured"
-    try:
-        print(json.dumps({
-            "_aws": {"Timestamp": int(time.time() * 1000), "CloudWatchMetrics": [{
-                "Namespace": f"Booqy/{os.environ.get('ENVIRONMENT', 'dev')}", "Dimensions": [[]],
-                "Metrics": [{"Name": "BankIdCertDaysLeft", "Unit": "Count"}]}]},
-            "BankIdCertDaysLeft": days,
-        }))
-    except Exception as exc:  # noqa: BLE001
-        logger.warning(json.dumps({"certCheck": "emit_failed", "error": type(exc).__name__}))
-        return "failed"
+    print(json.dumps({
+        "_aws": {"Timestamp": int(time.time() * 1000), "CloudWatchMetrics": [{
+            "Namespace": f"Booqy/{os.environ.get('ENVIRONMENT', 'dev')}", "Dimensions": [[]],
+            "Metrics": [{"Name": "BankIdCertDaysLeft", "Unit": "Count"}]}]},
+        "BankIdCertDaysLeft": days,
+    }))
     logger.info(json.dumps({"certCheck": "ok", "daysLeft": days}))
     return "emitted"
 

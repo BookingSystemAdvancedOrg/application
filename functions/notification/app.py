@@ -12,7 +12,8 @@ TRIGGER:
         the admin app.
 
 PURPOSE:
-    Tells guests and restaurants about table bookings:
+    Tells guests and restaurants about table bookings, orders, catering and
+    feature notices. The table bookings:
 
       notice type               guest (email + SMS*)      restaurant (email)
       confirmed                 confirmation + link       new online booking
@@ -39,8 +40,10 @@ PURPOSE:
       made with a card link by SMS (the item carries guaranteeLink: a phone
       booking by staff or the AI agent) is always texted, because that SMS
       told the guest the confirmation comes by SMS; the Nordic rule still
-      applies. The same for a cancellation by the restaurant (cancelled_by_restaurant), and in dev (ENVIRONMENT=dev) for every notice but the reminder. Restaurant emails go to the location's email unless
-      tenant.notifications.staffEmails is false.
+      applies. The same for a cancellation by the restaurant
+      (cancelled_by_restaurant), and in dev (ENVIRONMENT=dev) for every
+      notice but the reminder. Restaurant emails go to the location's email
+      unless tenant.notifications.staffEmails is false.
 
     A record is sent once per notice id: when OldImage carries the same
     notice id the write was about something else and is skipped. Notices
@@ -175,6 +178,7 @@ logger.setLevel(logging.INFO)
 
 _deserializer = TypeDeserializer()
 _STALE_AFTER = timedelta(hours=24)
+_SENT_MARKER_TTL = timedelta(days=2)  # sent markers in the guard table
 _SENDER_ID = re.compile(r"[A-Za-z0-9 ]{1,11}")
 _RETRYABLE = {
     "Throttling", "ThrottlingException", "TooManyRequestsException", "ServiceUnavailable",
@@ -182,9 +186,6 @@ _RETRYABLE = {
     "RequestTimeoutException", "LimitExceededException",
 }
 _STAFF_NOTICES = {"confirmed", "cancelled_by_guest"}
-# Sweden, Denmark, Norway, Finland (incl. Åland), Iceland (shared/sms.py).
-SMS_ALLOWED_PREFIXES = sms.NORDIC_PREFIXES
-
 _clients = {}
 
 
@@ -271,9 +272,7 @@ def _to_outbox(bucket, entry):
             Body=json.dumps(body, ensure_ascii=False).encode("utf-8"),
             ContentType="application/json; charset=utf-8",
         )
-    except (BotoCoreError, ClientError) as exc:
-        if _retryable(exc):
-            raise
+    except (BotoCoreError, ClientError):
         logger.exception("mail outbox write failed")
         raise
     logger.info("saved %s to the dev mail outbox: %s", entry.get("channel"), message_id)
@@ -313,7 +312,7 @@ def _send_email(to, subject, text, html_body, *, source, reply_to, tenant_id=Non
             try:
                 _ses_send(to, subject, text, html_body, source=source, reply_to=reply_to, attachments=attachments)
             except ClientError as exc:
-                if not _sandbox_refusal(exc, to, source):
+                if not dev_mail.sandbox_refusal(exc, to, source):
                     raise
                 refused = True
                 logger.info("dev SES sandbox: recipient not verified, kept in the outbox only")
@@ -329,10 +328,6 @@ def _send_email(to, subject, text, html_body, *, source, reply_to, tenant_id=Non
         return
     _ses_send(to, subject, text, html_body, source=source, reply_to=reply_to, attachments=attachments)
     finance.count(tenant_id, emails=1, location_id=location_id)
-
-
-def _sandbox_refusal(exc, to, source):
-    return dev_mail.sandbox_refusal(exc, to, source)
 
 
 def _ses_send(to, subject, text, html_body, *, source, reply_to, attachments=None):
@@ -361,15 +356,11 @@ def _ses_send(to, subject, text, html_body, *, source, reply_to, attachments=Non
     )
 
 
-def _sms_prefixes():
-    return sms.allowed_prefixes()
-
-
 def sms_allowed(phone):
     """SMS go to Nordic numbers only: a booking form open to anyone must not
     be a way to send SMS to expensive foreign numbers (SMS pumping). Other
     guests still get the e-mail."""
-    return isinstance(phone, str) and phone.startswith(_sms_prefixes())
+    return isinstance(phone, str) and phone.startswith(sms.allowed_prefixes())
 
 
 def _send_sms(phone, text, tenant_row, location_id=None, kind="booking"):
@@ -406,27 +397,10 @@ def _settings(tenant_row):
     return {"sms": raw.get("sms") is True, "staffEmails": raw.get("staffEmails") is not False}
 
 
-# --- one reservation record -----------------------------------------------------------------
-
-def _reservation(record):
-    new = _image(record["dynamodb"].get("NewImage"))
-    old = _image(record["dynamodb"].get("OldImage"))
-    notice = new.get("notice")
-    if not isinstance(notice, dict) or notice.get("type") not in (
-            messages.GUEST_NOTICES + messages.STAFF_ONLY_NOTICES):
-        return "no_notice"
-    if isinstance(old.get("notice"), dict) and old["notice"].get("id") == notice.get("id"):
-        return "same_notice"
-    try:
-        noticed_at = datetime.fromisoformat(str(notice.get("at")).replace("Z", "+00:00"))
-    except ValueError:
-        return "bad_notice"
-    if _now() - noticed_at > _STALE_AFTER:
-        logger.warning(json.dumps({"skip": "stale_notice", "reservationId": new.get("reservationId"),
-                                   "notice": notice}))
-        return "stale"
-
-    kind = notice["type"]
+def _tenant_context(new, kind):
+    """(tenant row, location) of a notice's record, or None (logged once) when
+    the tenant is not active or the location is gone. A retryable AWS error
+    retries the record."""
     tenant_id, location_id = new.get("tenantId"), new.get("locationId")
     try:
         tenant_row = tenant.get_tenant(tenant_id) if tenant_id else None
@@ -439,7 +413,28 @@ def _reservation(record):
         logger.warning(json.dumps({"skipped": "notice", "reason": "inactive", "kind": kind, "tenantId": tenant_id,
                                    "locationId": location_id, "tenantFound": bool(tenant_row),
                                    "locationFound": bool(location)}))
+        return None
+    return tenant_row, location
+
+
+# --- one reservation record -----------------------------------------------------------------
+
+def _reservation(record):
+    new = _image(record["dynamodb"].get("NewImage"))
+    old = _image(record["dynamodb"].get("OldImage"))
+    notice, skipped = _fresh_notice(new, old, messages.GUEST_NOTICES + messages.STAFF_ONLY_NOTICES)
+    if not notice:
+        if skipped == "stale":
+            logger.warning(json.dumps({"skip": "stale_notice", "reservationId": new.get("reservationId"),
+                                       "notice": new.get("notice")}))
+        return skipped
+
+    kind = notice["type"]
+    tenant_id, location_id = new.get("tenantId"), new.get("locationId")
+    context = _tenant_context(new, kind)
+    if not context:
         return "inactive"
+    tenant_row, location = context
     settings = _settings(tenant_row)
     base, slug = _site(tenant_id, tenant_row)
     link = manage_link.url(base, new, slug=slug)
@@ -466,7 +461,7 @@ def _reservation(record):
             if _retryable(exc):
                 raise Retry from exc
             logger.error(json.dumps({"failed": "guest_email", "reservationId": new.get("reservationId"),
-                                     "kind": kind, "code": _error_code(exc), "error": str(exc)}))
+                                     "kind": kind, "code": _error_code(exc)}))
 
     phone = None if staff_only else new.get("customerPhone")
     # A booking made with a card link by SMS (guaranteeLink): the guest was
@@ -504,7 +499,7 @@ def _reservation(record):
             if not sent and _retryable(exc):
                 raise Retry from exc
             logger.error(json.dumps({"failed": "guest_sms", "reservationId": new.get("reservationId"),
-                                     "error": str(exc)}))
+                                     "code": _error_code(exc)}))
         except Exception:  # noqa: BLE001 - never resend the email over an SMS bug
             if not sent:
                 raise
@@ -524,7 +519,7 @@ def _reservation(record):
             sent.append("staff_email")
         except Exception as exc:  # noqa: BLE001 - the guest part is done; log, don't retry
             logger.error(json.dumps({"failed": "staff_email", "reservationId": new.get("reservationId"),
-                                     "error": str(exc)}))
+                                     "code": _error_code(exc)}))
 
     logger.info(json.dumps({"notice": kind, "reservationId": new.get("reservationId"),
                             "tenantId": tenant_id, "sent": sent}))
@@ -581,18 +576,10 @@ def _order(record):
         return skipped
     kind = notice["type"]
     tenant_id, location_id = new.get("tenantId"), new.get("locationId")
-    try:
-        tenant_row = tenant.get_tenant(tenant_id) if tenant_id else None
-        location = tenant.get_location(tenant_id, location_id) if tenant_row else None
-    except (BotoCoreError, ClientError) as exc:
-        if _retryable(exc):
-            raise Retry from exc
-        raise
-    if not tenant_row or tenant_row.get("status") != "active" or not location:
-        logger.warning(json.dumps({"skipped": "notice", "reason": "inactive", "kind": kind, "tenantId": tenant_id,
-                                   "locationId": location_id, "tenantFound": bool(tenant_row),
-                                   "locationFound": bool(location)}))
+    context = _tenant_context(new, kind)
+    if not context:
         return "inactive"
+    tenant_row, location = context
     source = _from_address(tenant_row, location)
     if kind == orders.NOTICE_REFUND_FAILED:
         return _order_refund_failed(new, tenant_row, location, source)
@@ -639,7 +626,7 @@ def _order(record):
             if not sent and _retryable(exc):
                 raise Retry from exc
             logger.error(json.dumps({"failed": f"guest_{step}", "orderId": new.get("orderId"), "kind": kind,
-                                     "code": _error_code(exc), "error": str(exc)}))
+                                     "code": _error_code(exc)}))
         except Exception:  # noqa: BLE001 - never resend what already went out
             if not sent:
                 raise
@@ -669,6 +656,21 @@ def _owner_not_notified(kind, new, tenant_id, reason):
                              "requestId": new.get("requestId"), "tenantId": tenant_id, "reason": reason}))
 
 
+def _put_marker(table_name, key):
+    """True when the sent marker was written (first claim), False when it
+    exists already. Any other AWS error propagates."""
+    try:
+        dynamo.table(table_name).put_item(
+            Item={"PK": key, "ttl": int((_now() + _SENT_MARKER_TTL).timestamp())},
+            ConditionExpression="attribute_not_exists(PK)",
+        )
+    except ClientError as exc:
+        if exc.response.get("Error", {}).get("Code") == "ConditionalCheckFailedException":
+            return False
+        raise
+    return True
+
+
 def _claim_step(record_marker, name):
     """Per-step sent marker under the record's: the key when claimed (send
     it), False when this step went out on an earlier try, None when there is
@@ -677,15 +679,8 @@ def _claim_step(record_marker, name):
         return None
     key = f"{record_marker}#{name}"
     try:
-        dynamo.table(os.environ["REQUEST_GUARD_TABLE_NAME"]).put_item(
-            Item={"PK": key, "ttl": int((_now() + _SENT_MARKER_TTL).timestamp())},
-            ConditionExpression="attribute_not_exists(PK)",
-        )
-        return key
-    except ClientError as exc:
-        if exc.response.get("Error", {}).get("Code") == "ConditionalCheckFailedException":
-            return False
-    except BotoCoreError:
+        return key if _put_marker(os.environ["REQUEST_GUARD_TABLE_NAME"], key) else False
+    except (ClientError, BotoCoreError):
         pass
     logger.error(json.dumps({"sentMarker": "step_unavailable", "step": name}))
     return None
@@ -701,15 +696,10 @@ def _catering(record):
         return skipped
     kind = notice["type"]
     tenant_id, location_id = new.get("tenantId"), new.get("locationId")
-    try:
-        tenant_row = tenant.get_tenant(tenant_id) if tenant_id else None
-        location = tenant.get_location(tenant_id, location_id) if tenant_row else None
-    except (BotoCoreError, ClientError) as exc:
-        if _retryable(exc):
-            raise Retry from exc
-        raise
-    if not tenant_row or tenant_row.get("status") != "active" or not location:
+    context = _tenant_context(new, kind)
+    if not context:
         return "inactive"
+    tenant_row, location = context
     guest_mail, guest_sms, owner_mail, owner_sms = catering_messages.ROUTING[kind]
     base, slug = _site(tenant_id, tenant_row)
     guest_link = catering.guest_url(base, new, slug=slug)
@@ -766,7 +756,7 @@ def _catering(record):
             _release(step)
             if _retryable(exc) and not unguarded and (step or not (sent or done_before)):
                 raise Retry from exc
-            logger.error(json.dumps({"failed": name, "requestId": new.get("requestId"), "error": str(exc)}))
+            logger.error(json.dumps({"failed": name, "requestId": new.get("requestId"), "code": _error_code(exc)}))
         except Exception:  # noqa: BLE001 - never resend what already went out
             _release(step)
             if not (sent or done_before):
@@ -781,9 +771,6 @@ def _catering(record):
 
 
 # --- once per notice (sent markers) -------------------------------------------------------
-
-_SENT_MARKER_TTL = timedelta(days=2)
-
 
 def _marker_key(table_name, record):
     """``sent#<hash>`` of the table, the item's key and its notice id, or
@@ -811,14 +798,8 @@ def _claim(table_name, record):
     if not key:
         return None
     try:
-        dynamo.table(name).put_item(
-            Item={"PK": key, "ttl": int((_now() + _SENT_MARKER_TTL).timestamp())},
-            ConditionExpression="attribute_not_exists(PK)",
-        )
-        return key
+        return key if _put_marker(name, key) else False
     except ClientError as exc:
-        if exc.response.get("Error", {}).get("Code") == "ConditionalCheckFailedException":
-            return False
         logger.error(json.dumps({"sentMarker": "unavailable", "code": exc.response.get("Error", {}).get("Code")}))
     except BotoCoreError:
         logger.error(json.dumps({"sentMarker": "unavailable"}))

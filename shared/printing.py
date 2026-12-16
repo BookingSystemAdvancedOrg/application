@@ -63,6 +63,7 @@ tickets on screen. Prod refuses "sim" (simulator_allowed).
 import hashlib
 import hmac
 import json
+import logging
 import os
 import re
 import secrets
@@ -76,6 +77,8 @@ from botocore.exceptions import ClientError
 
 from shared import dynamo, routing
 from shared import orders as o
+
+logger = logging.getLogger(__name__)
 
 PENDING, PRINTING, PRINTED, FAILED, CANCELLED = "PENDING", "PRINTING", "PRINTED", "FAILED", "CANCELLED"
 OPEN = (PENDING, PRINTING, FAILED)
@@ -141,8 +144,7 @@ def _key(location_id, sk):
     return {"PK": pk(location_id), "SK": sk}
 
 
-def _conditional(exc):
-    return exc.response.get("Error", {}).get("Code") == "ConditionalCheckFailedException"
+_conditional = dynamo.conditional_failed
 
 
 def _ms(now):
@@ -192,8 +194,8 @@ def get_settings(location_id, *, setup=False):
         except Exception as exc:  # noqa: BLE001 - never let the stations sync stop a poll or an order
             # The token stays, so the next read tries again; printing goes on
             # with the stations as they were.
-            print(json.dumps({"print": "sync_routing_failed", "locationId": location_id,
-                              "error": type(exc).__name__}))
+            logger.warning(json.dumps({"print": "sync_routing_failed", "locationId": location_id,
+                                       "error": type(exc).__name__}))
     out = {"autoPrint": bool(item.get("autoPrint", False)), "printerId": item.get("printerId"),
            "paperWidth": int(item.get("paperWidth") or 80), "version": int(item.get("version") or 0)}
     if setup:

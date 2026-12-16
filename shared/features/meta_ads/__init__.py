@@ -24,6 +24,7 @@ tenant `paused`).
 from __future__ import annotations
 
 import json
+import logging
 import os
 import re
 import secrets
@@ -37,6 +38,8 @@ from botocore.exceptions import ClientError
 
 from shared import dynamo
 from shared import marketing as mkt
+
+logger = logging.getLogger(__name__)
 
 FEATURE_ID = "meta-ads"
 FEATURE_KEY = "metaAds"
@@ -133,8 +136,7 @@ def valid_client_id(value) -> bool:
     return isinstance(value, str) and bool(_CLIENT_ID.fullmatch(value))
 
 
-def conditional_failed(exc: ClientError) -> bool:
-    return exc.response.get("Error", {}).get("Code") == "ConditionalCheckFailedException"
+conditional_failed = dynamo.conditional_failed
 
 
 def plain(value):
@@ -391,8 +393,9 @@ def pause_campaign(tenant_id, item, by: str, token=None) -> Optional[dict]:
     try:
         events.publish(FEATURE_ID, "MetaCampaign.Paused", {"tenantId": tenant_id, "campaignId": item["campaignId"],
                                                            "by": by})
-    except Exception:  # a lost event never fails the pause
-        pass
+    except Exception as exc:  # a lost event never fails the pause, but it is logged
+        logger.warning(json.dumps({"event": "MetaCampaign.Paused", "publish": "failed",
+                                   "type": type(exc).__name__}))
     return answer["Attributes"]
 
 

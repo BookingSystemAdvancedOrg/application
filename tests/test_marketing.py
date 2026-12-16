@@ -889,5 +889,24 @@ def test_campaign_edit_and_delete_lose_a_race_with_a_send_as_409(env, monkeypatc
     monkeypatch.setattr(fn, "_validate_campaign", sending_started)
     out = admin(fn, "PUT", path, {"name": "Nytt namn", "templateId": cmp["templateId"], "audience": {"type": "all"}})
     assert out["statusCode"] == 409 and body_of(out)["error"] == "campaign_not_draft"
-    assert admin(fn, "DELETE", path)["statusCode"] == 409
+    assert env.table.get_item(Key=key)["Item"]["status"] == "queued"
+
+
+def test_campaign_delete_loses_a_race_with_a_send_as_409(env, monkeypatch):
+    fn = load("marketing")
+    _, cmp = draft(env, fn)
+    path = f"/marketing/campaigns/{cmp['campaignId']}"
+    key = {"PK": m.cmp_pk(TENANT_A), "SK": f"CMP#{cmp['campaignId']}"}
+    stale = dict(env.table.get_item(Key=key)["Item"])
+    assert stale["status"] == "draft"
+    env.table.update_item(Key=key, UpdateExpression="SET #st = :q", ExpressionAttributeNames={"#st": "status"},
+                          ExpressionAttributeValues={":q": "queued"})
+    # The handler reads the draft, the send flips the stored row before the delete.
+    real_get = env.table.get_item
+    monkeypatch.setattr(fn, "_table", lambda: SimpleNamespace(
+        get_item=lambda **kw: {"Item": stale} if kw.get("Key") == key else real_get(**kw),
+        delete_item=env.table.delete_item, put_item=env.table.put_item, update_item=env.table.update_item,
+        query=env.table.query))
+    out = admin(fn, "DELETE", path)
+    assert out["statusCode"] == 409 and body_of(out)["error"] == "campaign_not_draft"
     assert env.table.get_item(Key=key)["Item"]["status"] == "queued"

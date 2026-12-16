@@ -696,8 +696,8 @@ def _account_link(ctx):
             "type": "account_onboarding",
             "account_onboarding": {
                 "configurations": ["merchant"],
-                "refresh_url": f"{base}/installningar?stripe=refresh#betalningar",
-                "return_url": f"{base}/installningar?stripe=return#betalningar",
+                "refresh_url": f"{base}/installningar?stripe=refresh",
+                "return_url": f"{base}/installningar?stripe=return",
             },
         },
     })

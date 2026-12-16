@@ -440,6 +440,12 @@ def _click(token):
                                            "Referrer-Policy": "no-referrer"}, "body": ""}
 
 
+def _withdraw_failed():
+    return _html(503, "Försök igen",
+                 "<h1>Något gick fel</h1><p>Vi kunde inte avsluta prenumerationen just nu. "
+                 "Tryck på länken i mejlet igen om en stund.</p>")
+
+
 def _unsubscribe(event, token, method):
     payload = m.verify(token)
     if not payload or payload.get("k") != "u":
@@ -462,11 +468,16 @@ def _unsubscribe(event, token, method):
                      "<form method='post'><button type='submit' class='btn'>"
                      "Avsluta prenumerationen</button></form>")
     if row and row.get("status") == "subscribed":
-        # The withdrawal goes first and may fail the request (503, the guest retries):
+        # The withdrawal goes first and may fail the request (the guest retries):
         # a row marked unsubscribed while the consent log still says granted would
-        # keep review-request mail flowing.
+        # keep review-request mail flowing. A double submit passes this read twice;
+        # a second withdrawal only adds a record.
         if row.get("email"):
-            _withdraw_consent(tenant_id, row["email"], source="unsubscribe_link")
+            try:
+                _withdraw_consent(tenant_id, row["email"], source="unsubscribe_link")
+            except (BotoCoreError, ClientError):
+                logger.exception("unsubscribe withdrawal failed")
+                return _withdraw_failed()
         try:
             table.update_item(
                 Key=m.sub_key(tenant_id, sid),
@@ -497,7 +508,9 @@ def _log_consent_grant(tenant_id, email, *, restaurant=None, location_id=None):
     try:
         consent.grant(dynamo.table(name), tenant_id=tenant_id, restaurant=restaurant, version=CONSENT_VERSION,
                       channels=[consent.EMAIL], email=email, location_id=location_id, source="welcome_offer")
-    except (BotoCoreError, ClientError):
+    except (BotoCoreError, ClientError, ValueError):
+        # ValueError: a consent version or source that is no longer valid; logged as an
+        # error so the alarm fires, the row is already confirmed.
         logger.exception("consent log grant failed")
 
 
@@ -542,14 +555,20 @@ def _withdraw_page(token, method):
                      "på bokningar och beställningar påverkas inte.</p>"
                      "<form method='post'><button type='submit' class='btn'>"
                      "Återkalla samtycke</button></form>")
-    for channel in granted:
-        consent.withdraw(table, tenant_id=tenant_id, channel=channel, subject_id=subjects[channel],
-                         source="withdraw_page")
-        if channel == consent.EMAIL:
-            email = next((r.get("identifier") for r in consent.history(table, tenant_id, subjects[channel])
-                          if r.get("identifier")), None)
-            if email:
-                _unsubscribe_row(tenant_id, email, via="withdraw_page")
+    try:
+        for channel in granted:
+            consent.withdraw(table, tenant_id=tenant_id, channel=channel, subject_id=subjects[channel],
+                             source="withdraw_page")
+            if channel == consent.EMAIL:
+                email = next((r.get("identifier") for r in consent.history(table, tenant_id, subjects[channel])
+                              if r.get("identifier")), None)
+                if email:
+                    _unsubscribe_row(tenant_id, email, via="withdraw_page")
+    except (BotoCoreError, ClientError):
+        logger.exception("withdraw page failed")
+        return _html(503, "Försök igen",
+                     "<h1>Något gick fel</h1><p>Vi kunde inte återkalla samtycket just nu. "
+                     "Tryck på länken i mejlet igen om en stund.</p>")
     logger.info(json.dumps({"consent": "withdrawn", "tenantId": tenant_id, "channels": granted}))
     return _html(200, "Samtycket återkallat",
                  "<h1>Klart, samtycket är återkallat</h1>"

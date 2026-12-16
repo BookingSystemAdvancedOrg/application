@@ -94,3 +94,23 @@ def test_spam_complaint_is_a_withdrawal(env, log):  # noqa: F811
     load("marketing-sync").handler({"source": "aws.ses", "detail": {"eventType": "Complaint",
                                                                     "mail": {"messageId": "abc"}}}, None)
     assert not consent.may_send(log, TENANT_A, "email", "guest0@example.se")
+
+
+def test_failed_withdrawal_keeps_the_subscriber_and_answers_503(env, log, monkeypatch):  # noqa: F811
+    """A withdrawal that cannot be logged must not leave the row unsubscribed
+    while the log still says granted: the guest presses the link again."""
+    from botocore.exceptions import ClientError
+    from shared import marketing as m
+    make_subscribers(env, 1)
+    granted(log, "guest0@example.se")
+    public = load("marketing-public")
+
+    def boom(*args, **kwargs):
+        raise ClientError({"Error": {"Code": "ProvisionedThroughputExceededException"}}, "PutItem")
+
+    monkeypatch.setattr(public.consent, "withdraw", boom)
+    token = m.sign({"k": "u", "t": TENANT_A, "s": m.subscriber_id(TENANT_A, "guest0@example.se"), "c": "x"})
+    out = public.handler({"routeKey": "POST /m/u/{token}", "pathParameters": {"token": token}}, None)
+    assert out["statusCode"] == 503
+    assert subscriber(env, "guest0@example.se")["status"] == "subscribed"
+    assert consent.may_send(log, TENANT_A, "email", "guest0@example.se")

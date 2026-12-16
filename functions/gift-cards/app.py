@@ -13,7 +13,7 @@ TRIGGER:
     GET  /tenant/gift-cards/{cardId}                               E7 owner or Presentkort staff
     POST /tenant/gift-cards/{cardId}/adjust                        E8 owner or Presentkort staff: extend validity
     POST /tenant/gift-cards/{cardId}/refund                        E9 owner: Stripe refund of the unused part
-    POST /tenant/gift-cards/{cardId}/resend                        E10 owner or Presentkort staff: a NEW code by email (old one stops)
+    POST /tenant/gift-cards/{cardId}/resend                        E10 owner or Presentkort staff: new code by email
     (E11-E13, the staff lookup and the Kassa redemptions, were removed with Kassa on 2026-11-14.)
 
     Booqy Console dev twin seeder (dev only, prod answers 400): {"booqyConsole": ...}
@@ -29,6 +29,7 @@ PURPOSE:
     account, redeemed online (order checkout). Balance
     changes are append-only TX rows written in one transaction with the
     card (txId idempotency). Codes exist only as HMAC + last4.
+    A resend issues a NEW code and the old one stops.
     Accounting: multi-purpose voucher, NEEDS ACCOUNTANT REVIEW.
 
 ENV_VARS:
@@ -446,7 +447,7 @@ def _stripe_refund(tenant_id, card, tx):
     if not refund_id:
         logger.error(json.dumps({"event": "giftcard.refund", "stripe": "no_refund_id", "cardId": card["cardId"],
                                  "txId": tx["txId"]}))
-        return
+        refund_id = "missing"     # still the done marker: a retry must never refund twice
     gc.table().update_item(Key=gc.tx_key(tenant_id, card["cardId"], tx["txId"]),
                            UpdateExpression="SET stripeRefundId = :r", ConditionExpression="attribute_exists(PK)",
                            ExpressionAttributeValues={":r": refund_id})

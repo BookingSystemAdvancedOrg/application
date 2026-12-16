@@ -77,7 +77,7 @@ logger.setLevel(logging.INFO)
 
 _SECRET_CACHE_SECONDS = 300
 _FEATURE_EVENT_TYPES = ("payment_intent.succeeded", "payment_intent.payment_failed", "charge.refunded",
-                    "charge.dispute.closed")
+                        "charge.dispute.closed")
 # metadata.kind -> the stripe.event target that owns those payments (CONTRACTS.md 9.2)
 _FEATURE_KINDS = {"giftcard": "gift-cards", "ticket": "events-tickets"}
 _secret = {"value": None, "at": 0.0}

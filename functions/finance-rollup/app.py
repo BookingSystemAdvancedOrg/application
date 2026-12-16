@@ -402,9 +402,10 @@ def _logs_unavailable(exc):
 
 def count_requests(day, warnings, skipped=None):
     """{(tenant_id, location_id or None): requests} for the day, or None
-    when the logs no longer cover it or a query failed (process_day then keeps
-    the counts an earlier run stored; a failure also adds a warning). Such a day goes into `skipped`, which the run
-    reports once instead of one warning per day."""
+    when the logs no longer cover it (process_day then keeps the counts an
+    earlier run stored); such a day goes into `skipped`, which the run
+    reports once instead of one warning per day. A failed query raises
+    ClientError, so the day is not stored and the next run counts it again."""
     groups = _log_groups()
     if not groups:
         return {}
@@ -423,10 +424,11 @@ def count_requests(day, warnings, skipped=None):
                 if skipped is not None:
                     skipped.append(day)
                 return None
-            warnings.append(f"request count failed for {day}: {exc}")
-            return None
+            raise ClientError({"Error": {"Code": "RequestCountFailed", "Message": str(exc)}},
+                              "count_requests") from exc
         if part is None:     # a failed chunk: never store a partial count
-            return None
+            raise ClientError({"Error": {"Code": "RequestCountFailed",
+                                         "Message": "request count query failed"}}, "count_requests")
         for key, n in part.items():
             counts[key] = counts.get(key, 0) + n
     return counts
@@ -686,7 +688,7 @@ def process_day(day, tenants, cost_by_service, fx, allocation, warnings, skipped
             locations[tenant_id] = list_locations(tenant_id)
         per_location = count_bookings_and_orders(locations[tenant_id], day)
         row = rows.get(tenant_id) or {}
-        if requests is None:     # the logs no longer cover the day: keep what an earlier run counted
+        if requests is None:     # logs no longer cover the day: keep the stored count
             tenant_requests = int(row.get("requests") or 0)
             loc_requests = _location_requests(tenant_id, list(per_location), day)
         else:

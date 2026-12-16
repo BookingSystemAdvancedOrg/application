@@ -68,7 +68,6 @@ logger.setLevel(logging.INFO)
 _COLLECTION = "/locations/{locationId}/table-orders"
 _ITEM = "/locations/{locationId}/table-orders/{proxy+}"
 _NO_CHANGE = object()
-_TAB_OP, _EXTRA_OPS_FROM = 1, 4     # positions in the _mutate transaction: the tab write, the first lock op
 _names = {}
 
 
@@ -409,7 +408,8 @@ def _guest(location_id, ctx, data, table, now, today):
             # Paid and gone: the table is free for someone else.
             raise t.TabError("table_not_seated")
         seated_here = item.get("status") == reservations.ARRIVED and table["tableId"] in (item.get("tableIds") or [])
-        if item.get("date") == today and item.get("status") in (reservations.ARRIVED, reservations.RESERVED, reservations.PENDING):
+        if item.get("date") == today and item.get("status") in (
+                reservations.ARRIVED, reservations.RESERVED, reservations.PENDING):
             if seated_here or not needs_arrival:
                 booking = t.guest_view(item, location=ctx.location)
             elif item.get("status") != reservations.ARRIVED:
@@ -516,14 +516,15 @@ def _mutate(location_id, ctx, tab_id, request_id, action, apply, now, *, expecte
             raise _with_tab(exc, original)
         if number is _NO_CHANGE:
             return tab, None
-        ops = [t.request_op(location_id, request_id, tab_id, number, action, now),
-               t.tab_put_op(location_id, tab, before),
-               t.state_op(location_id),
-               t.pointer_put_op(location_id, tab, refresh=True),
-               # From _EXTRA_OPS_FROM on: the table locks, the only ops a lock conflict can fail.
-               *(extra_ops(original, tab) if extra_ops else
+        tab_put = t.tab_put_op(location_id, tab, before)
+        base = [t.request_op(location_id, request_id, tab_id, number, action, now), tab_put,
+                t.state_op(location_id), t.pointer_put_op(location_id, tab, refresh=True)]
+        tab_op = next(i for i, op in enumerate(base) if op is tab_put)
+        # After the base ops come the table locks, the only ops a lock conflict can fail.
+        locks = (extra_ops(original, tab) if extra_ops else
                  [t.lock_put_op(location_id, tab, now, own=True)] if tab["status"] == t.OPEN
-                 and not tab.get("parkedAt") else [])]
+                 and not tab.get("parkedAt") else [])
+        ops = base + locks
         try:
             t.transact(ops)
         except t.TransactionFailed as exc:
@@ -531,7 +532,7 @@ def _mutate(location_id, ctx, tab_id, request_id, action, apply, now, *, expecte
             if existing:
                 return "replay", existing
             failed = [r == "ConditionalCheckFailed" for r in exc.reasons]
-            if len(failed) > _EXTRA_OPS_FROM and not failed[_TAB_OP] and any(failed[_EXTRA_OPS_FROM:]):
+            if len(failed) > len(base) and not failed[tab_op] and any(failed[len(base):]):
                 raise _LockConflict(original) from None
             if expected is not None:
                 fresh = t.load(location_id, tab_id)

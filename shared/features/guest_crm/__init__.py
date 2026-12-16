@@ -116,15 +116,11 @@ def _epoch(at: datetime) -> int:
     return int(at.timestamp())
 
 
-def _conditional_failed(exc: ClientError) -> bool:
-    return exc.response.get("Error", {}).get("Code") == "ConditionalCheckFailedException"
-
-
 def _put_already_exists(exc: ClientError) -> bool:
     """True only when the HIST Put (item 0 of the transaction) failed its
     attribute_not_exists condition. Any other cancellation (TransactionConflict,
     ThrottlingError, ...) must surface, or the visit would be silently dropped."""
-    if _conditional_failed(exc):
+    if dynamo.conditional_failed(exc):
         return True
     if exc.response.get("Error", {}).get("Code") != "TransactionCanceledException":
         return False
@@ -191,7 +187,7 @@ def resolve(tenant_id, idents, at: datetime) -> str:
             tbl.put_item(Item=_new_profile(tenant_id, guest_id, at, idents),
                          ConditionExpression="attribute_not_exists(PK)")
         except ClientError as exc:  # pragma: no cover - a fresh random id never collides
-            if not _conditional_failed(exc):
+            if not dynamo.conditional_failed(exc):
                 raise
     for channel, subject in idents:
         if found.get((channel, subject)) == guest_id:
@@ -202,7 +198,7 @@ def resolve(tenant_id, idents, at: datetime) -> str:
                          ConditionExpression="attribute_not_exists(PK) OR guestId <> :g",
                          ExpressionAttributeValues={":g": guest_id})
         except ClientError as exc:
-            if not _conditional_failed(exc):
+            if not dynamo.conditional_failed(exc):
                 raise
         _add_identity(tenant_id, guest_id, channel, subject)
     return guest_id
@@ -250,7 +246,7 @@ def merge(tenant_id, keep_id, other_id) -> None:
             try:
                 tbl.put_item(Item=moved, ConditionExpression="attribute_not_exists(PK)")
             except ClientError as exc:
-                if not _conditional_failed(exc):
+                if not dynamo.conditional_failed(exc):
                     raise
         tbl.delete_item(Key={"PK": row["PK"], "SK": row["SK"]})
     for ident in (other or {}).get("identities") or []:
@@ -323,7 +319,7 @@ def _touch(tenant_id, guest_id, at_iso, location_id, name=None, contact_ref=None
                         ExpressionAttributeNames={"#ttl": "ttl", **({"#n": "name"} if name else {})},
                         ExpressionAttributeValues=values)
     except ClientError as exc:
-        if not _conditional_failed(exc):
+        if not dynamo.conditional_failed(exc):
             raise
     profile = get_profile(tenant_id, guest_id) or {}
     if location_id and location_id not in (profile.get("locations") or []):
@@ -333,7 +329,7 @@ def _touch(tenant_id, guest_id, at_iso, location_id, name=None, contact_ref=None
                             ConditionExpression="attribute_exists(PK) AND NOT contains(locations, :one)",
                             ExpressionAttributeValues={":l": [location_id], ":one": location_id})
         except ClientError as exc:
-            if not _conditional_failed(exc):
+            if not dynamo.conditional_failed(exc):
                 raise
 
 
@@ -566,7 +562,7 @@ def patch_profile(tenant_id, guest_id, body: dict) -> dict:
                                      ExpressionAttributeValues=values, ReturnValues="ALL_NEW",
                                      **({"ExpressionAttributeNames": names} if names else {}))
     except ClientError as exc:
-        if not _conditional_failed(exc):
+        if not dynamo.conditional_failed(exc):
             raise
         if not get_profile(tenant_id, guest_id):
             raise CrmError(404, "not found")
@@ -720,7 +716,7 @@ def create_export(tenant_id, segment: dict, export_id: str, created_by: str) -> 
     try:
         tbl.put_item(Item=item, ConditionExpression="attribute_not_exists(PK)")
     except ClientError as exc:
-        if not _conditional_failed(exc):
+        if not dynamo.conditional_failed(exc):
             raise
         return tbl.get_item(Key=export_key(tenant_id, export_id), ConsistentRead=True)["Item"]
     return item

@@ -88,7 +88,7 @@ def handler(event, context):
                 table.put_item(Item={**_key(location_id, tier_id), **tier},
                                ConditionExpression="attribute_exists(PK)")
             except ClientError as exc:
-                if exc.response.get("Error", {}).get("Code") == "ConditionalCheckFailedException":
+                if dynamo.conditional_failed(exc):
                     return http.error(404, "not found")
                 raise
             return http.respond(200, {"tierId": tier_id, **tier})

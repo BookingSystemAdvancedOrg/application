@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import copy as _copy
 import json
+import logging
 import os
 import re
 from concurrent.futures import ThreadPoolExecutor
@@ -27,6 +28,8 @@ from shared.features.phone_agent import copy
 from shared.features.phone_agent import offers as of
 from shared.features.phone_agent import readback
 from shared.features.phone_agent import spoken as say_
+
+logger = logging.getLogger(__name__)
 
 _DATE = {"type": "string", "description": "YYYY-MM-DD, from the calendar in your instructions"}
 _TIME = {"type": "string", "description": "HH:MM, 24 hour clock, on the hour or half hour"}
@@ -1433,8 +1436,9 @@ class Executor:
                        {"reservationId": reservation_id},
                        body={"status": "cancelled", "reason": "Kortlänken kunde inte skickas", "notifyGuest": False},
                        staff=True)
-        except Exception:  # noqa: BLE001
-            pass
+        except Exception as exc:  # noqa: BLE001
+            logger.warning(json.dumps({"event": "release_unlinked_failed", "reservationId": reservation_id,
+                                       "type": type(exc).__name__}))
 
     def _accepted(self, proposal):
         first = self.state.get("first") or {}

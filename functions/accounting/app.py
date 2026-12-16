@@ -104,7 +104,7 @@ def _put(event, ctx):
             ConditionExpression="attribute_exists(PK) AND (attribute_not_exists(accounting) OR accounting.version = :v)",
             ExpressionAttributeValues={":a": {**stored, "version": current + 1}, ":v": version})
     except ClientError as exc:
-        if exc.response.get("Error", {}).get("Code") == "ConditionalCheckFailedException":
+        if dynamo.conditional_failed(exc):
             return http.error(409, "changed_retry")
         raise
     return http.respond(200, _view({"locationId": ctx.location_id, "accounting": {**stored, "version": current + 1}}))

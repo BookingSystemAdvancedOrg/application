@@ -2,7 +2,7 @@
 booking confirmation e-mail (functions/notification).
 
 The UID is the same as the guest site's "Lägg till i kalendern" button
-(customer-front-end src/shared/calendar.ts), so adding the booking from
+(site-kit src/shared/calendar.ts), so adding the booking from
 the e-mail and from the site updates one event instead of making two.
 
 Times are UTC (DTSTART:...Z) from the booking's own instants (bookedFor,

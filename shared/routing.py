@@ -53,7 +53,7 @@ from datetime import timedelta
 from botocore.exceptions import ClientError
 from boto3.dynamodb.conditions import Key
 
-from shared import menu
+from shared import dynamo, menu
 
 NONE = menu.STATION_NONE
 COURSES = ("starters", "mains", "desserts", "drinks")
@@ -193,7 +193,7 @@ def put_config(tenant_id, location_id, config, actor, now):
             ConditionExpression="attribute_not_exists(PK)" if expected == 0 else "version = :v",
             **({} if expected == 0 else {"ExpressionAttributeValues": {":v": expected}}))
     except ClientError as exc:
-        if printing._conditional(exc):
+        if dynamo.conditional_failed(exc):
             raise printing.Conflict("changed_retry") from None
         raise
     return {**config, "version": expected + 1}
@@ -341,7 +341,7 @@ def relabel(location_id, source_prefix, table_id, table_label, now):
                                                ":ready": READY, ":cancelled": CANCELLED})
                 changed += 1
             except ClientError as exc:
-                if not printing._conditional(exc):
+                if not dynamo.conditional_failed(exc):
                     raise
         if "LastEvaluatedKey" not in page:
             return changed
@@ -361,7 +361,7 @@ def set_status(location_id, source_id, station_id, status, actor, now):
             ExpressionAttributeValues={":s": status, ":now": printing.iso(now), ":by": actor, ":cancelled": CANCELLED},
             ReturnValues="ALL_NEW")["Attributes"]
     except ClientError as exc:
-        if printing._conditional(exc):
+        if dynamo.conditional_failed(exc):
             raise printing.NotFound from None
         raise
 
@@ -549,5 +549,5 @@ def _drop(item, kept, now):
         _table().put_item(Item={**item, "version": version + 1, "updatedAt": printing.iso(now)},
                           ConditionExpression="version = :v", ExpressionAttributeValues={":v": version})
     except ClientError as exc:
-        if not printing._conditional(exc):
+        if not dynamo.conditional_failed(exc):
             raise

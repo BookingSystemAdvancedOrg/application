@@ -85,10 +85,6 @@ def parse_iso(value) -> Optional[datetime]:
         return None
 
 
-def conditional_failed(exc: ClientError) -> bool:
-    return exc.response.get("Error", {}).get("Code") == "ConditionalCheckFailedException"
-
-
 def plain(value):
     if isinstance(value, Decimal):
         return int(value) if value == value.to_integral_value() else float(value)
@@ -390,7 +386,7 @@ def mark_needs_reauth(tenant_id) -> None:
                             ConditionExpression="#s = :c", ExpressionAttributeNames={"#s": "status"},
                             ExpressionAttributeValues={":r": "needs_reauth", ":c": "connected"})
     except ClientError as exc:
-        if not conditional_failed(exc):
+        if not dynamo.conditional_failed(exc):
             raise
 
 
@@ -489,7 +485,7 @@ def cancel_pending_jobs(tenant_id, location_ids, reason="disabled") -> int:
                                     ExpressionAttributeValues={":sk": "skipped", ":r": reason, ":sch": "scheduled"})
                 count += 1
             except ClientError as exc:
-                if not conditional_failed(exc):
+                if not dynamo.conditional_failed(exc):
                     raise
     return count
 

@@ -219,7 +219,7 @@ def _unsubscribe(tenant_id, email):
             ExpressionAttributeValues={":u": "unsubscribed", ":s": "subscribed", ":p": "pending",
                                        ":now": marketing.now_iso(), ":via": "restaurant"})
     except ClientError as exc:
-        if exc.response.get("Error", {}).get("Code") != "ConditionalCheckFailedException":
+        if not dynamo.conditional_failed(exc):
             raise
 
 

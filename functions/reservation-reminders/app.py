@@ -152,7 +152,7 @@ def _mark(item, now):
         )
         return True
     except ClientError as exc:
-        if exc.response.get("Error", {}).get("Code") == "ConditionalCheckFailedException":
+        if dynamo.conditional_failed(exc):
             return False
         raise
 

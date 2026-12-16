@@ -136,7 +136,7 @@ def schedule_review(detail: dict) -> str:
                                    "ttl": int((due + timedelta(days=gbp.REVJOB_TTL_DAYS)).timestamp())},
                              ConditionExpression="attribute_not_exists(PK)")
     except ClientError as exc:
-        if not gbp.conditional_failed(exc):
+        if not dynamo.conditional_failed(exc):
             raise
         existing = gbp.table().get_item(Key=key, ConsistentRead=True).get("Item") or {}
         if existing.get("status") != "scheduled":
@@ -155,7 +155,7 @@ def _skip(key, reason, *, from_status="scheduled"):
                                 ConditionExpression="#s = :from", ExpressionAttributeNames={"#s": "status"},
                                 ExpressionAttributeValues={":sk": "skipped", ":r": reason, ":from": from_status})
     except ClientError as exc:
-        if not gbp.conditional_failed(exc):
+        if not dynamo.conditional_failed(exc):
             raise
     return f"skipped:{reason}"
 
@@ -237,7 +237,7 @@ def send_review(job_ref: dict) -> str:
                                 ExpressionAttributeValues={":sent": "sent", ":c": channel, ":sch": "scheduled",
                                                            ":at": gbp.iso(gbp.now())})
     except ClientError as exc:
-        if gbp.conditional_failed(exc):
+        if dynamo.conditional_failed(exc):
             return "done"
         raise
     at = gbp.now()
@@ -249,7 +249,7 @@ def send_review(job_ref: dict) -> str:
             ConditionExpression="attribute_not_exists(PK) OR lastSentAt < :cutoff",
             ExpressionAttributeValues={":cutoff": gbp.iso(at - timedelta(days=days))})
     except ClientError as exc:
-        if not gbp.conditional_failed(exc):
+        if not dynamo.conditional_failed(exc):
             raise
         return _skip(key, "recent", from_status="sent")
     restaurant = (location.get("name") or tenant_row.get("name") or "restaurangen").strip()
@@ -276,13 +276,13 @@ def _unclaim(key, tenant_id, guest_key, sent_at):
                                 ConditionExpression="#s = :sent", ExpressionAttributeNames={"#s": "status"},
                                 ExpressionAttributeValues={":sch": "scheduled", ":sent": "sent"})
     except ClientError as exc:
-        if not gbp.conditional_failed(exc):
+        if not dynamo.conditional_failed(exc):
             raise
     try:
         gbp.table().delete_item(Key=gbp.revsent_key(tenant_id, guest_key), ConditionExpression="lastSentAt = :at",
                                 ExpressionAttributeValues={":at": sent_at})
     except ClientError as exc:
-        if not gbp.conditional_failed(exc):
+        if not dynamo.conditional_failed(exc):
             raise
 
 

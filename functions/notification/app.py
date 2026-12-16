@@ -683,7 +683,7 @@ def _claim_step(record_marker, name):
         )
         return key
     except ClientError as exc:
-        if exc.response.get("Error", {}).get("Code") == "ConditionalCheckFailedException":
+        if dynamo.conditional_failed(exc):
             return False
     except BotoCoreError:
         pass
@@ -817,7 +817,7 @@ def _claim(table_name, record):
         )
         return key
     except ClientError as exc:
-        if exc.response.get("Error", {}).get("Code") == "ConditionalCheckFailedException":
+        if dynamo.conditional_failed(exc):
             return False
         logger.error(json.dumps({"sentMarker": "unavailable", "code": exc.response.get("Error", {}).get("Code")}))
     except BotoCoreError:

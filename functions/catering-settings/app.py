@@ -172,7 +172,7 @@ def _menu(event, method, path):
                        ConditionExpression="attribute_exists(PK) AND #v = :v",
                        ExpressionAttributeNames={"#v": "version"}, ExpressionAttributeValues={":v": version})
     except ClientError as exc:
-        if exc.response.get("Error", {}).get("Code") != "ConditionalCheckFailedException":
+        if not dynamo.conditional_failed(exc):
             raise
         exists = any(x[id_field] == item_id for x in menu[list_key])
         return http.error(409, "changed_retry") if exists else http.error(404, "not found")

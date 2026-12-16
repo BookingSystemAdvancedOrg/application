@@ -53,6 +53,7 @@ from boto3.dynamodb.conditions import Key
 from botocore.exceptions import BotoCoreError, ClientError
 
 from shared import agent_model, http, telephony, tenant, voice_provider
+from shared import dynamo
 from shared.features import phone_agent as pa
 from shared.features.phone_agent import agent, calls, copy, hesitation, language, session
 from shared.features.phone_agent import locations as locations_mod
@@ -144,7 +145,7 @@ def add_callback_for(call):
             calls.publish("PhoneCallback.Requested", {"tenantId": call["tenantId"], "locationId": call["locationId"],
                                                       "callbackId": callback_id, "callId": call["callId"]})
         except ClientError as exc:
-            if not pa.conditional_failed(exc):
+            if not dynamo.conditional_failed(exc):
                 raise
         return callback_id
     return add

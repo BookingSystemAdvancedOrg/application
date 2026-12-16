@@ -28,6 +28,8 @@ from decimal import Decimal
 from datetime import datetime, timedelta, timezone
 from zoneinfo import ZoneInfo
 
+from shared import prices
+
 SCHEDULE_FIELDS = ("availableFrom", "availableUntil")
 PAUSE_FIELD = "inactiveUntil"
 PAUSE_MAX_DAYS = 366
@@ -345,19 +347,18 @@ OPTION_FIELDS = ("allergens", "options")
 OPTION_GROUPS_MAX = 10
 OPTION_CHOICES_MAX = 20
 OPTION_NAME_MAX = 40
-MAX_PRICE_KR = 10_000
 
 
 def price_kr(value, field="price"):
     """A JSON number (Decimal) in kronor: 0 or more, at most two decimals and
-    at most MAX_PRICE_KR. Text ("abc", "89,50"), booleans and NaN are refused."""
+    at most prices.MAX_ITEM_PRICE_KR. Text ("abc", "89,50"), booleans and NaN are refused."""
     if isinstance(value, bool) or not isinstance(value, (int, Decimal)):
         raise ValueError(f"{field} must be a number")
     value = Decimal(value)
     if not value.is_finite() or value < 0:
         raise ValueError(f"{field} must be zero or greater")
-    if value > MAX_PRICE_KR:
-        raise ValueError(f"{field} may be at most {MAX_PRICE_KR} kr")
+    if value > prices.MAX_ITEM_PRICE_KR:
+        raise ValueError(f"{field} may be at most {prices.MAX_ITEM_PRICE_KR} kr")
     if value != value.quantize(Decimal("0.01")):
         raise ValueError(f"{field} must have at most two decimal places")
     if value == value.to_integral_value():

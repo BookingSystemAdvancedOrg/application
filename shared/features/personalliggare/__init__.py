@@ -116,10 +116,6 @@ def parse_iso(value) -> Optional[datetime]:
     return parsed.astimezone(timezone.utc)
 
 
-def conditional_failed(exc: ClientError) -> bool:
-    return exc.response.get("Error", {}).get("Code") == "ConditionalCheckFailedException"
-
-
 def plain(value):
     if isinstance(value, Decimal):
         return int(value) if value == value.to_integral_value() else str(value)
@@ -713,13 +709,6 @@ def export_record(record: dict) -> dict:
     return out
 
 
-def method_label(row: dict) -> str:
-    """How the registration was made, as the Skatteverket view prints it."""
-    if row.get("method") == METHOD_CODE:
-        return "Kod"
-    return "Egen inloggning" if row.get("kind") in CORRECTABLE else ""
-
-
 def _safe_cell(value) -> str:
     """Text for a spreadsheet cell: a leading = + - @ (or tab/CR) would run as a formula."""
     text = "" if value is None else str(value)
@@ -1029,7 +1018,7 @@ def guard_attempt(tenant_id: str, location_id: str, sub, ip) -> list:
                                                ":ttl": (bucket + 1) * LOCK_WINDOW_SECONDS + 3600})
                 counted.append(key)
             except ClientError as exc:
-                if not conditional_failed(exc):
+                if not dynamo.conditional_failed(exc):
                     raise
                 # A device (user session or IP) that trips locks both: a new session on the same
                 # IP is no way round it. Counts start again once the lock ends.
@@ -1057,7 +1046,7 @@ def guard_refund(counted: list) -> None:
                                       ConditionExpression="attribute_exists(attempts)",
                                       ExpressionAttributeValues={":m": -1})
         except ClientError as exc:
-            if not conditional_failed(exc):
+            if not dynamo.conditional_failed(exc):
                 raise
 
 

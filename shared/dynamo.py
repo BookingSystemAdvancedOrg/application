@@ -44,3 +44,9 @@ def client():
     if _client is None:
         _client = boto3.client("dynamodb")
     return _client
+
+
+def conditional_failed(exc) -> bool:
+    """True when a write was refused by its ConditionExpression."""
+    response = getattr(exc, "response", None) or {}
+    return response.get("Error", {}).get("Code") == "ConditionalCheckFailedException"

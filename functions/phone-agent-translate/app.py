@@ -38,6 +38,7 @@ import time
 import boto3
 from botocore.exceptions import BotoCoreError, ClientError
 
+from shared import dynamo
 from shared.features import phone_agent as pa
 from shared.features.phone_agent import calls
 
@@ -127,7 +128,7 @@ def _save(turn, fields, status):
             ExpressionAttributeNames=names, ExpressionAttributeValues=values)
         return True
     except ClientError as exc:
-        if pa.conditional_failed(exc):   # erased, or done by a parallel delivery
+        if dynamo.conditional_failed(exc):   # erased, or done by a parallel delivery
             return False
         raise
 

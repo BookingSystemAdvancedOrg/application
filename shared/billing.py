@@ -134,7 +134,7 @@ def mark_payment(tenant_id, customer_id, *, paid, when, invoice_id=None):
                                           "#i": "pastDueInvoices"},
                 ExpressionAttributeValues={":cus": customer_id})
     except ClientError as exc:
-        if exc.response.get("Error", {}).get("Code") == "ConditionalCheckFailedException":
+        if dynamo.conditional_failed(exc):
             return False
         raise
     return True
@@ -157,7 +157,7 @@ def forget_failed_invoice(tenant_id, customer_id, invoice_id):
             ConditionExpression="#b.#c = :cus AND attribute_exists(#b.#p) AND attribute_not_exists(#b.#i)",
             ExpressionAttributeNames=names, ExpressionAttributeValues={":cus": customer_id})
     except ClientError as exc:
-        if exc.response.get("Error", {}).get("Code") == "ConditionalCheckFailedException":
+        if dynamo.conditional_failed(exc):
             return False
         raise
     return True
@@ -191,7 +191,7 @@ def record_payment_method(tenant_id, customer_id, payment_method, event_created=
             Key={"PK": f"TENANT#{tenant_id}", "SK": "PROFILE"}, UpdateExpression=expression,
             ConditionExpression=condition, ExpressionAttributeNames=names, ExpressionAttributeValues=values)
     except ClientError as exc:
-        if exc.response.get("Error", {}).get("Code") == "ConditionalCheckFailedException":
+        if dynamo.conditional_failed(exc):
             return False
         raise
     return True
@@ -208,7 +208,7 @@ def claim_alert(tenant_id, invoice, step):
             ConditionExpression="attribute_exists(PK) AND attribute_not_exists(#f)",
             ExpressionAttributeNames={"#f": field}, ExpressionAttributeValues={":n": now_iso()})
     except ClientError as exc:
-        if exc.response.get("Error", {}).get("Code") == "ConditionalCheckFailedException":
+        if dynamo.conditional_failed(exc):
             return False
         raise
     return True
@@ -303,7 +303,7 @@ def _upsert_invoice(row):
             ConditionExpression="attribute_not_exists(#e) OR #e <= :c",
             ExpressionAttributeNames=names, ExpressionAttributeValues=values)
     except ClientError as exc:
-        if exc.response.get("Error", {}).get("Code") == "ConditionalCheckFailedException":
+        if dynamo.conditional_failed(exc):
             return False
         raise
     return True
@@ -432,7 +432,7 @@ def record_credit_note(tenant_id, note, event_created):
         _finance_table().put_item(Item={k: v for k, v in row.items() if v is not None},
                                   ConditionExpression="attribute_not_exists(PK)")
     except ClientError as exc:
-        if exc.response.get("Error", {}).get("Code") != "ConditionalCheckFailedException":
+        if not dynamo.conditional_failed(exc):
             raise
         fresh = False
     key = {"PK": row["PK"], "SK": row["SK"]}

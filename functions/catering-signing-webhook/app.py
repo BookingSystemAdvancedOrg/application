@@ -52,6 +52,7 @@ import logging
 
 from botocore.exceptions import BotoCoreError, ClientError
 
+from shared import dynamo
 from shared import catering as c
 from shared import catering_signing as sign
 from shared import signing
@@ -112,7 +113,7 @@ def handler(event, context):
         logger.info(json.dumps({"signingWebhook": "race", "requestId": item["requestId"], "code": exc.code}))
         return _respond(503, {"error": "retry"})
     except ClientError as exc:
-        if exc.response.get("Error", {}).get("Code") == "ConditionalCheckFailedException":
+        if dynamo.conditional_failed(exc):
             return _respond(200, {"result": "duplicate"})
         return _failed(item, exc)
     except (BotoCoreError, signing.SigningUnavailable, signing.SigningRejected, c.InvalidState, c.Unavailable,
@@ -136,7 +137,7 @@ def _close_stale(item, order):
         c.transact([c.audit_put(item["requestId"], "signing_order_cancelled", "system", now,
                                 provider=order.get("provider"), reason="expired")])
     except ClientError as exc:
-        if exc.response.get("Error", {}).get("Code") != "ConditionalCheckFailedException":
+        if not dynamo.conditional_failed(exc):
             return _failed(item, exc)
     except (BotoCoreError, c.InvalidState) as exc:
         return _failed(item, exc)

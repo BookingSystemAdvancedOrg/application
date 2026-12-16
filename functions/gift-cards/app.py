@@ -130,7 +130,7 @@ def _send_code(card, code, location, *, kind, to):
                                UpdateExpression="SET codeSentAt = :at", ConditionExpression="attribute_exists(PK)",
                                ExpressionAttributeValues={":at": gc.iso(gc.now())})
     except ClientError as exc:
-        if not gc.conditional_failed(exc):
+        if not dynamo.conditional_failed(exc):
             raise
 
 
@@ -241,7 +241,7 @@ def checkout(event):
         try:
             gc.table().put_item(Item=item, ConditionExpression="attribute_not_exists(PK)")
         except ClientError as exc:
-            if not gc.conditional_failed(exc):
+            if not dynamo.conditional_failed(exc):
                 raise
     out = {"clientSecret": intent["client_secret"], "amountSek": amount, "expiresAt": gc.iso(expires),
            "stripeAccount": account}
@@ -300,7 +300,7 @@ def put_settings(event, ctx):
     try:
         gc.table().put_item(Item=item, **condition)
     except ClientError as exc:
-        if not gc.conditional_failed(exc):
+        if not dynamo.conditional_failed(exc):
             raise
         raise gc.GiftCardError(409, "changed_retry")
     return http.respond(200, gc.settings_view(item))
@@ -591,7 +591,7 @@ def stripe_event(event):
                                    ConditionExpression="#s = :p", ExpressionAttributeNames={"#s": "status"},
                                    ExpressionAttributeValues={":f": "failed", ":p": "pending"})
         except ClientError as exc:
-            if not gc.conditional_failed(exc):
+            if not dynamo.conditional_failed(exc):
                 raise
         return "failed"
     if kind in ("charge.refunded", "charge.dispute.closed"):
@@ -747,7 +747,7 @@ def _strip_contact(card):
                                UpdateExpression="REMOVE " + ", ".join(CONTACT_FIELDS),
                                ConditionExpression="attribute_exists(PK)")
     except ClientError as exc:
-        if not gc.conditional_failed(exc):
+        if not dynamo.conditional_failed(exc):
             raise
 
 

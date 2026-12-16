@@ -42,6 +42,7 @@ from decimal import Decimal
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
 import boto3
+from shared import dynamo
 
 # --- table ---------------------------------------------------------------------------
 
@@ -702,7 +703,7 @@ def upsert_subscriber(table, *, tenant_id, restaurant, email, name, source, ref_
                               ExpressionAttributeNames={"#n": "name", "#st": "status"},
                               ExpressionAttributeValues=values)
         except ClientError as exc:
-            if exc.response.get("Error", {}).get("Code") != "ConditionalCheckFailedException":
+            if not dynamo.conditional_failed(exc):
                 raise
     if visit:
         expr, values = "SET lastVisit = :v", {":v": visit}
@@ -714,7 +715,7 @@ def upsert_subscriber(table, *, tenant_id, restaurant, email, name, source, ref_
                               ConditionExpression="attribute_exists(PK) AND (attribute_not_exists(lastVisit) OR lastVisit < :v)",
                               ExpressionAttributeValues=values)
         except ClientError as exc:
-            if exc.response.get("Error", {}).get("Code") != "ConditionalCheckFailedException":
+            if not dynamo.conditional_failed(exc):
                 raise
     return sid
 
@@ -731,7 +732,7 @@ def first_time(table, tenant_id, kind, ref_id, days=3):
                        ConditionExpression="attribute_not_exists(PK)")
         return True
     except ClientError as exc:
-        if exc.response.get("Error", {}).get("Code") == "ConditionalCheckFailedException":
+        if dynamo.conditional_failed(exc):
             return False
         raise
 
@@ -753,7 +754,7 @@ def confirm_subscriber(table, tenant_id, sid, *, via):
                                        ":src": "welcome_offer", ":via": via})
         return True
     except ClientError as exc:
-        if exc.response.get("Error", {}).get("Code") == "ConditionalCheckFailedException":
+        if dynamo.conditional_failed(exc):
             return False
         raise
 
@@ -774,7 +775,7 @@ def bump_campaign(table, tenant_id, campaign_id, **counts):
             ConditionExpression="attribute_exists(PK) AND attribute_exists(#s)",
             ExpressionAttributeNames=names, ExpressionAttributeValues=values)
     except ClientError as exc:
-        if exc.response.get("Error", {}).get("Code") != "ConditionalCheckFailedException":
+        if not dynamo.conditional_failed(exc):
             raise
 
 

@@ -95,10 +95,6 @@ def local_day(at: datetime, tz_name="Europe/Stockholm") -> str:
     return at.astimezone(ZoneInfo(tz_name or "Europe/Stockholm")).date().isoformat()
 
 
-def conditional_failed(exc: ClientError) -> bool:
-    return exc.response.get("Error", {}).get("Code") == "ConditionalCheckFailedException"
-
-
 def plain(value):
     if isinstance(value, Decimal):
         return int(value) if value == value.to_integral_value() else float(value)

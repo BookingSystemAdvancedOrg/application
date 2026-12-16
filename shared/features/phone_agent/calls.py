@@ -61,7 +61,7 @@ def start(*, tenant_id, location_id, call_ref, caller, at: datetime):
         pa.table().put_item(Item=item, ConditionExpression="attribute_not_exists(PK)")
         return item, True
     except ClientError as exc:
-        if not pa.conditional_failed(exc):
+        if not dynamo.conditional_failed(exc):
             raise
         return get_call(tenant_id, call_id), False
 
@@ -82,7 +82,7 @@ def _update(call, expression, values, *, statuses=None, names=None, extra_condit
             ConditionExpression=" AND ".join(cond), ExpressionAttributeValues=vals,
             **({"ExpressionAttributeNames": used} if used else {}), ReturnValues="ALL_NEW")["Attributes"]
     except ClientError as exc:
-        if pa.conditional_failed(exc):
+        if dynamo.conditional_failed(exc):
             return None
         raise
 
@@ -318,7 +318,7 @@ def check_cap(tenant_row, config, end, *, warn):
                                        ConditionExpression=f"attribute_not_exists({flag})",
                                        ExpressionAttributeValues={":t": True})
             except ClientError as exc:
-                if pa.conditional_failed(exc):
+                if dynamo.conditional_failed(exc):
                     continue
                 raise
             if flag == "warned80":

@@ -809,7 +809,7 @@ class _Fees(refunds.Domain):
                 Key=_key(item), UpdateExpression="SET " + ", ".join(sets), ConditionExpression=condition,
                 ExpressionAttributeNames={"#pa": "attempt", "#rr": "refundRev"}, ExpressionAttributeValues=values)
         except ClientError as exc:
-            if exc.response.get("Error", {}).get("Code") == "ConditionalCheckFailedException":
+            if dynamo.conditional_failed(exc):
                 raise refunds.Changed() from None
             raise
         return {**item, "payment": payment}

@@ -99,7 +99,7 @@ def store(tenant_id: str, account_id: str, state: dict, event_created: int) -> b
             ExpressionAttributeValues=values,
         )
     except ClientError as exc:
-        if exc.response.get("Error", {}).get("Code") == "ConditionalCheckFailedException":
+        if dynamo.conditional_failed(exc):
             return False
         raise
     return True

@@ -69,6 +69,7 @@ import boto3
 from botocore.config import Config
 from botocore.exceptions import BotoCoreError, ClientError
 
+from shared import dynamo
 from shared import catering as c
 from shared import bankid, retention, signing, site
 
@@ -270,7 +271,7 @@ def _order_update(item, s, order, role):
 
 
 def _conflict(exc):
-    return isinstance(exc, ClientError) and exc.response.get("Error", {}).get("Code") == "ConditionalCheckFailedException"
+    return isinstance(exc, ClientError) and dynamo.conditional_failed(exc)
 
 
 def callback_url(item, order=None):

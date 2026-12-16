@@ -443,7 +443,7 @@ def update_event(event, ctx):
         et.table().update_item(Key=et.event_key(ctx.tenant_id, ev["eventId"]), UpdateExpression=expr,
                                ConditionExpression="version = :v", ExpressionAttributeValues=values)
     except ClientError as exc:
-        if not et.conditional_failed(exc):
+        if not dynamo.conditional_failed(exc):
             raise
         raise et.EventsError(409, "changed_retry")
     ev = et.get(et.event_key(ctx.tenant_id, ev["eventId"]))
@@ -471,7 +471,7 @@ def _generate_series(tenant_id, ev, occs, location):
                                 ConditionExpression="attribute_not_exists(PK)")
             created += 1
         except ClientError as exc:
-            if not et.conditional_failed(exc):
+            if not dynamo.conditional_failed(exc):
                 raise
     return created
 
@@ -494,7 +494,7 @@ def publish_event(event, ctx):
                 ExpressionAttributeValues={":p": "published", ":one": 1, ":at": et.iso(et.now()), ":v": version,
                                            ":draft": "draft"})
         except ClientError as exc:
-            if not et.conditional_failed(exc):
+            if not dynamo.conditional_failed(exc):
                 raise
             again = et.get(et.event_key(ctx.tenant_id, ev["eventId"])) or {}
             if again.get("status") != "published":
@@ -534,7 +534,7 @@ def put_type(event, ctx):
         try:
             et.table().put_item(Item=item, ConditionExpression="attribute_not_exists(PK)")
         except ClientError as exc:
-            if not et.conditional_failed(exc):
+            if not dynamo.conditional_failed(exc):
                 raise
             item = et.get(key)
         return http.respond(200, et.type_view(item))
@@ -593,7 +593,7 @@ def _edit_type(ctx, ev, existing, clean, version, at):
         et.table().update_item(Key=key, UpdateExpression=expr, ConditionExpression=condition,
                                ExpressionAttributeNames=names, ExpressionAttributeValues=values)
     except ClientError as exc:
-        if not et.conditional_failed(exc):
+        if not dynamo.conditional_failed(exc):
             raise
         again = et.get(key) or {}
         if int(again.get("version") or 0) == version and cap is not None and int(again.get("taken") or 0) > cap:
@@ -614,7 +614,7 @@ def delete_type(event, ctx):
         et.table().delete_item(Key=key, ConditionExpression="attribute_not_exists(PK) OR taken = :zero",
                                ExpressionAttributeValues={":zero": 0})
     except ClientError as exc:
-        if not et.conditional_failed(exc):
+        if not dynamo.conditional_failed(exc):
             raise
         raise et.EventsError(409, "has_sales")
     return {"statusCode": 204, "headers": {"Cache-Control": "no-store"}, "body": ""}
@@ -653,7 +653,7 @@ def put_occurrence(event, ctx):
                                ExpressionAttributeNames={"#s": "status", "#cap": "capacity"},
                                ExpressionAttributeValues=values)
     except ClientError as exc:
-        if not et.conditional_failed(exc):
+        if not dynamo.conditional_failed(exc):
             raise
         # The write is conditional on taken (sold + held) itself, so a sale between the read and the write
         # is never oversold: tell which condition failed.
@@ -775,7 +775,7 @@ def cancel_event(event, ctx):
                 ExpressionAttributeValues={":c": "cancelled", ":p": "published", ":one": 1, ":at": at,
                                            ":by": ctx.sub, ":v": version})
         except ClientError as exc:
-            if not et.conditional_failed(exc):
+            if not dynamo.conditional_failed(exc):
                 raise
             raise et.EventsError(409, "changed_retry")
     return http.respond(202, {"jobIds": job_ids, "toRefund": to_refund})
@@ -821,7 +821,7 @@ def delete_event(event, ctx):
             ExpressionAttributeNames={"#s": "status"},
             ExpressionAttributeValues={":d": "deleted", ":prev": ev["status"], ":at": at, ":by": ctx.sub, ":one": 1})
     except ClientError as exc:
-        if not et.conditional_failed(exc):
+        if not dynamo.conditional_failed(exc):
             raise  # a concurrent delete finished first: the same answer
     logger.info(json.dumps({"event": "event.deleted", "tenantId": ctx.tenant_id, "eventId": ev["eventId"],
                             "by": ctx.sub}))

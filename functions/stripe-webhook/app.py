@@ -68,6 +68,7 @@ import time
 import boto3
 from botocore.exceptions import BotoCoreError, ClientError
 
+from shared import dynamo
 from shared import card_link, feature_hooks, guarantee, refunds, tenant
 from shared import reservations as r
 from shared import stripe_client as stripe
@@ -168,7 +169,7 @@ def _payment_settled(obj, account, now, succeeded):
     try:
         guarantee.record_outcome(item, kind, status, obj.get("id"), error, now, "stripe")
     except ClientError as exc:
-        if exc.response.get("Error", {}).get("Code") == "ConditionalCheckFailedException":
+        if dynamo.conditional_failed(exc):
             return "superseded"
         raise
     return "recorded"

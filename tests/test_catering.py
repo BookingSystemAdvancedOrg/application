@@ -20,6 +20,7 @@ from types import SimpleNamespace
 import boto3
 import pytest
 from boto3.dynamodb.types import TypeSerializer
+from botocore.exceptions import ClientError
 from moto import mock_aws
 
 from shared import bankid, catering as c, catering_stripe, manage_link, payment_domains, stripe_client
@@ -1194,3 +1195,143 @@ def test_staff_sees_which_channels_the_offer_went_out_on(env):
     item = c.load(LOC_A, rid)
     assert c.guest_channels({**item, "customerPhone": "+4681234567"}) == ["email"]
     assert c.guest_channels({**item, "customerPhone": None}) == ["email"]
+
+
+# --- review follow-ups: retries, 400 bodies, 405 and 503 ---------------------------------------
+
+def _lost_races(env):
+    """Every conditional write of the webhook loses its race."""
+    def lose(*args, **kwargs):
+        raise c.InvalidState("changed")
+    env.monkeypatch.setattr(c, "transact", lose)
+
+
+def _assert_retry(response):
+    assert response["statusCode"] == 500 and json.loads(response["body"]) == {"error": "retry"}
+
+
+def test_a_payment_that_keeps_losing_the_race_is_redelivered(env, caplog):
+    rid, token = signed(env)
+    guest(env, "POST", "/checkout", rid, token)
+    _lost_races(env)
+    with caplog.at_level("ERROR"):
+        response = webhook(env, "checkout.session.completed", {
+            "id": "cs_cat_1", "payment_status": "paid", "payment_intent": "pi_cat",
+            "metadata": {"locationId": LOC_A, "requestId": rid}})
+    _assert_retry(response)
+    assert "failed transiently" in caplog.text
+    assert c.load(LOC_A, rid)["status"] == "signed"
+
+
+def test_an_invoice_that_keeps_losing_the_race_is_redelivered(env):
+    rid, _ = signed(env, **COMPANY)
+    item = c.load(LOC_A, rid)
+    env.m["lifecycle"].handler({"Records": [stream_record(item, old={**item, "status": "offer_sent"})]},
+                               SimpleNamespace(invoked_function_arn="arn:fn"))
+    _lost_races(env)
+    paid = {"id": "in_1", "status": "open", "metadata": {"locationId": LOC_A, "requestId": rid}}
+    _assert_retry(webhook(env, "invoice.finalized", paid))
+
+
+def test_a_failed_refund_that_keeps_losing_the_race_is_redelivered(env):
+    rid, token = signed(env)
+    guest(env, "POST", "/checkout", rid, token)
+    webhook(env, "checkout.session.completed", {"id": "cs_cat_1", "payment_status": "paid", "payment_intent": "pi_cat",
+                                                "metadata": {"locationId": LOC_A, "requestId": rid}})
+    _lost_races(env)
+    refund = {"id": "re_race", "amount": 50000, "payment_intent": "pi_cat", "status": "failed",
+              "metadata": {"locationId": LOC_A, "requestId": rid}}
+    _assert_retry(webhook(env, "refund.failed", refund))
+
+
+def _settings_put(env, body):
+    put = {"routeKey": "PUT /locations/{locationId}/catering/settings", "pathParameters": {"locationId": LOC_A},
+           "body": json.dumps(body)}
+    return env.m["settings"].handler(with_tenant_claims(put), None)
+
+
+def test_settings_400_names_the_error_and_a_code(env):
+    response = _settings_put(env, {"minPortions": 500, "maxPortions": 100})
+    body = body_of(response)
+    assert response["statusCode"] == 400
+    assert set(body) <= {"error", "code", "field"} and body["error"] and body["code"]
+
+
+def test_a_python_error_text_never_reaches_the_settings_400(env):
+    def boom(*args, **kwargs):
+        raise ValueError("invalid literal for int() with base 10: 'x'")
+    env.monkeypatch.setattr(c, "validate_settings", boom)
+    response = _settings_put(env, {"minPortions": 5})
+    assert response["statusCode"] == 400
+    assert body_of(response)["error"] == "invalid value"
+    assert "literal" not in response["body"]
+
+
+def test_a_field_error_names_its_field_in_the_400(env):
+    def bad(*args, **kwargs):
+        raise c.FieldError("minPortions must be at least 1", "minPortions")
+    env.monkeypatch.setattr(c, "validate_settings", bad)
+    assert body_of(_settings_put(env, {"minPortions": 0}))["field"] == "minPortions"
+
+
+def test_tiers_400_is_sanitised_too(env):
+    ev = {"routeKey": "POST /locations/{locationId}/catering/discount-tiers", "pathParameters": {"locationId": LOC_A},
+          "body": json.dumps({"name": "x", "fromPortions": 10, "toPortions": 5})}
+    response = env.m["discount-tiers"].handler(with_tenant_claims(ev), None)
+    body = body_of(response)
+    assert response["statusCode"] == 400 and set(body) <= {"error", "code", "field"} and body["code"]
+    env.monkeypatch.setattr(c, "validate_tier", lambda data: (_ for _ in ()).throw(ValueError("NoneType has no x")))
+    assert body_of(env.m["discount-tiers"].handler(with_tenant_claims(ev), None))["error"] == "invalid value"
+
+
+@pytest.mark.parametrize("method, suffix, allow", [
+    ("PUT", "", "GET, POST"), ("DELETE", "", "GET, POST"),
+    ("POST", "/{tierId}", "PUT, DELETE"), ("GET", "/{tierId}", "PUT, DELETE"),
+])
+def test_tiers_405_says_which_methods_work(env, method, suffix, allow):
+    path = "/locations/{locationId}/catering/discount-tiers" + suffix
+    ev = {"routeKey": f"{method} {path}", "pathParameters": {"locationId": LOC_A, "tierId": "1" * 32}}
+    response = env.m["discount-tiers"].handler(with_tenant_claims(ev), None)
+    assert response["statusCode"] == 405 and response["headers"]["Allow"] == allow
+
+
+def test_an_aws_failure_is_logged_before_the_503(env, caplog):
+    def down(*args, **kwargs):
+        raise ClientError({"Error": {"Code": "InternalServerError", "Message": "x"}}, "PutItem")
+    env.monkeypatch.setattr(c, "validate_settings", down)
+    with caplog.at_level("ERROR"):
+        response = _settings_put(env, {"minPortions": 5})
+    assert response["statusCode"] == 503 and "catering service unavailable" in caplog.text
+    ev = {"routeKey": "POST /locations/{locationId}/catering/discount-tiers", "pathParameters": {"locationId": LOC_A},
+          "body": "{}"}
+    env.monkeypatch.setattr(c, "validate_tier", down)
+    caplog.clear()
+    with caplog.at_level("ERROR"):
+        assert env.m["discount-tiers"].handler(with_tenant_claims(ev), None)["statusCode"] == 503
+    assert "catering service unavailable" in caplog.text
+
+
+
+def test_a_catering_notice_of_an_inactive_tenant_is_skipped_and_says_why(env, notify, caplog):
+    module, ses, sns = notify
+    rid = body_of(create(env))["requestId"]
+    item = c.load(LOC_A, rid)
+    env.res.Table(TENANT_TABLE).update_item(
+        Key={"PK": f"TENANT#{TENANT_A}", "SK": "PROFILE"}, UpdateExpression="SET #s = :s",
+        ExpressionAttributeNames={"#s": "status"}, ExpressionAttributeValues={":s": "suspended"})
+    shared_tenant.reset_caches()
+    with caplog.at_level("WARNING"):
+        assert module.handler({"Records": [stream_record(item, old={})]}, None) == {"batchItemFailures": []}
+    assert ses.calls == [] and sns.calls == []
+    assert '"reason": "inactive"' in caplog.text and '"kind": "' in caplog.text
+
+
+def test_a_stale_catering_notice_logs_the_same_keys_as_the_other_paths(env, notify, caplog):
+    module, ses, _ = notify
+    rid = body_of(create(env))["requestId"]
+    item = c.load(LOC_A, rid)
+    item["notice"] = {**item["notice"], "at": "2026-09-01T00:00:00Z"}
+    with caplog.at_level("WARNING"):
+        module.handler({"Records": [stream_record(item, old={})]}, None)
+    assert ses.calls == []
+    assert '"skip": "stale_notice"' in caplog.text and '"id": "' in caplog.text and '"tenantId"' in caplog.text

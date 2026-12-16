@@ -148,6 +148,25 @@ def test_both_tenants_locations_are_worked_through_in_parallel(env):
     assert get(table, a)["notice"]["type"] == "reminder" and get(table, b)["notice"]["type"] == "reminder"
 
 
+def test_a_botocore_failure_in_one_location_does_not_stop_the_others(env, monkeypatch):
+    from botocore.exceptions import EndpointConnectionError
+
+    module, table, _ = env
+    b = put(table, "b" * 32, starts=NOW + timedelta(hours=20), location=LOC_B, tenant_id=TENANT_B)
+    real = module.expire_pending
+
+    def flaky(location_id, now):
+        if location_id == LOC_A:
+            raise EndpointConnectionError(endpoint_url="https://dynamodb.invalid")
+        return real(location_id, now)
+
+    monkeypatch.setattr(module, "expire_pending", flaky)
+    # The run finishes every location, then reports the failed one.
+    with pytest.raises(RuntimeError, match="1 location"):
+        module.handler({}, _Context(250_000))
+    assert get(table, b)["notice"]["type"] == "reminder"
+
+
 def test_near_the_deadline_the_rest_waits_for_the_next_run(env):
     module, table, _ = env
     due = put(table, "a" * 32, starts=NOW + timedelta(hours=20))

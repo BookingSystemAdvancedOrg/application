@@ -11,6 +11,7 @@ from datetime import date, datetime, timedelta
 
 from botocore.exceptions import ClientError
 
+from shared import dynamo
 from shared.features import phone_agent as pa
 from shared.features.phone_agent import agent, calls, copy, language
 from shared.features.phone_agent import locations as locations_mod
@@ -431,6 +432,6 @@ def _count_sim_turn(tenant_id):
             ExpressionAttributeValues={":one": 1, ":max": pa.SIM_QUOTA_PER_MONTH, ":t": tenant_id,
                                        ":ttl": int((at + timedelta(days=pa.SIMUSE_TTL_DAYS)).timestamp())})
     except ClientError as exc:
-        if pa.conditional_failed(exc):
+        if dynamo.conditional_failed(exc):
             raise pa.PhoneAgentError(429, "quota_exceeded")
         raise

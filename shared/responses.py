@@ -1,8 +1,7 @@
 """Helpers for building API Gateway (HTTP API v2) Lambda proxy responses.
 
-Not used by the three functions that aren't behind API Gateway
-(notification, no-show-check, stripe-webhook) - see each of their
-docstrings for what they should return/do instead.
+Only for routes behind API Gateway; the event-driven functions
+(webhooks, jobs, notification) answer in their own shape.
 """
 
 import json

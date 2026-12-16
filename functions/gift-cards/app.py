@@ -7,13 +7,13 @@ TRIGGER:
     POST /public/locations/{locationId}/gift-cards/balance         E3 any miss 404
 
     API Gateway -- Auth: JWT (tenant pool), feature `giftCards`
-    GET  /tenant/gift-cards/settings                               E4 owner
+    GET  /tenant/gift-cards/settings                               E4 owner or Presentkort staff
     PUT  /tenant/gift-cards/settings                               E5 owner
-    GET  /tenant/gift-cards?status=&cursor=&q=                      E6 owner
-    GET  /tenant/gift-cards/{cardId}                               E7 owner
-    POST /tenant/gift-cards/{cardId}/adjust                        E8 owner: extend validity
+    GET  /tenant/gift-cards?status=&cursor=&q=                      E6 owner or Presentkort staff
+    GET  /tenant/gift-cards/{cardId}                               E7 owner or Presentkort staff
+    POST /tenant/gift-cards/{cardId}/adjust                        E8 owner or Presentkort staff: extend validity
     POST /tenant/gift-cards/{cardId}/refund                        E9 owner: Stripe refund of the unused part
-    POST /tenant/gift-cards/{cardId}/resend                        E10 owner: a NEW code by email (old one stops)
+    POST /tenant/gift-cards/{cardId}/resend                        E10 owner or Presentkort staff: new code by email
     (E11-E13, the staff lookup and the Kassa redemptions, were removed with Kassa on 2026-11-14.)
 
     Booqy Console dev twin seeder (dev only, prod answers 400): {"booqyConsole": ...}
@@ -29,6 +29,7 @@ PURPOSE:
     account, redeemed online (order checkout). Balance
     changes are append-only TX rows written in one transaction with the
     card (txId idempotency). Codes exist only as HMAC + last4.
+    A resend issues a NEW code and the old one stops.
     Accounting: multi-purpose voucher, NEEDS ACCOUNTANT REVIEW.
 
 ENV_VARS:
@@ -112,7 +113,7 @@ def _send_code(card, code, location, *, kind, to):
     text = (f"{who}\n\nHär är ditt presentkort till {name}.\n\nKod: {gc.display_code(code)}\n"
             f"Värde: {_kr(card['balanceOre'])}\nGäller till och med {_date(card['expiresAt'])}.\n\n"
             + (f"Meddelande: {card['message']}\n\n" if card.get("message") else "")
-            + "Visa koden i restaurangen eller ange den när du beställer på hemsidan. "
+            + "Ange koden när du beställer på hemsidan. "
               "Spara mejlet: den som har koden kan använda presentkortet.\n")
     notice = {"version": 1, "kind": kind, "tenantId": card["tenantId"], "locationId": card.get("soldAtLocationId"),
               "channel": "email", "to": to, "subject": f"Presentkort till {name}", "text": text,
@@ -130,7 +131,7 @@ def _send_code(card, code, location, *, kind, to):
                                UpdateExpression="SET codeSentAt = :at", ConditionExpression="attribute_exists(PK)",
                                ExpressionAttributeValues={":at": gc.iso(gc.now())})
     except ClientError as exc:
-        if not gc.conditional_failed(exc):
+        if not dynamo.conditional_failed(exc):
             raise
 
 
@@ -164,7 +165,7 @@ def _rotate_code(tenant_id, card):
 def _public_settings(ctx):
     settings = gc.get_settings(ctx.tenant_id)
     if not settings.get("enabled"):
-        raise gc.GiftCardError(404, "not found")
+        raise gc.GiftCardError(404, "not_found")
     return settings
 
 
@@ -182,7 +183,7 @@ def checkout(event):
     settings = _public_settings(ctx)
     purchase_id = body.get("purchaseId")
     if not gc.valid_id(purchase_id):
-        raise gc.GiftCardError(400, "purchaseId is invalid", "purchaseId")
+        raise gc.GiftCardError(400, "purchase_id_invalid", "purchaseId")
     amount = body.get("amountSek")
     if isinstance(amount, bool) or not isinstance(amount, int) or not (
             amount in [int(a) for a in settings["amountsSek"]]
@@ -197,7 +198,7 @@ def checkout(event):
         raise gc.GiftCardError(400, "message_too_long", "message")
     recipient_name = body.get("recipientName")
     if recipient_name is not None and (not isinstance(recipient_name, str) or len(recipient_name) > 80):
-        raise gc.GiftCardError(400, "recipientName must be at most 80 characters", "recipientName")
+        raise gc.GiftCardError(400, "recipient_name_too_long", "recipientName")
     _guard(event, "giftcard-ip", CHECKOUT_IP_LIMIT)
     try:
         bot_check.verify(event, "giftcard")
@@ -241,7 +242,7 @@ def checkout(event):
         try:
             gc.table().put_item(Item=item, ConditionExpression="attribute_not_exists(PK)")
         except ClientError as exc:
-            if not gc.conditional_failed(exc):
+            if not dynamo.conditional_failed(exc):
                 raise
     out = {"clientSecret": intent["client_secret"], "amountSek": amount, "expiresAt": gc.iso(expires),
            "stripeAccount": account}
@@ -262,7 +263,7 @@ def balance(event):
         raise gc.GiftCardError(400, bot_check.FAILED)
     card = gc.find_card_by_code(ctx.tenant_id, body.get("code"))
     if not card:
-        raise gc.GiftCardError(404, "not found")
+        raise gc.GiftCardError(404, "not_found")
     return http.respond(200, {"balanceSek": int(card["balanceOre"]) // 100, "balanceOre": int(card["balanceOre"]),
                               "expiresAt": card["expiresAt"], "status": gc.shown_status(card)})
 
@@ -300,7 +301,7 @@ def put_settings(event, ctx):
     try:
         gc.table().put_item(Item=item, **condition)
     except ClientError as exc:
-        if not gc.conditional_failed(exc):
+        if not dynamo.conditional_failed(exc):
             raise
         raise gc.GiftCardError(409, "changed_retry")
     return http.respond(200, gc.settings_view(item))
@@ -311,10 +312,10 @@ def list_cards(event, ctx):
     params = http.query(event)
     unknown = set(params) - {"status", "cursor", "q"}
     if unknown:
-        raise gc.GiftCardError(400, f"unsupported query parameters: {', '.join(sorted(unknown))}")
+        raise gc.GiftCardError(400, "unsupported_query")
     status = params.get("status")
     if status and status not in gc.STATUSES:
-        raise gc.GiftCardError(400, "bad status", "status")
+        raise gc.GiftCardError(400, "invalid_status", "status")
     cards = sorted(gc.all_cards(ctx.tenant_id), key=lambda c: c.get("purchasedAt") or "", reverse=True)
     liability = sum(int(c["balanceOre"]) for c in cards if gc.shown_status(c) == "active")
     if status:
@@ -336,10 +337,10 @@ def _card_or_404(ctx, event):
     try:
         card_id = http.path_id(event, "cardId")
     except ValueError:
-        raise gc.GiftCardError(404, "not found")
+        raise gc.GiftCardError(404, "not_found")
     card = gc.get_card(ctx.tenant_id, card_id)
     if not card:
-        raise gc.GiftCardError(404, "not found")
+        raise gc.GiftCardError(404, "not_found")
     return card
 
 
@@ -353,14 +354,14 @@ def get_card(event, ctx):
 def _tx_id(body):
     tx_id = body.get("txId")
     if not gc.valid_id(tx_id):
-        raise gc.GiftCardError(400, "txId is invalid", "txId")
+        raise gc.GiftCardError(400, "tx_id_invalid", "txId")
     return tx_id
 
 
 def _reason(body):
     reason = body.get("reason")
     if not isinstance(reason, str) or not reason.strip() or len(reason) > 200:
-        raise gc.GiftCardError(400, "reason is required", "reason")
+        raise gc.GiftCardError(400, "reason_required", "reason")
     return reason.strip()
 
 
@@ -373,7 +374,7 @@ def adjust(event, ctx):
         return http.respond(200, gc.card_detail(card))
     new_expiry = gc.parse_iso(body.get("expiresAt"))
     if not new_expiry or gc.iso(new_expiry) <= card["expiresAt"]:
-        raise gc.GiftCardError(400, "expiresAt must be later than the current expiry", "expiresAt")
+        raise gc.GiftCardError(400, "expiry_not_later", "expiresAt")
     if card["status"] != "active":
         raise gc.GiftCardError(409, "card_void" if card["status"] == "void" else "card_expired")
     at = gc.now()
@@ -442,9 +443,14 @@ def _stripe_refund(tenant_id, card, tx):
         logger.warning(json.dumps({"event": "giftcard.refund", "stripe": "failed", "cardId": card["cardId"],
                                    "txId": tx["txId"]}))
         raise gc.GiftCardError(502, "stripe_unavailable")
+    refund_id = (result or {}).get("id")
+    if not refund_id:
+        logger.error(json.dumps({"event": "giftcard.refund", "stripe": "no_refund_id", "cardId": card["cardId"],
+                                 "txId": tx["txId"]}))
+        refund_id = "missing"     # still the done marker: a retry must never refund twice
     gc.table().update_item(Key=gc.tx_key(tenant_id, card["cardId"], tx["txId"]),
                            UpdateExpression="SET stripeRefundId = :r", ConditionExpression="attribute_exists(PK)",
-                           ExpressionAttributeValues={":r": (result or {}).get("id") or "unknown"})
+                           ExpressionAttributeValues={":r": refund_id})
 
 
 def resend(event, ctx):
@@ -455,10 +461,10 @@ def resend(event, ctx):
     card = _card_or_404(ctx, event)
     to = body.get("to")
     if to not in ("buyer", "recipient"):
-        raise gc.GiftCardError(400, "to must be buyer or recipient", "to")
+        raise gc.GiftCardError(400, "invalid_recipient", "to")
     address = card.get("buyerEmail") if to == "buyer" else card.get("recipientEmail")
     if not address:
-        raise gc.GiftCardError(400, "no email for that target", "to")
+        raise gc.GiftCardError(400, "no_email_for_target", "to")
     if gc.shown_status(card) != "active":
         raise gc.GiftCardError(409, "card_expired" if gc.shown_status(card) == "expired" else "card_void")
     card, code = _rotate_code(ctx.tenant_id, card)
@@ -591,7 +597,7 @@ def stripe_event(event):
                                    ConditionExpression="#s = :p", ExpressionAttributeNames={"#s": "status"},
                                    ExpressionAttributeValues={":f": "failed", ":p": "pending"})
         except ClientError as exc:
-            if not gc.conditional_failed(exc):
+            if not dynamo.conditional_failed(exc):
                 raise
         return "failed"
     if kind in ("charge.refunded", "charge.dispute.closed"):
@@ -685,8 +691,14 @@ def accounting_hook(event):
         event.get("last")
     out = []
     for day in gc.days_between(first, last):
-        rows = gc.table().query(IndexName=gc.GSI1, KeyConditionExpression=Key("GSI1PK").eq(
-            f"TENANT#{tenant_id}#LOC#{location_id}#{day}")).get("Items") or []
+        rows, start = [], None
+        while True:
+            page = gc.table().query(IndexName=gc.GSI1, KeyConditionExpression=Key("GSI1PK").eq(
+                f"TENANT#{tenant_id}#LOC#{location_id}#{day}"), **({"ExclusiveStartKey": start} if start else {}))
+            rows += page.get("Items") or []
+            start = page.get("LastEvaluatedKey")
+            if not start:
+                break
         sold = online = expired = refunded = order_refund = 0
         by_order = {}
         for tx in rows:
@@ -728,11 +740,11 @@ def accounting_hook(event):
 
 
 def _cards_for(tenant_id, event):
-    hashes = {gc.email_hash(tenant_id, event[k]) for k in ("email",) if isinstance(event.get(k), str) and event[k]}
-    if not hashes:
+    email = event.get("email")
+    if not isinstance(email, str) or not email:
         return []
-    return [c for c in gc.all_cards(tenant_id) if c.get("buyerEmailHash") in hashes
-            or c.get("recipientEmailHash") in hashes]
+    email_hash = gc.email_hash(tenant_id, email)
+    return [c for c in gc.all_cards(tenant_id) if email_hash in (c.get("buyerEmailHash"), c.get("recipientEmailHash"))]
 
 
 CONTACT_FIELDS = ("buyerEmail", "recipientName", "recipientEmail", "message")
@@ -747,7 +759,7 @@ def _strip_contact(card):
                                UpdateExpression="REMOVE " + ", ".join(CONTACT_FIELDS),
                                ConditionExpression="attribute_exists(PK)")
     except ClientError as exc:
-        if not gc.conditional_failed(exc):
+        if not dynamo.conditional_failed(exc):
             raise
 
 
@@ -920,17 +932,11 @@ def handler(event, context=None):
     method, path = http.route(event)
     route = f"{method} {path}"
     if route not in ROUTES:
-        return _err(404, "not found")
+        return _err(404, "not_found")
     try:
         if path.startswith("/public/"):
             return ROUTES[route](event)
-        location_id = None
-        if path.startswith("/locations/"):
-            try:
-                location_id = http.path_id(event, "locationId")
-            except ValueError:
-                return _err(404, "not found")
-        ctx = tenant.for_jwt(event, location_id=location_id, feature=gc.FEATURE_KEY, area="presentkort")
+        ctx = tenant.for_jwt(event, feature=gc.FEATURE_KEY, area="presentkort")
         return ROUTES[route](event, ctx)
     except tenant.TenantError as exc:
         return exc.response()

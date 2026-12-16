@@ -48,7 +48,7 @@ from zoneinfo import ZoneInfo
 import boto3
 from botocore.exceptions import BotoCoreError, ClientError
 
-from shared import availability, booking_rules, events, guarantee, http, manage_link, request_guard, site, tenant
+from shared import availability, booking_rules, dynamo, events, guarantee, http, manage_link, request_guard, site, tenant
 from shared import bot_check, console_invoke, table_names
 from shared import reservations as r
 from shared.features import waitlist as wl
@@ -118,7 +118,7 @@ def _notify(ctx_tenant, entry, location, kind):
             ExpressionAttributeValues={":n": {"kind": kind, "at": wl.iso(at)}, ":v": entry["version"]},
             ReturnValues="ALL_NEW")["Attributes"]
     except ClientError as exc:
-        if wl.conditional_failed(exc):
+        if dynamo.conditional_failed(exc):
             return entry  # changed meanwhile: the newer state sends its own notice
         raise
     link = _site_link(entry["tenantId"], ctx_tenant, wl.token_for(entry["locationId"], entry["date"],
@@ -458,7 +458,7 @@ def _join(ctx, location_id, *, entry_id, name, party, phone, email, note, source
     try:
         wl.table().put_item(Item=item, ConditionExpression="attribute_not_exists(PK)")
     except ClientError as exc:
-        if not wl.conditional_failed(exc):
+        if not dynamo.conditional_failed(exc):
             raise
         return wl.get_entry(ctx.tenant_id, location_id, day, entry_id), False
     _publish("Waitlist.Joined", item, source=source, partySize=party)
@@ -603,12 +603,11 @@ def put_settings(event, ctx):
     try:
         wl.table().put_item(Item=item, **condition)
     except ClientError as exc:
-        if not wl.conditional_failed(exc):
+        if not dynamo.conditional_failed(exc):
             raise
         raise wl.WaitlistError(409, "changed_retry")
     # /site-config reads this mirror (CONTRACTS.md 4 and 7): one attribute only, ReturnValues
     # left at the default NONE (the IAM policy allows nothing else).
-    from shared import dynamo
     try:
         dynamo.table(os.environ["LOCATION_TABLE_NAME"]).update_item(
             Key=ctx.location_key, UpdateExpression="SET waitlist = :w", ConditionExpression="attribute_exists(PK)",
@@ -629,7 +628,7 @@ def _undo_settings(previous, saved):
         else:
             wl.table().put_item(Item=previous, **guard)
     except ClientError as exc:
-        if not wl.conditional_failed(exc):
+        if not dynamo.conditional_failed(exc):
             raise
 
 
@@ -855,7 +854,10 @@ def handler(event, context=None):
         return _err(exc.status, exc.code, exc.field)
     except bot_check.Unavailable:
         return _err(503, "service_unavailable")
-    except (availability.AvailabilityConflict, availability.AvailabilityServiceFailure) as exc:
+    except availability.AvailabilityConflict as exc:
+        logger.warning(json.dumps({"route": route, "availability": "AvailabilityConflict", "detail": str(exc)}))
+        return _err(409, "availability_changed")
+    except availability.AvailabilityServiceFailure as exc:
         logger.error(json.dumps({"route": route, "availability": type(exc).__name__}))
         return _err(503, "service_unavailable")
     except r.NotFound:

@@ -147,7 +147,7 @@ def _reverse_gift_card(item, now):
             ConditionExpression="attribute_exists(giftCard) AND attribute_not_exists(giftCard.reversedAt)",
             ExpressionAttributeValues={":now": o.iso(now), ":ore": int(answer.get("reversedOre") or 0)})
     except ClientError as exc:
-        if exc.response.get("Error", {}).get("Code") != "ConditionalCheckFailedException":
+        if not dynamo.conditional_failed(exc):
             raise
 
 

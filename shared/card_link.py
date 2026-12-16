@@ -135,7 +135,9 @@ def _link_base(ctx):
     default = short_link.base()
     try:
         host = site.canonical_host(ctx.tenant_id, ctx.tenant)
-    except Exception:  # noqa: BLE001 - the shared base still works
+    except Exception as exc:  # noqa: BLE001 - the shared base still works
+        logger.warning(json.dumps({"event": "card_link_host_failed", "tenantId": ctx.tenant_id,
+                                   "type": type(exc).__name__}))
         host = None
     own = f"https://{host}/api/k" if host else None
     return own if own and short_link.PLAIN_URL.fullmatch(own) else default
@@ -144,7 +146,9 @@ def _link_base(ctx):
 def _home(ctx):
     try:
         base, slug = site.base(ctx.tenant_id, ctx.tenant)
-    except Exception:  # noqa: BLE001
+    except Exception as exc:  # noqa: BLE001 - FALLBACK_URL still works
+        logger.warning(json.dumps({"event": "card_link_home_failed", "tenantId": ctx.tenant_id,
+                                   "type": type(exc).__name__}))
         base, slug = None, None
     return site.page(base, slug, "/") if base else FALLBACK_URL
 

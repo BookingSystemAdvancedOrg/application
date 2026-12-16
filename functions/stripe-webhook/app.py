@@ -68,6 +68,7 @@ import time
 import boto3
 from botocore.exceptions import BotoCoreError, ClientError
 
+from shared import dynamo
 from shared import card_link, feature_hooks, guarantee, refunds, tenant
 from shared import reservations as r
 from shared import stripe_client as stripe
@@ -76,8 +77,8 @@ logger = logging.getLogger()
 logger.setLevel(logging.INFO)
 
 _SECRET_CACHE_SECONDS = 300
-_GIFT_CARD_TYPES = ("payment_intent.succeeded", "payment_intent.payment_failed", "charge.refunded",
-                    "charge.dispute.closed")
+_FEATURE_EVENT_TYPES = ("payment_intent.succeeded", "payment_intent.payment_failed", "charge.refunded",
+                        "charge.dispute.closed")
 # metadata.kind -> the stripe.event target that owns those payments (CONTRACTS.md 9.2)
 _FEATURE_KINDS = {"giftcard": "gift-cards", "ticket": "events-tickets"}
 _secret = {"value": None, "at": 0.0}
@@ -168,7 +169,7 @@ def _payment_settled(obj, account, now, succeeded):
     try:
         guarantee.record_outcome(item, kind, status, obj.get("id"), error, now, "stripe")
     except ClientError as exc:
-        if exc.response.get("Error", {}).get("Code") == "ConditionalCheckFailedException":
+        if dynamo.conditional_failed(exc):
             return "superseded"
         raise
     return "recorded"
@@ -243,7 +244,7 @@ def handler(event, context):
             obj = _with_intent_metadata(obj, account)
         if not account:
             result = "ignored:no_account"
-        elif kind in _GIFT_CARD_TYPES and (obj.get("metadata") or {}).get("kind") in _FEATURE_KINDS:
+        elif kind in _FEATURE_EVENT_TYPES and (obj.get("metadata") or {}).get("kind") in _FEATURE_KINDS:
             result = _feature_payment(_FEATURE_KINDS[obj["metadata"]["kind"]], kind, account, obj)
         elif kind == "setup_intent.succeeded":
             result = _setup_succeeded(obj, account, now)

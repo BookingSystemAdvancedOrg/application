@@ -21,7 +21,6 @@ from decimal import Decimal
 from typing import Optional
 
 from boto3.dynamodb.conditions import Key
-from botocore.exceptions import ClientError
 
 from shared import dynamo
 
@@ -74,10 +73,6 @@ def parse_iso(value) -> Optional[datetime]:
         return datetime.fromisoformat(value.replace("Z", "+00:00")).astimezone(timezone.utc)
     except ValueError:
         return None
-
-
-def conditional_failed(exc: ClientError) -> bool:
-    return exc.response.get("Error", {}).get("Code") == "ConditionalCheckFailedException"
 
 
 def plain(value):

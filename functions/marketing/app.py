@@ -251,7 +251,7 @@ def _templates(ctx, method, rest, event):
                                            ":b": data["blocks"], ":t": data["theme"], ":u": m.now_iso()},
                 ReturnValues="ALL_NEW")
         except ClientError as exc:
-            if exc.response.get("Error", {}).get("Code") == "ConditionalCheckFailedException":
+            if dynamo.conditional_failed(exc):
                 return http.error(404, "not found")
             raise
         return _ok(200, _tpl_view(out["Attributes"]))
@@ -483,7 +483,7 @@ def _campaign_action(ctx, campaign, action, event):
                                            ":links": links, ":n": audience_size, ":by": ctx.sub,
                                            ":now": m.now_iso()})
         except ClientError as exc:
-            if exc.response.get("Error", {}).get("Code") == "ConditionalCheckFailedException":
+            if dynamo.conditional_failed(exc):
                 return http.error(409, "campaign_not_draft")
             raise
         table.put_item(Item={"PK": "SCHEDULE", "SK": f"{scheduled}#{ctx.tenant_id}#{campaign['campaignId']}",
@@ -511,7 +511,7 @@ def _campaign_action(ctx, campaign, action, event):
                 ExpressionAttributeNames={"#st": "status"},
                 ExpressionAttributeValues={":paused": "paused_limit", ":scheduled": "scheduled", ":at": scheduled})
         except ClientError as exc:
-            if exc.response.get("Error", {}).get("Code") == "ConditionalCheckFailedException":
+            if dynamo.conditional_failed(exc):
                 return http.error(409, "campaign_not_paused")
             raise
         table.put_item(Item={"PK": "SCHEDULE", "SK": f"{scheduled}#{ctx.tenant_id}#{campaign['campaignId']}",
@@ -527,7 +527,7 @@ def _campaign_action(ctx, campaign, action, event):
                                            ":paused": "paused_limit", ":cancelled": "cancelled",
                                            ":now": m.now_iso()})
         except ClientError as exc:
-            if exc.response.get("Error", {}).get("Code") == "ConditionalCheckFailedException":
+            if dynamo.conditional_failed(exc):
                 return http.error(409, "campaign_not_cancellable")
             raise
         return _ok(200, {"status": "cancelled"})
@@ -573,18 +573,30 @@ def _campaigns(ctx, method, rest, event):
         if campaign.get("status") not in _EDITABLE:
             return http.error(409, "campaign_not_draft")
         data = _validate_campaign(ctx, http.body(event, allowed=_CAMPAIGN_FIELDS))
-        out = table.update_item(
-            Key=key, ConditionExpression="#st = :draft",
-            UpdateExpression="SET #n = :n, templateId = :t, subject = :s, audience = :a, updatedAt = :u",
-            ExpressionAttributeNames={"#n": "name", "#st": "status"},
-            ExpressionAttributeValues={":n": data["name"], ":t": data["templateId"], ":s": data["subject"],
-                                       ":a": data["audience"], ":u": m.now_iso(), ":draft": "draft"},
-            ReturnValues="ALL_NEW")
+        try:
+            out = table.update_item(
+                Key=key, ConditionExpression="#st = :draft",
+                UpdateExpression="SET #n = :n, templateId = :t, subject = :s, audience = :a, updatedAt = :u",
+                ExpressionAttributeNames={"#n": "name", "#st": "status"},
+                ExpressionAttributeValues={":n": data["name"], ":t": data["templateId"], ":s": data["subject"],
+                                           ":a": data["audience"], ":u": m.now_iso(), ":draft": "draft"},
+                ReturnValues="ALL_NEW")
+        except ClientError as exc:
+            if exc.response.get("Error", {}).get("Code") != "ConditionalCheckFailedException":
+                raise
+            return http.error(409, "campaign_not_draft")  # a send started in between
         return _ok(200, _cmp_view(out["Attributes"]))
     if method == "DELETE":
         if campaign.get("status") not in _EDITABLE:
             return http.error(409, "campaign_not_draft")
-        table.delete_item(Key=key)
+        try:
+            table.delete_item(Key=key, ConditionExpression="#st = :draft",
+                              ExpressionAttributeNames={"#st": "status"},
+                              ExpressionAttributeValues={":draft": "draft"})
+        except ClientError as exc:
+            if exc.response.get("Error", {}).get("Code") != "ConditionalCheckFailedException":
+                raise
+            return http.error(409, "campaign_not_draft")
         return http.respond(204, {})
     return http.error(405, "method not allowed")
 

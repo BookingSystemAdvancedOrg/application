@@ -92,7 +92,7 @@ def _track(event):
                                  ConditionExpression="attribute_exists(PK)",
                                  ExpressionAttributeNames={"#v": "views"}, ExpressionAttributeValues={":one": 1})
         except ClientError as exc:
-            if exc.response.get("Error", {}).get("Code") != "ConditionalCheckFailedException":
+            if not dynamo.conditional_failed(exc):
                 raise
         return http.respond(204, {})
     if kind not in ("visit", "page"):
@@ -132,7 +132,7 @@ def _campaign_allowed(tenant_id, day, key):
                                        ":ttl": int(time.time()) + 3 * 86400})
         return True
     except ClientError as exc:
-        if exc.response.get("Error", {}).get("Code") == "ConditionalCheckFailedException":
+        if dynamo.conditional_failed(exc):
             return False
         raise
 
@@ -246,7 +246,7 @@ def _new_code(table, ctx, item, sid, owner, expires):
                            ConditionExpression="attribute_not_exists(PK)")
             return code
         except ClientError as exc:
-            if exc.response.get("Error", {}).get("Code") != "ConditionalCheckFailedException":
+            if not dynamo.conditional_failed(exc):
                 raise
     raise ClientError({"Error": {"Code": "CodeCollision", "Message": "no free code"}}, "PutItem")
 
@@ -274,7 +274,7 @@ def _pending_subscriber(table, ctx, sid, email, name, location_id):
                                        ":loc": {location_id}})
         return "pending"
     except ClientError as exc:
-        if exc.response.get("Error", {}).get("Code") != "ConditionalCheckFailedException":
+        if not dynamo.conditional_failed(exc):
             raise
     return (table.get_item(Key=m.sub_key(ctx.tenant_id, sid)).get("Item") or {}).get("status")
 
@@ -329,7 +329,7 @@ def _signup(event):
         table.put_item(Item={**offer.email_key(ctx.tenant_id, owner), "code": code, "createdAt": m.now_iso()},
                        ConditionExpression="attribute_not_exists(PK)")
     except ClientError as exc:
-        if exc.response.get("Error", {}).get("Code") != "ConditionalCheckFailedException":
+        if not dynamo.conditional_failed(exc):
             raise
         table.delete_item(Key=offer.code_key(ctx.tenant_id, code))  # a parallel sign-up won
         return sent
@@ -354,20 +354,19 @@ def _confirm(token, method):
     if not row or row.get("status") in ("bounced", "complained"):
         return _invalid_link()
     if row.get("status") == "subscribed":
-        return _html(200, "Bekräftad", f"<h1 style='font-size:20px;margin:0 0 8px'>Du är redan med</h1>"
-                                        f"<p style='margin:0'>Du får erbjudanden från {restaurant}.</p>")
+        return _html(200, "Bekräftad", f"<h1>Du är redan med</h1>"
+                                        f"<p>Du får erbjudanden från {restaurant}.</p>")
     if method == "GET":
         return _html(200, "Bekräfta prenumerationen",
-                     f"<h1 style='font-size:20px;margin:0 0 8px'>Vill du få erbjudanden från {restaurant}?</h1>"
-                     "<p style='margin:0 0 20px'>Nyheter och erbjudanden via e-post. Avsluta när du vill.</p>"
-                     "<form method='post'><button type='submit' style='background:#1a1a1a;color:#fdfaf6;border:0;"
-                     "border-radius:6px;padding:12px 20px;font-size:15px;font-weight:600'>"
+                     f"<h1>Vill du få erbjudanden från {restaurant}?</h1>"
+                     "<p class='mb'>Nyheter och erbjudanden via e-post. Avsluta när du vill.</p>"
+                     "<form method='post'><button type='submit' class='btn'>"
                      "Ja, bekräfta</button></form>")
     if m.confirm_subscriber(table, tenant_id, sid, via="email_link") and row.get("email"):
-        _log_consent("grant", tenant_id, row["email"], restaurant=row.get("restaurantName"),
-                     location_id=next(iter(row.get("locations") or []), None))
-    return _html(200, "Bekräftad", f"<h1 style='font-size:20px;margin:0 0 8px'>Tack, nu är du med!</h1>"
-                                    f"<p style='margin:0'>Du får erbjudanden från {restaurant}. "
+        _log_consent_grant(tenant_id, row["email"], restaurant=row.get("restaurantName"),
+                           location_id=next(iter(row.get("locations") or []), None))
+    return _html(200, "Bekräftad", f"<h1>Tack, nu är du med!</h1>"
+                                    f"<p>Du får erbjudanden från {restaurant}. "
                                     "Varje mejl har en länk för att avsluta.</p>")
 
 
@@ -392,7 +391,9 @@ def _check_code(event):
 
 _PAGE = """<!doctype html><html lang="sv"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1"><title>{title}</title>
-<meta name="robots" content="noindex"><style>*,*::before,*::after{{cursor:default!important}}</style></head>
+<meta name="robots" content="noindex"><style>*,*::before,*::after{{cursor:default!important}}
+h1{{font-size:20px;margin:0 0 8px}}p{{margin:0}}p.mb{{margin:0 0 20px}}
+.btn{{background:#1a1a1a;color:#fdfaf6;border:0;border-radius:6px;padding:12px 20px;font-size:15px;font-weight:600}}</style></head>
 <body style="margin:0;background:#f4f2ee;font-family:-apple-system,Segoe UI,Helvetica,Arial,sans-serif;color:#1a1a1a">
 <main style="max-width:460px;margin:12vh auto;padding:32px 28px;background:#fdfaf6;border-radius:10px;line-height:1.5">
 {body}</main></body></html>"""
@@ -408,8 +409,8 @@ def _html(status, title, body):
 
 def _invalid_link():
     return _html(404, "Länken fungerar inte",
-                 "<h1 style='font-size:20px;margin:0 0 8px'>Länken fungerar inte</h1>"
-                 "<p style='margin:0'>Länken är ogiltig eller för gammal.</p>")
+                 "<h1>Länken fungerar inte</h1>"
+                 "<p>Länken är ogiltig eller för gammal.</p>")
 
 
 def _click(token):
@@ -433,10 +434,16 @@ def _click(token):
             ExpressionAttributeValues={":now": m.now_iso()})
         m.bump_campaign(table, tenant_id, campaign_id, clicked=1)
     except ClientError as exc:
-        if exc.response.get("Error", {}).get("Code") != "ConditionalCheckFailedException":
+        if not dynamo.conditional_failed(exc):
             raise
     return {"statusCode": 302, "headers": {"Location": links[index], "Cache-Control": "no-store",
                                            "Referrer-Policy": "no-referrer"}, "body": ""}
+
+
+def _withdraw_failed():
+    return _html(503, "Försök igen",
+                 "<h1>Något gick fel</h1><p>Vi kunde inte avsluta prenumerationen just nu. "
+                 "Tryck på länken i mejlet igen om en stund.</p>")
 
 
 def _unsubscribe(event, token, method):
@@ -452,16 +459,25 @@ def _unsubscribe(event, token, method):
     if method == "GET":
         if not row or row.get("status") != "subscribed":
             return _html(200, "Avregistrerad",
-                         f"<h1 style='font-size:20px;margin:0 0 8px'>Du får inga fler utskick</h1>"
-                         f"<p style='margin:0'>Du är inte längre med på utskicken från {restaurant}.</p>")
+                         f"<h1>Du får inga fler utskick</h1>"
+                         f"<p>Du är inte längre med på utskicken från {restaurant}.</p>")
         return _html(200, "Avsluta prenumerationen",
-                     f"<h1 style='font-size:20px;margin:0 0 8px'>Avsluta prenumerationen?</h1>"
-                     f"<p style='margin:0 0 20px'>Du slutar få erbjudanden och nyheter från {restaurant} via e-post. "
+                     f"<h1>Avsluta prenumerationen?</h1>"
+                     f"<p class='mb'>Du slutar få erbjudanden och nyheter från {restaurant} via e-post. "
                      "Bokningsbekräftelser påverkas inte.</p>"
-                     "<form method='post'><button type='submit' style='background:#1a1a1a;color:#fdfaf6;border:0;"
-                     "border-radius:6px;padding:12px 20px;font-size:15px;font-weight:600'>"
+                     "<form method='post'><button type='submit' class='btn'>"
                      "Avsluta prenumerationen</button></form>")
     if row and row.get("status") == "subscribed":
+        # The withdrawal goes first and may fail the request (the guest retries):
+        # a row marked unsubscribed while the consent log still says granted would
+        # keep review-request mail flowing. A double submit passes this read twice;
+        # a second withdrawal only adds a record.
+        if row.get("email"):
+            try:
+                _withdraw_consent(tenant_id, row["email"], source="unsubscribe_link")
+            except (BotoCoreError, ClientError):
+                logger.exception("unsubscribe withdrawal failed")
+                return _withdraw_failed()
         try:
             table.update_item(
                 Key=m.sub_key(tenant_id, sid),
@@ -472,34 +488,40 @@ def _unsubscribe(event, token, method):
                                            ":via": "email_link"})
             m.bump_campaign(table, tenant_id, campaign_id, unsubscribed=1)
             logger.info(json.dumps({"marketing": "unsubscribed", "tenantId": tenant_id}))
-            if row.get("email"):
-                _log_consent("withdraw", tenant_id, row["email"], source="unsubscribe_link")
         except ClientError as exc:
-            if exc.response.get("Error", {}).get("Code") != "ConditionalCheckFailedException":
+            if not dynamo.conditional_failed(exc):
                 raise
     return _html(200, "Avregistrerad",
-                 f"<h1 style='font-size:20px;margin:0 0 8px'>Klart, du är avregistrerad</h1>"
-                 f"<p style='margin:0'>Du får inga fler utskick från {restaurant}.</p>")
+                 f"<h1>Klart, du är avregistrerad</h1>"
+                 f"<p>Du får inga fler utskick från {restaurant}.</p>")
 
 
 # --- consent log (shared/consent.py) ----------------------------------------------------
 
-def _log_consent(action, tenant_id, email, *, restaurant=None, location_id=None, source=None):
-    """A grant (welcome offer confirmed) or a withdrawal (unsubscribe link)
-    in the consent log. Never fails the page: the subscriber row is already
-    updated and the failure is logged without the address."""
+def _log_consent_grant(tenant_id, email, *, restaurant=None, location_id=None):
+    """The welcome offer confirmed, in the consent log. Best effort: the
+    subscriber row is already confirmed and the failure is logged without the
+    address."""
     name = consent.table_name()
     if not name:
         return
     try:
-        table = dynamo.table(name)
-        if action == "grant":
-            consent.grant(table, tenant_id=tenant_id, restaurant=restaurant, version=CONSENT_VERSION,
-                          channels=[consent.EMAIL], email=email, location_id=location_id, source="welcome_offer")
-        else:
-            consent.withdraw(table, tenant_id=tenant_id, channel=consent.EMAIL, identifier=email, source=source)
-    except Exception:  # noqa: BLE001
-        logger.exception("consent log write failed (%s)", action)
+        consent.grant(dynamo.table(name), tenant_id=tenant_id, restaurant=restaurant, version=CONSENT_VERSION,
+                      channels=[consent.EMAIL], email=email, location_id=location_id, source="welcome_offer")
+    except (BotoCoreError, ClientError, ValueError):
+        # ValueError: a consent version or source that is no longer valid; logged as an
+        # error so the alarm fires, the row is already confirmed.
+        logger.exception("consent log grant failed")
+
+
+def _withdraw_consent(tenant_id, email, *, source):
+    """A withdrawal in the consent log. Errors propagate: a lost withdrawal is a
+    GDPR failure, the handler answers 503 and the guest can press the link again."""
+    name = consent.table_name()
+    if not name:
+        return
+    consent.withdraw(dynamo.table(name), tenant_id=tenant_id, channel=consent.EMAIL, identifier=email,
+                     source=source)
 
 
 _CHANNEL_NAMES = {consent.EMAIL: "e-post", consent.SMS: "sms"}
@@ -521,31 +543,36 @@ def _withdraw_page(token, method):
     granted = [c for c, s in subjects.items() if consent.state(table, tenant_id, c, subject_id=s) == "granted"]
     if not granted:
         return _html(200, "Inga utskick",
-                     "<h1 style='font-size:20px;margin:0 0 8px'>Du får inga erbjudanden</h1>"
-                     f"<p style='margin:0'>Du har inget samtycke till erbjudanden från {restaurant}. "
+                     "<h1>Du får inga erbjudanden</h1>"
+                     f"<p>Du har inget samtycke till erbjudanden från {restaurant}. "
                      "Bekräftelser och kvitton på bokningar och beställningar skickas som vanligt.</p>")
     channels = " och ".join(_CHANNEL_NAMES[c] for c in granted)
     if method == "GET":
         return _html(200, "Återkalla samtycke",
-                     "<h1 style='font-size:20px;margin:0 0 8px'>Sluta få erbjudanden?</h1>"
-                     f"<p style='margin:0 0 20px'>Du får i dag erbjudanden och nyheter från {restaurant} via "
+                     "<h1>Sluta få erbjudanden?</h1>"
+                     f"<p class='mb'>Du får i dag erbjudanden och nyheter från {restaurant} via "
                      f"{channels}. Om du återkallar ditt samtycke slutar vi skicka dem. Bekräftelser och kvitton "
                      "på bokningar och beställningar påverkas inte.</p>"
-                     "<form method='post'><button type='submit' style='background:#1a1a1a;color:#fdfaf6;border:0;"
-                     "border-radius:6px;padding:12px 20px;font-size:15px;font-weight:600'>"
+                     "<form method='post'><button type='submit' class='btn'>"
                      "Återkalla samtycke</button></form>")
-    for channel in granted:
-        consent.withdraw(table, tenant_id=tenant_id, channel=channel, subject_id=subjects[channel],
-                         source="withdraw_page")
-        if channel == consent.EMAIL:
-            email = next((r.get("identifier") for r in consent.history(table, tenant_id, subjects[channel])
-                          if r.get("identifier")), None)
-            if email:
-                _unsubscribe_row(tenant_id, email, via="withdraw_page")
+    try:
+        for channel in granted:
+            consent.withdraw(table, tenant_id=tenant_id, channel=channel, subject_id=subjects[channel],
+                             source="withdraw_page")
+            if channel == consent.EMAIL:
+                email = next((r.get("identifier") for r in consent.history(table, tenant_id, subjects[channel])
+                              if r.get("identifier")), None)
+                if email:
+                    _unsubscribe_row(tenant_id, email, via="withdraw_page")
+    except (BotoCoreError, ClientError):
+        logger.exception("withdraw page failed")
+        return _html(503, "Försök igen",
+                     "<h1>Något gick fel</h1><p>Vi kunde inte återkalla samtycket just nu. "
+                     "Tryck på länken i mejlet igen om en stund.</p>")
     logger.info(json.dumps({"consent": "withdrawn", "tenantId": tenant_id, "channels": granted}))
     return _html(200, "Samtycket återkallat",
-                 "<h1 style='font-size:20px;margin:0 0 8px'>Klart, samtycket är återkallat</h1>"
-                 f"<p style='margin:0'>Du får inga fler erbjudanden från {restaurant} via {channels}.</p>")
+                 "<h1>Klart, samtycket är återkallat</h1>"
+                 f"<p>Du får inga fler erbjudanden från {restaurant} via {channels}.</p>")
 
 
 def _unsubscribe_row(tenant_id, email, *, via):
@@ -558,7 +585,7 @@ def _unsubscribe_row(tenant_id, email, *, via):
             ExpressionAttributeValues={":u": "unsubscribed", ":s": "subscribed", ":p": "pending",
                                        ":now": m.now_iso(), ":via": via})
     except ClientError as exc:
-        if exc.response.get("Error", {}).get("Code") != "ConditionalCheckFailedException":
+        if not dynamo.conditional_failed(exc):
             raise
 
 

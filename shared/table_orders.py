@@ -901,7 +901,7 @@ def release_orphan_lock(location_id, lock):
                                                ExpressionAttributeValues={":tab": lock["tabId"],
                                                                           ":ttl": lock.get("ttl") or 0})
     except ClientError as exc:
-        if exc.response.get("Error", {}).get("Code") == "ConditionalCheckFailedException":
+        if dynamo.conditional_failed(exc):
             return False
         raise
     return True

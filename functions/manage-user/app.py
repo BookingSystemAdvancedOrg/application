@@ -89,6 +89,7 @@ from http import HTTPStatus
 import boto3
 from botocore.exceptions import BotoCoreError, ClientError
 
+from shared import dynamo
 from shared.auth import (
     Unauthorized,
     get_claims,
@@ -1421,7 +1422,7 @@ def _guide(event, caller_sub, method):
             ReturnValues="ALL_NEW",
         )
     except ClientError as exc:
-        if exc.response.get("Error", {}).get("Code") == "ConditionalCheckFailedException":
+        if dynamo.conditional_failed(exc):
             return _user_error(HTTPStatus.NOT_FOUND.value, "not found")
         _logger.exception("guide state failed")
         return _user_error(HTTPStatus.SERVICE_UNAVAILABLE.value, "user service unavailable")

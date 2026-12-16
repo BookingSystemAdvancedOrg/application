@@ -87,12 +87,17 @@ _PATH = "/order"
 _FIELDS = {"locationId", "mode", "tableCode", "items", "name", "phone", "email", "notes",
            "language", "acceptTerms", "turnstileToken", "attribution", "discountCode", "marketingOptIn",
            "embedded", "marketingConsent", "giftCardCode"}
+MIN_CHARGE_ORE = 300        # Stripe's smallest card charge in SEK
 IP_LIMIT = (10, 10 * 60)
 CONTACT_LIMIT = (10, 60 * 60)
 _NOTES_MAX = 300
 
 
-def _guard(event, data, guest, now):
+def marketing_table():
+    return os.environ.get("MARKETING_TABLE_NAME")
+
+
+def _guard(event, guest, now):
     ip = http.source_ip(event)
     request_guard.check([("order-ip", ip, *IP_LIMIT)], now)
     bot_check.verify(event, "order")
@@ -156,7 +161,7 @@ def _create(event):
             raise ValueError("gift_cards_off")
     now = o.now_utc()
 
-    counted = _guard(event, data, guest, now)
+    counted = _guard(event, guest, now)
     try:
         response = _place(ctx, location_id, mode, data, wanted, guest, now)
     except Exception:
@@ -170,7 +175,6 @@ def _create(event):
 
 def _place(ctx, location_id, mode, data, wanted, guest, now):
     policy = o.require_open(ctx.location, ctx.tenant, mode, now)
-    table_id = table_label = None  # pickup: no table (past table orders keep theirs)
     account = o.stripe_account(ctx.tenant, ctx.location)
     local_date = o.local_now(ctx.location, now).date()
     lines, total = o.price_lines(location_id, wanted, mode, local_date,
@@ -211,7 +215,7 @@ def _place(ctx, location_id, mode, data, wanted, guest, now):
         if data.get("giftCardCode"):
             gift = _reserve_gift_card(ctx, location_id, order_id, data["giftCardCode"], total)
         return _write_and_checkout(ctx, location_id, mode, guest, policy, account, local_date, lines, total,
-                                   discount, table_id, table_label, base, slug, order_id, now,
+                                   discount, base, slug, order_id, now,
                                    embedded=data.get("embedded") is True, gift=gift)
     except Exception:
         if discount:
@@ -254,14 +258,6 @@ def _reverse_gift_card(tenant_id, location_id, order_id):
         logger.error(json.dumps({"giftCard": "reverse_failed", "orderId": order_id}))
 
 
-def marketing_table():
-    return os.environ.get("MARKETING_TABLE_NAME")
-
-
-# Stripe's smallest card charge in SEK.
-MIN_CHARGE_ORE = 300
-
-
 def _hold_released(location_id, order_id, email, now):
     """Another order holds the code. It may be taken over only when that
     order can never be paid: gone, failed or cancelled - or still waiting
@@ -289,7 +285,7 @@ def _hold_released(location_id, order_id, email, now):
 
 
 def _write_and_checkout(ctx, location_id, mode, guest, policy, account, local_date, lines, total, discount,
-                        table_id, table_label, base, slug, order_id, now, *, embedded=False, gift=None):
+                        base, slug, order_id, now, *, embedded=False, gift=None):
     date_str = local_date.isoformat()
     item = {
         **o.order_key(location_id, date_str, order_id),
@@ -299,8 +295,8 @@ def _write_and_checkout(ctx, location_id, mode, guest, policy, account, local_da
         "date": date_str,
         "timezone": ctx.location.get("timezone") or "Europe/Stockholm",
         "mode": mode,
-        "tableId": table_id,
-        "tableLabel": table_label,
+        "tableId": None,        # pickup and delivery: no table (past table orders keep theirs)
+        "tableLabel": None,
         "lines": lines,
         "totalAmount": total,
         "vat": o.vat_breakdown(lines),
@@ -374,7 +370,7 @@ def _write_and_checkout(ctx, location_id, mode, guest, policy, account, local_da
                               "statusToken": token, "totalAmount": total})
 
 
-def _refused(event, status, error):
+def _refused(status, error):
     """One log line per refused order: the error code only - no guest data
     (validation messages name the field, never its value)."""
     logger.warning("order refused: %s %s", status, str(error)[:200])
@@ -389,25 +385,25 @@ def handler(event, context):
     try:
         return _create(event)
     except TableOrderingOff:
-        _refused(event, 410, o.TABLE_ORDERING_OFF)
+        _refused(410, o.TABLE_ORDERING_OFF)
         return o.table_ordering_off()
     except tenant.TenantError as exc:
-        _refused(event, exc.status, exc.error)
+        _refused(exc.status, exc.error)
         return exc.response()
     except request_guard.Limited as exc:
-        _refused(event, 429, "too_many_requests")
+        _refused(429, "too_many_requests")
         return http.respond(429, {"error": "too_many_requests"}, {"Retry-After": str(exc.retry_after)})
     except bot_check.Unavailable:
-        _refused(event, 503, "verification_unavailable")
+        _refused(503, "verification_unavailable")
         return http.error(503, "verification_unavailable")
     except o.Closed as exc:
-        _refused(event, 409, exc.code)
+        _refused(409, exc.code)
         return http.error(409, exc.code)
     except (stripe.StripeError, stripe.StripeUnavailable):
         logger.warning("order refused: 503 payment_unavailable", exc_info=True)
         return http.error(503, "payment_unavailable")
     except ValueError as exc:
-        _refused(event, 400, str(exc))
+        _refused(400, str(exc))
         return http.error(400, str(exc))
     except feature_hooks.HookFailed:
         logger.error("order refused: 503 gift_card_unavailable")

@@ -55,6 +55,7 @@ import boto3
 from boto3.dynamodb.conditions import Attr, Key
 from botocore.exceptions import BotoCoreError, ClientError
 
+from shared import dynamo
 from shared import http, request_guard, tenant
 from shared.dynamo import table
 from shared import super_access
@@ -157,7 +158,7 @@ def _claim_dedupe(key, report_id, now):
         )
         return True
     except ClientError as exc:
-        if exc.response.get("Error", {}).get("Code") != "ConditionalCheckFailedException":
+        if not dynamo.conditional_failed(exc):
             raise
     existing = _reports().get_item(Key={"PK": key, "SK": "-"}).get("Item") or {}
     return str(existing.get("reportId") or "")
@@ -325,7 +326,7 @@ def mark_handled(event, actor):
             ReturnValues="ALL_NEW",
         )["Attributes"]
     except ClientError as exc:
-        if exc.response.get("Error", {}).get("Code") == "ConditionalCheckFailedException":
+        if dynamo.conditional_failed(exc):
             return http.error(404, "not_found")
         raise
     logger.info(json.dumps({"support": "handled" if handled else "reopened", "reportId": report_id, "actor": actor}))

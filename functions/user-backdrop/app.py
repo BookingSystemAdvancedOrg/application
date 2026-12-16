@@ -76,6 +76,7 @@ from botocore.config import Config
 from botocore.exceptions import BotoCoreError, ClientError
 from PIL import Image, ImageOps, UnidentifiedImageError
 
+from shared import dynamo
 from shared import http, tenant
 from shared.dynamo import table
 from shared import super_access
@@ -303,7 +304,7 @@ def _store(owner, image_id, content_type, size, width, height, thumb):
     try:
         _table().put_item(Item=item, ConditionExpression="attribute_not_exists(PK)")
     except ClientError as exc:
-        if exc.response.get("Error", {}).get("Code") != "ConditionalCheckFailedException":
+        if not dynamo.conditional_failed(exc):
             raise
         item = _table().get_item(Key={"PK": owner.pk, "SK": f"IMG#{image_id}"}).get("Item") or item
     return item
@@ -445,7 +446,7 @@ def delete_backdrop(event, ctx):
                              ConditionExpression="selectedId = :id",
                              ExpressionAttributeValues={":n": None, ":id": image_id})
     except ClientError as exc:
-        if exc.response.get("Error", {}).get("Code") != "ConditionalCheckFailedException":
+        if not dynamo.conditional_failed(exc):
             raise
     return {"statusCode": 204, "headers": {"Cache-Control": "no-store"}, "body": ""}
 

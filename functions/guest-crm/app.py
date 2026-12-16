@@ -319,7 +319,7 @@ def put_segment(event, ctx):
         try:
             tbl.put_item(Item=item, ConditionExpression="attribute_not_exists(PK)")
         except ClientError as exc:
-            if not crm._conditional_failed(exc):
+            if not dynamo.conditional_failed(exc):
                 raise
             raise crm.CrmError(409, "changed_retry")
         return http.respond(200, _segment_view(item))
@@ -336,7 +336,7 @@ def put_segment(event, ctx):
                                                             ":v": version},
                                  ReturnValues="ALL_NEW")
     except ClientError as exc:
-        if not crm._conditional_failed(exc):
+        if not dynamo.conditional_failed(exc):
             raise
         raise crm.CrmError(409, "changed_retry")
     return http.respond(200, _segment_view(answer["Attributes"]))
@@ -411,7 +411,7 @@ def rebuild(event, ctx):
                      ExpressionAttributeNames={"#s": "status", "#u": "updatedAt"},
                      ExpressionAttributeValues={":running": "running", ":stale": stale})
     except ClientError as exc:
-        if not crm._conditional_failed(exc):
+        if not dynamo.conditional_failed(exc):
             raise
         raise crm.CrmError(409, "rebuild_running")
     _invoke_self({"guestCrmJob": {"tenantId": ctx.tenant_id, "runId": run_id}})

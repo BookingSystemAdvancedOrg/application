@@ -124,7 +124,7 @@ import boto3
 from boto3.dynamodb.conditions import Key
 from botocore.exceptions import BotoCoreError, ClientError
 
-from shared import dynamo, finance
+from shared import dynamo, finance, orders, reservations
 
 logger = logging.getLogger()
 logger.setLevel(logging.INFO)
@@ -135,8 +135,8 @@ LOGS_CHUNK = 20                 # log groups per Logs Insights query
 LOGS_WAIT_SECONDS = 90
 REQUESTS_QUERY = ('parse @message "TENANT_REQUEST tenant=* loc=* kind=*" as tenant, loc, kind '
                   '| filter ispresent(tenant) | stats count(*) as n by tenant, loc')
-NOT_A_BOOKING = ("held", "pending", "expired")
-NOT_AN_ORDER = ("pending_payment", "failed", "cancelled")
+NOT_A_BOOKING = (reservations.HELD, reservations.PENDING, reservations.EXPIRED)
+NOT_AN_ORDER = (orders.PENDING_PAYMENT, orders.FAILED, orders.CANCELLED)
 CENTS = Decimal("0.01")
 FREE_PLAN_ID = "free"     # Booqy Console's Free plan: no monthly charge
 MICRO = Decimal("0.000001")     # allocated USD per customer, location and day
@@ -343,7 +343,10 @@ def _run_query(groups, start, end, warnings):
             # the rest one by one and skip the missing ones.
             counts = {}
             for group in groups:
-                for tenant_id, n in _run_query([group], start, end, warnings).items():
+                part = _run_query([group], start, end, warnings)
+                if part is None:
+                    return None
+                for tenant_id, n in part.items():
                     counts[tenant_id] = counts.get(tenant_id, 0) + n
             return counts
         if code == "ResourceNotFoundException":
@@ -357,14 +360,14 @@ def _run_query(groups, start, end, warnings):
             break
         if status in ("Failed", "Cancelled", "Timeout", "Unknown"):
             warnings.append(f"request count query {status.lower()} for {len(groups)} log groups")
-            return {}
+            return None
         if time.monotonic() > deadline:
             try:
                 logs.stop_query(queryId=query_id)
             except ClientError:
                 pass
             warnings.append(f"request count query took too long for {len(groups)} log groups")
-            return {}
+            return None
         time.sleep(1)
     counts = {}
     for row in result.get("results", []):
@@ -400,8 +403,9 @@ def _logs_unavailable(exc):
 def count_requests(day, warnings, skipped=None):
     """{(tenant_id, location_id or None): requests} for the day, or None
     when the logs no longer cover it (process_day then keeps the counts an
-    earlier run stored). Such a day goes into `skipped`, which the run
-    reports once instead of one warning per day."""
+    earlier run stored); such a day goes into `skipped`, which the run
+    reports once instead of one warning per day. A failed query raises
+    ClientError, so the day is not stored and the next run counts it again."""
     groups = _log_groups()
     if not groups:
         return {}
@@ -420,8 +424,11 @@ def count_requests(day, warnings, skipped=None):
                 if skipped is not None:
                     skipped.append(day)
                 return None
-            warnings.append(f"request count failed for {day}: {exc}")
-            return counts
+            raise ClientError({"Error": {"Code": "RequestCountFailed", "Message": str(exc)}},
+                              "count_requests") from exc
+        if part is None:     # a failed chunk: never store a partial count
+            raise ClientError({"Error": {"Code": "RequestCountFailed",
+                                         "Message": "request count query failed"}}, "count_requests")
         for key, n in part.items():
             counts[key] = counts.get(key, 0) + n
     return counts
@@ -662,9 +669,13 @@ def _location_requests(tenant_id, location_ids, day):
     return out
 
 
-def process_day(day, tenants, cost_by_service, fx, allocation, warnings, skipped=None, plans=None):
+def process_day(day, tenants, cost_by_service, fx, allocation, warnings, skipped=None, plans=None, locations=None):
     """Usage, allocation and the day rows for one day. Amounts are USD as
-    Cost Explorer reports them; `fx` (usd_sek, rate_day) is only recorded."""
+    Cost Explorer reports them; `fx` (usd_sek, rate_day) is only recorded.
+    `locations` caches each tenant's location ids across the days of a run.
+    A tenant whose locations or counts cannot be read raises, so the day is
+    not written with zeros and the next run computes it again."""
+    locations = locations if locations is not None else {}
     plans = plans if plans is not None else list_plans()
     active = [t for t in tenants if active_on(t, day)]
     ids = [t["tenantId"] for t in active]
@@ -673,14 +684,11 @@ def process_day(day, tenants, cost_by_service, fx, allocation, warnings, skipped
     usage, by_location = {}, {}
     for t in active:
         tenant_id = t["tenantId"]
-        try:
-            location_ids = list_locations(tenant_id)
-            per_location = count_bookings_and_orders(location_ids, day)
-        except (BotoCoreError, ClientError) as exc:
-            warnings.append(f"bookings/orders for {tenant_id} on {day}: {exc}")
-            location_ids, per_location = [], {}
+        if tenant_id not in locations:
+            locations[tenant_id] = list_locations(tenant_id)
+        per_location = count_bookings_and_orders(locations[tenant_id], day)
         row = rows.get(tenant_id) or {}
-        if requests is None:     # the logs no longer cover the day: keep what an earlier run counted
+        if requests is None:     # logs no longer cover the day: keep the stored count
             tenant_requests = int(row.get("requests") or 0)
             loc_requests = _location_requests(tenant_id, list(per_location), day)
         else:
@@ -1019,6 +1027,7 @@ def handler(event, context):
     plans = list_plans()
     days = sorted(set(usage_days) | (changed if not event.get("from") else set()))
     handed_over = None
+    locations = {}
     for i, day in enumerate(days):
         if i and _remaining_ms(context) < HANDOVER_MS:
             handed_over = days[i:]
@@ -1039,10 +1048,10 @@ def handler(event, context):
                 fallback_rate = latest_rate() or False
             fx = fallback_rate or None
         try:
-            process_day(day, tenants, by_service, fx, allocation, warnings, skipped, plans)
+            process_day(day, tenants, by_service, fx, allocation, warnings, skipped, plans, locations)
             done.append(day)
         except (BotoCoreError, ClientError) as exc:
-            warnings.append(f"{day}: {exc}")
+            warnings.append(f"{day}: {exc} (not stored, the next run computes it again)")
             logger.exception("finance-rollup failed on %s", day)
 
     if skipped:

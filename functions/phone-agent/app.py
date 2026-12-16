@@ -138,7 +138,7 @@ def put_config(event, ctx):
     try:
         pa.table().put_item(Item=item, **cond)
     except ClientError as exc:
-        if pa.conditional_failed(exc):
+        if dynamo.conditional_failed(exc):
             raise pa.PhoneAgentError(409, "changed_retry")
         raise
     return http.respond(200, pa.config_view(ctx.tenant, item))
@@ -189,7 +189,7 @@ def post_setup(event, ctx):
                                        ":l": ctx.location_id, ":at": pa.iso(pa.now())},
             ReturnValues="ALL_NEW")["Attributes"]
     except ClientError as exc:
-        if pa.conditional_failed(exc):
+        if dynamo.conditional_failed(exc):
             raise pa.PhoneAgentError(409, "changed_retry")
         raise
     return http.respond(200, _full_view(ctx, new))
@@ -353,7 +353,7 @@ def put_location(event, ctx):
     try:
         pa.table().put_item(Item={k: v for k, v in item.items() if v is not None}, **cond)
     except ClientError as exc:
-        if pa.conditional_failed(exc):
+        if dynamo.conditional_failed(exc):
             raise pa.PhoneAgentError(409, "changed_retry")
         raise
     return http.respond(200, _full_view(ctx, item))
@@ -379,7 +379,7 @@ def kill_switch(event, ctx):
                                        ":l": ctx.location_id, ":by": ctx.sub, ":at": pa.iso(pa.now())},
             ReturnValues="ALL_NEW")["Attributes"]
     except ClientError as exc:
-        if pa.conditional_failed(exc):
+        if dynamo.conditional_failed(exc):
             raise pa.PhoneAgentError(409, "changed_retry")
         raise
     return http.respond(200, pa.loc_view(new, owner=ctx.is_owner))
@@ -556,7 +556,7 @@ def close_callback(event, ctx):
                 ":ttl": int((at + timedelta(days=pa.CALLBACK_TTL_DAYS)).timestamp())},
             ReturnValues="ALL_NEW")["Attributes"]
     except ClientError as exc:
-        if pa.conditional_failed(exc):
+        if dynamo.conditional_failed(exc):
             raise pa.PhoneAgentError(409, "invalid_state")
         raise
     calls.publish("PhoneCallback.Closed", {"tenantId": ctx.tenant_id, "locationId": ctx.location_id,

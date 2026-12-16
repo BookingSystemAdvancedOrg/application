@@ -42,7 +42,7 @@ from datetime import timedelta
 
 from botocore.exceptions import BotoCoreError, ClientError
 
-from shared import console_invoke, events, http, tenant
+from shared import console_invoke, dynamo, events, http, tenant
 from shared.features import google_business as gbp
 from shared import google_business as google_port
 from shared.google_business import GoogleBusinessError
@@ -120,7 +120,7 @@ def callback(event, ctx):
                                 ExpressionAttributeNames={"#sub": "sub", "#ttl": "ttl"},
                                 ExpressionAttributeValues={":sub": ctx.sub, ":now": int(gbp.now().timestamp())})
     except ClientError as exc:
-        if not gbp.conditional_failed(exc):
+        if not dynamo.conditional_failed(exc):
             raise
         raise gbp.GbpError(400, "invalid_state", "state")
     token = gbp.client().exchange_code(code, os.environ.get("GOOGLE_REDIRECT_URI", ""))
@@ -334,7 +334,7 @@ def put_review_settings(event, ctx):
     try:
         gbp.table().put_item(Item=item, **condition)
     except ClientError as exc:
-        if not gbp.conditional_failed(exc):
+        if not dynamo.conditional_failed(exc):
             raise
         raise gbp.GbpError(409, "changed_retry")
     if not clean["enabled"]:
@@ -417,7 +417,7 @@ def privacy_erase(tenant_id, subjects):
             gbp.table().delete_item(Key=gbp.revsent_key(tenant_id, subject), ConditionExpression="attribute_exists(PK)")
             erased["reviewSent"] += 1
         except ClientError as exc:
-            if not gbp.conditional_failed(exc):
+            if not dynamo.conditional_failed(exc):
                 raise
     for job in list(_guest_jobs(tenant_id, subjects)):
         if job.get("status") == "scheduled":
@@ -503,8 +503,9 @@ def handler(event, context=None):
         if exc.code in gbp.REAUTH_CODES and ctx is not None:
             try:  # D1 then shows needs_reauth and the owner connects again
                 gbp.mark_needs_reauth(ctx.tenant_id)
-            except (BotoCoreError, ClientError):
-                pass
+            except (BotoCoreError, ClientError) as mark_exc:
+                logger.warning(json.dumps({"route": route, "google": "mark_reauth_failed",
+                                           "type": type(mark_exc).__name__}))
             return _err(409, "not_connected")
         if exc.code == "not_connected":
             return _err(409, "not_connected")

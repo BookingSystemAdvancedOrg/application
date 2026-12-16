@@ -116,7 +116,7 @@ def _update_status(item, target, ctx, now, *, expected, extra_sets=None, extra_v
             ReturnValues="ALL_NEW",
         )
     except ClientError as exc:
-        if exc.response.get("Error", {}).get("Code") == "ConditionalCheckFailedException":
+        if dynamo.conditional_failed(exc):
             raise o.InvalidState("changed_retry") from None
         raise
     return result["Attributes"]
@@ -142,7 +142,7 @@ def _refund_gift_card(item, now):
             ExpressionAttributeValues={":now": o.iso(now), ":ore": int(answer.get("reversedOre") or 0)},
             ReturnValues="ALL_NEW")
     except ClientError as exc:
-        if exc.response.get("Error", {}).get("Code") != "ConditionalCheckFailedException":
+        if not dynamo.conditional_failed(exc):
             raise
         return o.load(item["locationId"], item["orderId"])
     return result["Attributes"]

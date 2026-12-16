@@ -331,7 +331,7 @@ def release(item, hold_id, now):
                 UpdateExpression="REMOVE changeHold", ConditionExpression="changeHold.holdId = :h",
                 ExpressionAttributeValues={":h": hold_id})
         except ClientError as exc:
-            if exc.response.get("Error", {}).get("Code") != "ConditionalCheckFailedException":
+            if not dynamo.conditional_failed(exc):
                 raise
     return {"released": released}
 
@@ -353,7 +353,7 @@ def _card_step(item, hold_item, account):
                 ExpressionAttributeNames={"#s": "status"},
                 ExpressionAttributeValues={":a": account, ":c": customer_id, ":s": seti, ":held": r.HELD})
         except ClientError as exc:
-            if exc.response.get("Error", {}).get("Code") != "ConditionalCheckFailedException":
+            if not dynamo.conditional_failed(exc):
                 raise
             # A double click created it already (same idempotency key: same SetupIntent).
         hold_item.update({"stripeAccountId": account, "stripeCustomerId": customer_id, "setupIntentId": seti})

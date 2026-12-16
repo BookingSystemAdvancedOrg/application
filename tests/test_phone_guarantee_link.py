@@ -119,7 +119,7 @@ def test_staff_bookings_without_the_link_and_small_parties_are_reserved(gc):
 
 
 @pytest.mark.parametrize("extra, message", [
-    ({"guarantee": "card"}, "guarantee must be link or sms"),
+    ({"guarantee": "card"}, "guarantee must be link, sms or waived"),
     ({"source": "walk_in"}, "guarantee link is for phone bookings"),
     ({"phone": None}, "guarantee link needs the guest's phone number"),
 ])

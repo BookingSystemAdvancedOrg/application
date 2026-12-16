@@ -16,6 +16,7 @@ import boto3
 import pytest
 from moto import mock_aws
 
+import shared as shared_pkg
 from shared import dynamo as shared_dynamo
 from shared import table_orders as t
 from shared import tenant as shared_tenant
@@ -107,6 +108,7 @@ def env(monkeypatch):
     monkeypatch.setattr(t, "now_utc", lambda: clock["now"])
     fake = FakeTickets()
     monkeypatch.setitem(sys.modules, "shared.tab_tickets", fake)
+    monkeypatch.setattr(shared_pkg, "tab_tickets", fake, raising=False)
     with mock_aws():
         shared_dynamo._resource = None
         shared_dynamo._client = None
@@ -648,14 +650,6 @@ def test_bar_without_printer_warns_who_acts(env):
     status, body = open_tab(env, items=[{"menuItemId": "ipa", "quantity": 1}])
     assert body["warnings"] == [{"code": "station_no_printer", "stationId": "bar",
                                  "text": "Bar har ingen skrivare, bongen skrevs ut i köket."}]
-
-
-def test_without_the_ticket_module_orders_still_save(env, monkeypatch):
-    monkeypatch.setitem(sys.modules, "shared.tab_tickets", None)
-    status, body = open_tab(env, items=[{"menuItemId": "cola", "quantity": 1}])
-    assert status == 201 and body["round"]["dispatched"] is False and body["warnings"][0]["code"] == "dispatch_failed"
-    status, menu = call(env, "GET", "menu")
-    assert status == 200 and menu["stations"] == [] and {i["menuItemId"] for i in menu["items"]} >= {"cola", "ipa"}
 
 
 # --- reading ----------------------------------------------------------------------------

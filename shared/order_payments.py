@@ -94,11 +94,6 @@ def session_matches(session, item):
             and (session.get("currency") or "").lower() == o.CURRENCY)
 
 
-def _conditional_failed(exc):
-    return isinstance(exc, ClientError) and \
-        exc.response.get("Error", {}).get("Code") == "ConditionalCheckFailedException"
-
-
 def settle_paid(item, session, now, actor, *, method="online"):
     """pending_payment -> confirmed. Returns the updated item, or None when
     the order was already settled (by someone else first). ``method``
@@ -140,7 +135,7 @@ def settle_paid(item, session, now, actor, *, method="online"):
             ReturnValues="ALL_NEW",
         )
     except ClientError as exc:
-        if _conditional_failed(exc):
+        if dynamo.conditional_failed(exc):
             return None
         raise
     return result["Attributes"]
@@ -167,7 +162,7 @@ def settle_failed(item, now, actor, reason):
             ReturnValues="ALL_NEW",
         )
     except ClientError as exc:
-        if _conditional_failed(exc):
+        if dynamo.conditional_failed(exc):
             return None
         raise
     return result["Attributes"]
@@ -267,7 +262,7 @@ class _CardRefunds(refunds.Domain):
                 UpdateExpression="SET " + ", ".join(sets), ConditionExpression=condition,
                 ExpressionAttributeNames=names, ExpressionAttributeValues=values, ReturnValues="ALL_NEW")
         except ClientError as exc:
-            if _conditional_failed(exc):
+            if dynamo.conditional_failed(exc):
                 raise refunds.Changed() from None
             raise
         return result["Attributes"]
@@ -335,7 +330,7 @@ def record_refund_failure(item, refund, now):
                                        # may be from another day than the one on the screen.
                                        ":notice": o.notice(o.NOTICE_REFUND_FAILED, now)})
     except ClientError as exc:
-        if _conditional_failed(exc):
+        if dynamo.conditional_failed(exc):
             return "already_recorded"
         raise
     return "refund_failed"

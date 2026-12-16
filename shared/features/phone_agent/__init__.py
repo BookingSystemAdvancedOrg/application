@@ -32,7 +32,6 @@ from typing import Optional
 from zoneinfo import ZoneInfo
 
 from boto3.dynamodb.conditions import Attr, Key
-from botocore.exceptions import ClientError
 
 from shared import dynamo, external_client, finance
 from shared import tenant as shared_tenant
@@ -119,10 +118,6 @@ def parse_iso(value) -> Optional[datetime]:
         return datetime.fromisoformat(str(value).replace("Z", "+00:00")).astimezone(timezone.utc)
     except ValueError:
         return None
-
-
-def conditional_failed(exc: ClientError) -> bool:
-    return exc.response.get("Error", {}).get("Code") == "ConditionalCheckFailedException"
 
 
 def plain(value):

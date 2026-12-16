@@ -23,6 +23,7 @@ import re
 import secrets
 from datetime import date, datetime, timedelta, timezone
 from decimal import ROUND_HALF_UP, Decimal
+from shared import dynamo
 
 OFFER_SK = "SIGNUP"
 # No 0/O, 1/I/L: codes are read off a phone and typed in.
@@ -307,7 +308,7 @@ def reserve_code(table, tenant_id, raw_code, order_id, location_id, email, subto
             ExpressionAttributeValues={":reserved": "reserved", ":issued": "issued", ":o": order_id,
                                        ":prev": holder or "-", ":loc": location_id, ":now": stamp})
     except ClientError as exc:
-        if exc.response.get("Error", {}).get("Code") == "ConditionalCheckFailedException":
+        if dynamo.conditional_failed(exc):
             raise CodeRefused("discount_used") from None
         raise
     return item
@@ -323,7 +324,7 @@ def release_code(table, tenant_id, code, order_id):
                           ExpressionAttributeNames={"#st": "status"},
                           ExpressionAttributeValues={":issued": "issued", ":reserved": "reserved", ":o": order_id})
     except ClientError as exc:
-        if exc.response.get("Error", {}).get("Code") != "ConditionalCheckFailedException":
+        if not dynamo.conditional_failed(exc):
             raise
 
 

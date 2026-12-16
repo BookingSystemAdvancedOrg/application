@@ -104,7 +104,7 @@ def _put(event, ctx):
             ConditionExpression="attribute_exists(PK) AND (attribute_not_exists(accounting) OR accounting.version = :v)",
             ExpressionAttributeValues={":a": {**stored, "version": current + 1}, ":v": version})
     except ClientError as exc:
-        if exc.response.get("Error", {}).get("Code") == "ConditionalCheckFailedException":
+        if dynamo.conditional_failed(exc):
             return http.error(409, "changed_retry")
         raise
     return http.respond(200, _view({"locationId": ctx.location_id, "accounting": {**stored, "version": current + 1}}))
@@ -124,19 +124,20 @@ def build_export(ctx, first, last, now):
     export = ax.Export(company=str(seller.get("name") or label or "Restaurang"), org_number=seller.get("org"),
                        label=label, first=first, last=last, generated=now.astimezone(acc.zone(location)).date(),
                        fiscal_start_month=company.settings["fiscalYearStartMonth"], accounts=company.accounts,
-                       entries=company.entries, names=names, cost_centers=company.cost_centers)
-    export.locations = [{"locationId": loc["locationId"], "name": loc.get("name")} for loc in company.locations]
+                       entries=company.entries, names=names, cost_centers=company.cost_centers,
+                       locations=[{"locationId": loc["locationId"], "name": loc.get("name")}
+                                  for loc in company.locations])
     return export
 
 
 def summary(export):
     warnings = [{"date": e.day, "text": w} for e in export.entries for w in e.warnings]
     if not ax.org_text(export.org_number):
-        warnings.insert(0, {"date": None, "text": "Organisationsnummer saknas: lägg in det i Booqy Console innan "
-                                                  "filen läses in."})
+        warnings.insert(0, {"date": None, "text": "Organisationsnummer saknas. Booqy lägger in det: kontakta "
+                                                  "Booqy innan filen läses in."})
     days = sorted({e.day for e in export.entries})
     return {"days": len(days), "bookedDays": len({e.day for e in export.booked}),
-            "verifications": len(export.booked), "locations": getattr(export, "locations", []),
+            "verifications": len(export.booked), "locations": export.locations,
             "sales": sum(e.sales for e in export.entries), "vat": sum(e.vat for e in export.entries),
             "balanced": all(e.balanced for e in export.entries), "warnings": warnings}
 

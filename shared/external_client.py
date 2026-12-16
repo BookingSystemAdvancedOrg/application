@@ -1,6 +1,6 @@
 """Picking an external client: simulator or real (CONTRACTS.md section 13).
 
-Same rule as shared/control_system.py: one env var per client, set by a
+One env var per client, set by a
 validated Terraform variable (`<x>_client`, default "simulator"). The
 simulator is refused at runtime when ENVIRONMENT=prod, so prod keeps
 planning while the features are off; an unknown value raises.

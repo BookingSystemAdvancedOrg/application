@@ -116,8 +116,7 @@ def parse_iso(value) -> Optional[datetime]:
     return parsed.astimezone(timezone.utc)
 
 
-def conditional_failed(exc: ClientError) -> bool:
-    return exc.response.get("Error", {}).get("Code") == "ConditionalCheckFailedException"
+conditional_failed = dynamo.conditional_failed
 
 
 def plain(value):
@@ -711,13 +710,6 @@ def export_record(record: dict) -> dict:
     if "method" not in out and record.get("kind") in CORRECTABLE:
         out["method"] = METHOD_LOGIN  # rows from before the code method carry none
     return out
-
-
-def method_label(row: dict) -> str:
-    """How the registration was made, as the Skatteverket view prints it."""
-    if row.get("method") == METHOD_CODE:
-        return "Kod"
-    return "Egen inloggning" if row.get("kind") in CORRECTABLE else ""
 
 
 def _safe_cell(value) -> str:

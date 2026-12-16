@@ -260,7 +260,7 @@ def _guarantee_fee(per_person_kr, total_ore, n, lang):
 def guarantee_lines(item, lang=None):
     """The card-guarantee fees and free-cancellation deadline the guest
     accepted (the reservation's snapshot), in the same wording as the
-    booking site's terms (customer-front-end src/shared/bookingTerms.ts).
+    booking site's terms (site-kit src/shared/bookingTerms.ts).
     [] = no card on file."""
     if not item.get("stripePaymentMethodId"):
         return []

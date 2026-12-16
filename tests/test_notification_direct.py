@@ -168,3 +168,21 @@ def test_dev_email_with_attachment_goes_through_sesv2(env, monkeypatch):
     module._send_email("buyer@gmail.com", "S", "t", None, source="a@b.se", reply_to=[],
                        attachments=[("x.ics", "text/calendar", "BEGIN:VCALENDAR\r\n")])
     assert len(sent) == 1 and ses.calls == [] and len(_saved(s3)) == 1
+
+
+def test_a_notice_without_a_location_is_sent(env):
+    module, ses, _ = env
+    notice = {k: v for k, v in EMAIL.items() if k != "locationId"} | {"replyTo": "tenant"}
+    assert module.handler({"notice": notice}, None) == {"status": "sent"}
+    assert len(ses.calls) >= 1
+
+
+def test_a_retryable_lookup_error_on_a_direct_notice_is_not_swallowed(env, monkeypatch):
+    module, ses, _ = env
+
+    def throttled(*args, **kwargs):
+        raise ClientError({"Error": {"Code": "ThrottlingException", "Message": "x"}}, "GetItem")
+    monkeypatch.setattr(module.tenant, "get_tenant", throttled)
+    with pytest.raises(module.Retry):
+        module.handler({"notice": EMAIL}, None)
+    assert ses.calls == []

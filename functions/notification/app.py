@@ -13,7 +13,7 @@ TRIGGER:
 
 PURPOSE:
     Tells guests and restaurants about table bookings, orders, catering and
-    feature notices. The table bookings:
+    feature notices. Table bookings:
 
       notice type               guest (email + SMS*)      restaurant (email)
       confirmed                 confirmation + link       new online booking
@@ -397,19 +397,22 @@ def _settings(tenant_row):
     return {"sms": raw.get("sms") is True, "staffEmails": raw.get("staffEmails") is not False}
 
 
-def _tenant_context(new, kind):
+def _tenant_context(new, kind, optional_location=False):
     """(tenant row, location) of a notice's record, or None (logged once) when
     the tenant is not active or the location is gone. A retryable AWS error
-    retries the record."""
+    retries the record. With ``optional_location`` a notice without a
+    locationId is fine and its location is None."""
     tenant_id, location_id = new.get("tenantId"), new.get("locationId")
     try:
         tenant_row = tenant.get_tenant(tenant_id) if tenant_id else None
-        location = tenant.get_location(tenant_id, location_id) if tenant_row else None
+        location = tenant.get_location(tenant_id, location_id) if tenant_row and (
+            location_id or not optional_location) else None
     except (BotoCoreError, ClientError) as exc:
         if _retryable(exc):
             raise Retry from exc
         raise
-    if not tenant_row or tenant_row.get("status") != "active" or not location:
+    if not tenant_row or tenant_row.get("status") != "active" or (not location and not (
+            optional_location and not location_id)):
         logger.warning(json.dumps({"skipped": "notice", "reason": "inactive", "kind": kind, "tenantId": tenant_id,
                                    "locationId": location_id, "tenantFound": bool(tenant_row),
                                    "locationFound": bool(location)}))
@@ -424,9 +427,6 @@ def _reservation(record):
     old = _image(record["dynamodb"].get("OldImage"))
     notice, skipped = _fresh_notice(new, old, messages.GUEST_NOTICES + messages.STAFF_ONLY_NOTICES)
     if not notice:
-        if skipped == "stale":
-            logger.warning(json.dumps({"skip": "stale_notice", "reservationId": new.get("reservationId"),
-                                       "notice": new.get("notice")}))
         return skipped
 
     kind = notice["type"]
@@ -541,6 +541,8 @@ def _fresh_notice(new, old, types):
     except ValueError:
         return None, "bad_notice"
     if _now() - noticed_at > _STALE_AFTER:
+        logger.warning(json.dumps({"skip": "stale_notice", "notice": notice.get("type"), "id": notice.get("id"),
+                                   "tenantId": new.get("tenantId")}))
         return None, "stale"
     return notice, None
 
@@ -571,8 +573,6 @@ def _order(record):
     old = _image(record["dynamodb"].get("OldImage"))
     notice, skipped = _fresh_notice(new, old, orders.NOTICE_TYPES)
     if not notice:
-        if skipped == "stale":
-            logger.warning(json.dumps({"skip": "stale_notice", "orderId": new.get("orderId")}))
         return skipped
     kind = notice["type"]
     tenant_id, location_id = new.get("tenantId"), new.get("locationId")
@@ -860,12 +860,10 @@ def _direct_notice(notice):
         logger.warning(json.dumps({"directNotice": "dropped", "reason": str(exc)}))
         return {"status": "dropped", "reason": str(exc)}
     kind, tenant_id, location_id = notice["kind"], notice["tenantId"], notice.get("locationId")
-    tenant_row = tenant.get_tenant(tenant_id)
-    location = tenant.get_location(tenant_id, location_id) if tenant_row and location_id else None
-    if not tenant_row or tenant_row.get("status") != "active" or (location_id and not location):
-        logger.warning(json.dumps({"directNotice": "dropped", "reason": "inactive", "kind": kind,
-                                   "tenantId": tenant_id}))
+    context = _tenant_context(notice, kind, optional_location=True)
+    if not context:
         return {"status": "dropped", "reason": "inactive"}
+    tenant_row, location = context
     if notice["channel"] == "email":
         reply_to = [] if notice.get("replyTo") is None else \
             _reply_to(tenant_row, location if notice["replyTo"] == "location" else None)
@@ -912,7 +910,12 @@ def handler(event, context):
             if isinstance(exc, Retry):
                 logger.warning(json.dumps({"retry": sequence}))
             else:
-                logger.exception("notification failed for record %s", sequence)
+                # An AWS error (a refused address in an SES message, say) can
+                # carry guest data in its text: log the code only.
+                if isinstance(exc, (BotoCoreError, ClientError)):
+                    logger.error(json.dumps({"failed": "record", "sequence": sequence, "code": _error_code(exc)}))
+                else:
+                    logger.exception("notification failed for record %s", sequence)
             # Stop here: Lambda redelivers the batch from the first reported
             # sequence number, so every later record comes again. Sending them
             # now would send them twice.

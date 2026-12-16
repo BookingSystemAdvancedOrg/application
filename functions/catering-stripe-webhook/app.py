@@ -37,10 +37,10 @@ PURPOSE:
     by card; best effort, the payment settles regardless.
 
     Matched by metadata (locationId, requestId) and the event's connected
-    account = the request's stripeAccountId. Every handled event is
-    then written as AUDIT#STRIPE#<event id> in the history (a record only,
-    never read for dedupe); every handler is idempotent (conditional status writes, plain mirrors), so a
-    redelivered event changes nothing.
+    account = the request's stripeAccountId. Every handled event is then
+    written as AUDIT#STRIPE#<event id> in the history (a record only, never
+    read for dedupe); every handler is idempotent (conditional status
+    writes, plain mirrors), so a redelivered event changes nothing.
 
 ENV_VARS:
     ENVIRONMENT, TENANT_TABLE_NAME, LOCATION_TABLE_NAME, LOCATION_ID_INDEX_NAME,
@@ -64,12 +64,13 @@ from shared import payment_methods as pm
 from shared import refunds
 from shared import stripe_client as stripe
 
-logger = logging.getLogger()
-logger.setLevel(logging.INFO)
 
 class RetryLater(Exception):
     """The request changed under us three times in a row: answer 500 so Stripe redelivers."""
 
+
+logger = logging.getLogger()
+logger.setLevel(logging.INFO)
 
 _secret = {"value": None, "at": 0.0}
 

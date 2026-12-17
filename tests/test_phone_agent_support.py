@@ -6,6 +6,7 @@ reservation route, the reservation list, mark-arrived, get-menu,
 tenant-site-config). Not a test module itself (no tests here)."""
 
 import importlib.util
+import io
 import json
 from datetime import date, datetime, timezone
 from pathlib import Path
@@ -198,7 +199,7 @@ def env(monkeypatch):
         lam = FakeLambda()
         for module in (api, live):
             module._clients.update({"voice": voice, "telephony": tel, "model": model, "invoke": invoke,
-                                    "lambda": lam})
+                                    "lambda": lam, "noticeLambda": lam})
         yield SimpleNamespace(api=api, live=live, clock=clock, published=published, voice=voice, tel=tel,
                               model=model, invoke=invoke, availability=availability, lam=lam,
                               res=boto3.resource("dynamodb", region_name=REGION))
@@ -210,9 +211,12 @@ def env(monkeypatch):
 class FakeLambda:
     def __init__(self):
         self.calls = []
+        self.answer = {"status": "sent"}    # what notification answers a RequestResponse notice
 
     def invoke(self, **kwargs):
         self.calls.append(json.loads(kwargs["Payload"]))
+        if kwargs.get("InvocationType") == "RequestResponse":
+            return {"StatusCode": 200, "Payload": io.BytesIO(json.dumps(self.answer).encode("utf-8"))}
         return {"StatusCode": 202}
 
 

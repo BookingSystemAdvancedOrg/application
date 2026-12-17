@@ -13,7 +13,8 @@ TRIGGER:
 
 PURPOSE:
     The signed-in restaurant's own account: name, plan and what it allows,
-    usage, Stripe onboarding status, domains and the locations the caller may
+    usage (smsUsage: this month's guest SMS used / allowance, from the finance
+    table), Stripe onboarding status, domains and the locations the caller may
     work with (GET - owner and staff; staff see only their assigned
     location), the
     few fields an owner may edit themselves (PATCH: see _EDITABLE) and a fresh
@@ -41,6 +42,7 @@ PURPOSE:
 ENV_VARS:
     ENVIRONMENT -- "dev" or "prod"
     TENANT_TABLE_NAME -- tenant table (PROFILE + DOMAIN# rows)
+    FINANCE_TABLE_NAME -- finance table: this month's SMS count (optional, unset: 0 used)
     LOCATION_TABLE_NAME / LOCATION_ID_INDEX_NAME -- tenant context
     USER_TABLE_NAME -- staff users' assigned location (their USER# profile)
     STRIPE_SECRET_ARN -- platform Stripe key, Secrets Manager {"apiKey": ...}
@@ -58,7 +60,8 @@ AWS RESOURCE ACCESS:
     PutItem of a new DPA# row and UpdateItem of `dpa` on PROFILE, in one
     transaction (infrastructure dpa-iam.tf); terms accept the same with
     TERMS# and `terms` (terms-iam.tf). Billing: Stripe API calls only (the
-    platform key), no new table access.
+    platform key), no new table access. Finance table GetItem of the
+    restaurant's own SMSMONTH#<month> row (infrastructure tenant-account IAM).
 
 Full details: infrastructure docs/handoff/BACKEND.md section 6.2
 """
@@ -79,7 +82,7 @@ import boto3
 from boto3.dynamodb.conditions import Key
 from botocore.exceptions import BotoCoreError, ClientError
 
-from shared import console_invoke, dpa, http, staff_access, tenant, terms
+from shared import console_invoke, dpa, http, sms_quota, staff_access, tenant, terms
 from shared import stripe_client, stripe_mode
 from shared.dynamo import table
 from shared import super_access, super_context
@@ -238,6 +241,8 @@ def _public_tenant(ctx, row):
             "features": entitlements.get("features") or {},
         },
         "locationCount": row.get("locationCount", 0),
+        # This month's guest SMS against the plan's allowance (shared/sms_quota.py).
+        "smsUsage": sms_quota.usage(tenant_id, sms_quota.limit_of(row)),
         "stripe": {
             "connected": bool(stripe.get("accountId")),
             "chargesEnabled": bool(stripe.get("chargesEnabled")),

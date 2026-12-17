@@ -32,6 +32,17 @@ limits:
     default: 0
     labelSv: Telefonminuter per månad
     labelEn: Phone agent minutes per month
+  # Guest SMS per calendar month (Europe/Stockholm). Not tied to a paid
+  # feature: it hangs on reservations, which every plan has. Over the
+  # limit the guest gets the same message by e-mail (shared/sms_quota.py).
+  smsPerMonth:
+    feature: reservations
+    type: int
+    min: 0
+    max: 100000
+    default: 300
+    labelSv: SMS per månad
+    labelEn: SMS per month
 
 events:
   bus: booqy-events

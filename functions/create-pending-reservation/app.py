@@ -772,6 +772,8 @@ def _text_link(ctx, item, text, read_timeout=LINK_SMS_READ_SECONDS):
     notice = {"version": 1, "kind": "reservations.guarantee-link", "tenantId": ctx.tenant_id,
               "locationId": item["locationId"], "channel": "sms", "to": item["customerPhone"], "text": text,
               "replyTo": None}
+    if item.get("customerEmail"):
+        notice["fallbackEmail"] = item["customerEmail"]  # SMS allowance used up: the link goes by e-mail
     try:
         answer = _lambda_client(read_timeout).invoke(
             FunctionName=os.environ["NOTIFICATION_FUNCTION_NAME"], InvocationType="RequestResponse",

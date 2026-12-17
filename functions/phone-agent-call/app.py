@@ -50,6 +50,7 @@ from xml.sax.saxutils import escape
 
 import boto3
 from boto3.dynamodb.conditions import Key
+from botocore.config import Config
 from botocore.exceptions import BotoCoreError, ClientError
 
 from shared import agent_model, http, telephony, tenant, voice_provider
@@ -66,11 +67,18 @@ _clients = {}
 _secret = {}
 
 
+def _notice_client():
+    """The Lambda client for the card link SMS, which waits for the answer: botocore
+    never retries (a retry could text the caller twice) and a slow answer cannot hold a call turn."""
+    return boto3.client("lambda", config=Config(connect_timeout=2, read_timeout=8, retries={"total_max_attempts": 1}))
+
+
 def client(name):
     """External ports and AWS clients, one per container (tests replace them)."""
     if name not in _clients:
         _clients[name] = {"voice": voice_provider.client, "telephony": telephony.client,
-                          "model": agent_model.client}.get(name, lambda: boto3.client(name))()
+                          "model": agent_model.client, "noticeLambda": _notice_client}.get(
+                              name, lambda: boto3.client(name))()
     return _clients[name]
 
 
@@ -568,10 +576,18 @@ def run_call_turn(call, text, at, asr_locale=None):
     return result.reply, actions
 
 
+class LinkNotSent(Exception):
+    """The card link SMS did not go out (error, timeout, or the month's SMS
+    allowance used up: the caller has no e-mail to fall back to)."""
+
+
 def sms_sender():
     """send_sms for the tools: one SMS to the caller (the card guarantee
-    link) as a phone-agent feature notice through notification:live (Event;
-    the Nordic-prefix rule and the restaurant's sender name apply there).
+    link) as a phone-agent feature notice through notification:live, waited
+    for (RequestResponse): the Nordic-prefix rule, the restaurant's sender
+    name and the smsPerMonth allowance apply there. A send that did not go
+    out (over the allowance, a dropped notice, an error) raises LinkNotSent:
+    the tools then release the tables and set needsCallback = "guarantee".
     None without NOTIFICATION_FUNCTION_NAME: the tools fall back to a callback."""
     name = os.environ.get("NOTIFICATION_FUNCTION_NAME")
     if not name:
@@ -580,8 +596,18 @@ def sms_sender():
     def send(*, tenant_id, location_id, to, text):
         notice = {"version": 1, "kind": "phone-agent.guarantee-link", "tenantId": tenant_id,
                   "locationId": location_id, "channel": "sms", "to": to, "text": text, "replyTo": None}
-        client("lambda").invoke(FunctionName=name, InvocationType="Event",
-                                Payload=json.dumps({"notice": notice}).encode("utf-8"))
+        try:
+            answer = client("noticeLambda").invoke(FunctionName=name, InvocationType="RequestResponse",
+                                                   Payload=json.dumps({"notice": notice}).encode("utf-8"))
+            if answer.get("FunctionError"):
+                raise LinkNotSent("function_error")
+            out = json.loads(answer["Payload"].read() or b"{}")
+        except LinkNotSent:
+            raise
+        except (BotoCoreError, ClientError, ValueError, KeyError) as exc:
+            raise LinkNotSent(type(exc).__name__) from exc
+        if not isinstance(out, dict) or out.get("status") != "sent":
+            raise LinkNotSent(str((out or {}).get("reason") if isinstance(out, dict) else None) or "dropped")
     return send
 
 

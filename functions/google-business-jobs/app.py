@@ -149,6 +149,10 @@ def schedule_review(detail: dict) -> str:
 
 # --- the send --------------------------------------------------------------------------
 
+class NotSent(Exception):
+    """notification answered {"status": "dropped"}: the message did not go out and will not."""
+
+
 def _skip(key, reason, *, from_status="scheduled"):
     try:
         gbp.table().update_item(Key=key, UpdateExpression="SET #s = :sk, reason = :r",
@@ -259,6 +263,11 @@ def send_review(job_ref: dict) -> str:
     try:
         _deliver(channel, to, tenant_id, location_id, tenant_row, restaurant, subject, text, html_body, sms_text,
                  withdraw)
+    except NotSent as exc:
+        # Notification dropped it (the month's SMS allowance is used up, or the restaurant is inactive):
+        # nothing went out and a retry would meet the same answer, so the request is skipped, not failed.
+        _unclaim(key, tenant_id, job["guestKey"], gbp.iso(at))
+        return _skip(key, str(exc))
     except Exception:
         # Nothing went out: undo the claim and the cooldown row, then fail so the
         # schedule's retry (and in the end its DLQ) sends it again.
@@ -301,10 +310,17 @@ def _deliver(channel, to, tenant_id, location_id, tenant_row, restaurant, subjec
         # SMS only through notification:live (CONTRACTS.md 9.4): tenant sender, prefixes, part counting.
         notice = {"version": 1, "kind": "google-business.review-request", "tenantId": tenant_id,
                   "locationId": location_id, "channel": "sms", "to": to, "text": sms_text, "replyTo": None}
-        resp = _lambda().invoke(FunctionName=os.environ["NOTIFICATION_FUNCTION_NAME"], InvocationType="Event",
+        # Waited for (RequestResponse): over the restaurant's smsPerMonth allowance notification sends
+        # nothing (a review request has no e-mail to fall back to) and says so.
+        resp = _lambda().invoke(FunctionName=os.environ["NOTIFICATION_FUNCTION_NAME"], InvocationType="RequestResponse",
                                 Payload=json.dumps({"notice": notice}).encode("utf-8"))
-        if (resp or {}).get("StatusCode") != 202:
+        if (resp or {}).get("FunctionError") or (resp or {}).get("StatusCode") != 200:
             raise RuntimeError(f"notification invoke returned {(resp or {}).get('StatusCode')}")
+        answer = json.loads(resp["Payload"].read() or b"{}")
+        if isinstance(answer, dict) and answer.get("status") == "dropped":
+            raise NotSent(str(answer.get("reason") or "dropped"))
+        if not isinstance(answer, dict) or answer.get("status") != "sent":
+            raise RuntimeError("notification answered without a status")
 
 
 def _remember_message(message_id, tenant_id, to):

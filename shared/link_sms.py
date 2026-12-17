@@ -50,9 +50,11 @@ def _client(read_timeout=READ_SECONDS):
     return client
 
 
-def _invoke(tenant_id, location_id, phone, text, read_timeout):
+def _invoke(tenant_id, location_id, phone, text, read_timeout, email=None):
     notice = {"version": 1, "kind": KIND, "tenantId": tenant_id, "locationId": location_id,
               "channel": "sms", "to": phone, "text": text, "replyTo": None}
+    if email:
+        notice["fallbackEmail"] = email  # the restaurant's SMS allowance is used up: the link goes by e-mail
     try:
         answer = _client(read_timeout).invoke(
             FunctionName=os.environ["NOTIFICATION_FUNCTION_NAME"], InvocationType="RequestResponse",
@@ -71,7 +73,7 @@ def _invoke(tenant_id, location_id, phone, text, read_timeout):
     return "failed", str(out.get("reason") or "dropped"), False
 
 
-def send(tenant_id, location_id, phone, text, *, reservation_id, lambda_context=None):
+def send(tenant_id, location_id, phone, text, *, reservation_id, lambda_context=None, email=None):
     """Texts `text` to `phone`. Returns (result, reason, maybe_sent):
     ("sent", None, False) or ("failed", reason, maybe_sent)."""
     if not configured():
@@ -82,7 +84,7 @@ def send(tenant_id, location_id, phone, text, *, reservation_id, lambda_context=
         result, reason, maybe_sent = "failed", "no_time", False
     else:
         read_timeout = READ_SECONDS if seconds is None else max(1, min(READ_SECONDS, int(seconds - 4)))
-        result, reason, maybe_sent = _invoke(tenant_id, location_id, phone, text, read_timeout)
+        result, reason, maybe_sent = _invoke(tenant_id, location_id, phone, text, read_timeout, email)
     (logger.info if result == "sent" else logger.warning)(json.dumps({
         "cardLinkSms": result, "reservationId": reservation_id, "reason": reason, "maybeSent": maybe_sent}))
     return result, reason, maybe_sent

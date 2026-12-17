@@ -267,7 +267,7 @@ def fake_world(tenant: dict | None = None, *, now_ms=lambda: 0, glosses=None, la
         model = HarnessModel(glosses=glosses or {}, languages=languages or {}, today=sup.TODAY)
         lam = sup.FakeLambda()
         for module in (api, live):
-            module._clients.update({"voice": voice, "telephony": tel, "model": model, "invoke": invoke, "lambda": lam})
+            module._clients.update({"voice": voice, "telephony": tel, "model": model, "invoke": invoke, "lambda": lam, "noticeLambda": lam})
         mp.setattr(live, "_endpoint_key", lambda: "harness-key")
         status, body = sup.call(SimpleNamespace(api=api), "PUT", sup.L, body=dict(sup.ALWAYS))
         assert status == 200, body

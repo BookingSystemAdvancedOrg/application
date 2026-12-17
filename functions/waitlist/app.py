@@ -126,6 +126,8 @@ def _notify(ctx_tenant, entry, location, kind):
     notice = {"version": 1, "kind": f"waitlist.{kind}", "tenantId": entry["tenantId"],
               "locationId": entry["locationId"], "channel": "sms", "to": entry["phone"],
               "text": _text(kind, updated, location, link), "replyTo": "location"}
+    if entry.get("email"):
+        notice["fallbackEmail"] = entry["email"]  # SMS allowance used up: the same text by e-mail
     try:
         _client("lambda").invoke(FunctionName=os.environ["NOTIFICATION_FUNCTION_NAME"], InvocationType="Event",
                                  Payload=json.dumps({"notice": notice}).encode("utf-8"))

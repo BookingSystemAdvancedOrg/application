@@ -137,6 +137,59 @@ def test_every_owner_step_failing_is_alerted_once(env, notify, caplog):  # noqa:
     assert [x["Destination"]["ToAddresses"] for x in module._clients["ses"].calls] == [["anna@example.se"]]
 
 
+def _allowance_used_up(monkeypatch, module):
+    monkeypatch.setattr(module.sms_quota, "claim", lambda tenant_id, limit: (False, "2026-10"))
+    monkeypatch.setattr(module.sms_quota, "record_fallback", lambda tenant_id, month=None: True)
+
+
+def test_owner_sms_over_the_allowance_when_the_owner_email_failed_is_alerted(env, notify, caplog, monkeypatch):  # noqa: F811
+    # The owner's SMS is not sent (allowance used up) and the e-mail it would fall back to failed:
+    # the owner heard nothing, so the alert must fire (a dropped SMS is not "sent").
+    module, ses, sns = notify
+    _allowance_used_up(monkeypatch, module)
+    rejected = ClientError({"Error": {"Code": "MessageRejected", "Message": "no"}}, "SendEmail")
+
+    class FailingSes(FakeClient):
+        def send_email(self, **kw):
+            if kw["Destination"]["ToAddresses"] == ["agare@roma.se"]:
+                raise rejected
+            super().send_email(**kw)
+    module._clients["ses"] = FailingSes()
+    rid = body_of(create(env))["requestId"]
+    caplog.set_level(logging.INFO)
+    assert module.handler({"Records": [stream_record(c.load(LOC_A, rid), old={})]}, None) == \
+        {"batchItemFailures": []}
+    assert sns.calls == []
+    ((_, alert),) = _alerts(caplog)
+    assert alert["reason"] == "send_failed"
+
+
+def test_owner_sms_over_the_allowance_is_no_alert_when_the_owner_email_went_out(env, notify, caplog, monkeypatch):  # noqa: F811
+    module, ses, sns = notify
+    _allowance_used_up(monkeypatch, module)
+    rid = body_of(create(env))["requestId"]
+    caplog.set_level(logging.INFO)
+    assert module.handler({"Records": [stream_record(c.load(LOC_A, rid), old={})]}, None) == \
+        {"batchItemFailures": []}
+    assert sns.calls == []
+    assert [x["Destination"]["ToAddresses"] for x in ses.calls] == [["agare@roma.se"], ["anna@example.se"]]
+    assert _alerts(caplog) == []
+
+
+def test_a_phone_only_owner_over_the_allowance_is_alerted(env, notify, caplog, monkeypatch):  # noqa: F811
+    # No owner e-mail, only a textable phone, and the allowance is used up: nothing reaches the owner.
+    module, ses, sns = notify
+    _allowance_used_up(monkeypatch, module)
+    monkeypatch.setattr(module, "_owner_contacts", lambda *_: (None, "+46701234567"))
+    rid = body_of(create(env))["requestId"]
+    caplog.set_level(logging.INFO)
+    assert module.handler({"Records": [stream_record(c.load(LOC_A, rid), old={})]}, None) == \
+        {"batchItemFailures": []}
+    assert sns.calls == []
+    ((_, alert),) = _alerts(caplog)
+    assert alert["reason"] == "send_failed"
+
+
 def test_a_retried_owner_failure_is_no_alert(env, notify, caplog):  # noqa: F811
     module, ses, sns = notify
     tries = []

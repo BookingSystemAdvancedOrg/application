@@ -113,6 +113,18 @@ PURPOSE:
     create-pending-reservation texts a staff phone booking's card link
     (kind reservations.guarantee-link, counted as a booking SMS).
 
+    SMS allowance: every SMS sent here counts one against the restaurant's
+    smsPerMonth (plan limit, Booqy Console may override; calendar month,
+    Europe/Stockholm; shared/sms_quota.py, atomic counter in the finance
+    table, a fiction number held in the dev outbox counts nothing). When the
+    month's allowance is used up the SMS is not sent: the guest gets the
+    same message by e-mail when there is an address (the booking, order and
+    catering e-mails; a feature notice may carry ``fallbackEmail``), otherwise
+    it is dropped (a direct notice answers {"status": "dropped", "reason":
+    "sms_limit"}; with the e-mail {"status": "sent", "via": "email"}). The
+    miss is recorded (fellBack on the month's row). Orders still text both
+    messages (started, ready) within the allowance.
+
     Order SMS don't depend on tenant.notifications.sms - telling the guest
     the food is ready is what ordering is - but still go to Nordic numbers
     only. The same once-per-notice-id and 24 h rules apply.
@@ -151,7 +163,7 @@ AWS RESOURCE ACCESS:
     no-reply identity (also SES v2 SendEmail with raw content: the booking
     confirmation carries its .ics, same IAM action); sns:Publish (SMS,
     Resource "*" by AWS design); GetSecretValue on the link signing key;
-    UpdateItem on the finance table (counters); PutItem/DeleteItem on the
+    UpdateItem on the finance table (counters, and the SMSMONTH# allowance row); PutItem/DeleteItem on the
     request-guard table (sent markers); dev only: s3:PutObject on the mail outbox's outbox/* prefix.
 """
 
@@ -171,7 +183,7 @@ from boto3.dynamodb.types import TypeDeserializer
 from botocore.exceptions import BotoCoreError, ClientError
 
 from shared import catering, catering_messages, finance, manage_link, messages
-from shared import contracts, marketing, order_messages, orders, site, sms, tenant
+from shared import contracts, marketing, order_messages, orders, site, sms, sms_quota, tenant
 from shared import calendar_invite, dev_mail, dynamo
 
 logger = logging.getLogger()
@@ -364,7 +376,14 @@ def sms_allowed(phone):
     return isinstance(phone, str) and phone.startswith(sms.allowed_prefixes())
 
 
-def _send_sms(phone, text, tenant_row, location_id=None, kind="booking"):
+def _send_sms(phone, text, tenant_row, location_id=None, kind="booking", fallback=None):
+    """Sends one SMS and counts it (finance parts, and one of the restaurant's
+    smsPerMonth allowance). Returns "sms", or "email" / "dropped" when the
+    month's allowance is used up: then nothing is texted, ``fallback()`` (the
+    caller's way to give the guest the same message by e-mail, returning True
+    when the guest has it) is tried, and the miss is recorded
+    (shared/sms_quota.py). Without a fallback, or when it returns False, the
+    message is dropped (logged without contents)."""
     attributes = {"AWS.SNS.SMS.SMSType": {"DataType": "String", "StringValue": "Transactional"}}
     sender = (tenant_row.get("senderName") or "").strip()
     # Alphanumeric sender id: 1-11 letters/digits, at least one letter.
@@ -372,11 +391,20 @@ def _send_sms(phone, text, tenant_row, location_id=None, kind="booking"):
         attributes["AWS.SNS.SMS.SenderID"] = {"DataType": "String", "StringValue": sender.replace(" ", "")}
     bucket = _outbox_bucket()
     held = bool(bucket) and not dev_mail.deliver_sms(phone)  # dev: only fiction numbers are held back
-    if not held:
-        _client("sns").publish(PhoneNumber=phone, Message=text, MessageAttributes=attributes)
+    tenant_id = tenant_row.get("tenantId")
+    month = None
+    if not held:  # a held message is texted to nobody, so it uses none of the allowance
+        allowed, month = sms_quota.claim(tenant_id, sms_quota.limit_of(tenant_row))
+        if not allowed:
+            return _over_allowance(tenant_id, kind, month, fallback)
+        try:
+            _client("sns").publish(PhoneNumber=phone, Message=text, MessageAttributes=attributes)
+        except Exception:
+            sms_quota.release(tenant_id, month)  # a retried record must not use the slot twice
+            raise
     # Counted in parts (what the restaurant is invoiced for) and by type, on
     # the Swedish day: the invoice's period runs from the 25th to the 24th.
-    finance.count(tenant_row.get("tenantId"), location_id=location_id, day=finance.billing_day(),
+    finance.count(tenant_id, location_id=location_id, day=finance.billing_day(),
                   **finance.sms_counters(sms.parts(text), kind))
     if bucket:
         entry = {"channel": "sms", "to": phone, "from": sender or None, "text": text}
@@ -384,12 +412,25 @@ def _send_sms(phone, text, tenant_row, location_id=None, kind="booking"):
             # A fiction number (dev twin data): the outbox is the only record. A failure is
             # retryable like a failed publish.
             _to_outbox(bucket, entry)
-            return
+            return "sms"
         # A copy for the outbox - best effort, the SMS itself already went out.
         try:
             _to_outbox(bucket, entry)
         except (BotoCoreError, ClientError):
             logger.warning("could not copy the SMS to the dev mail outbox", exc_info=True)
+    return "sms"
+
+
+def _over_allowance(tenant_id, kind, month, fallback):
+    """The month's SMS allowance is used up: the guest gets the message by
+    e-mail when the caller can (fallback() is True), else it is dropped.
+    A failing fallback raises like any send, so the record is retried."""
+    by_email = bool(fallback()) if fallback else False
+    sms_quota.record_fallback(tenant_id, month)
+    outcome = "email" if by_email else "dropped"
+    logger.info(json.dumps({"smsAllowance": "used_up", "outcome": outcome, "kind": kind, "tenantId": tenant_id,
+                            "month": month}))
+    return outcome
 
 
 def _settings(tenant_row):
@@ -495,9 +536,12 @@ def _reservation(record):
                                 "reservationId": new.get("reservationId")}))
     if phone and sms_on:
         try:
-            _send_sms(phone, messages.guest_sms(kind, new, tenant_row, location, sms_link), tenant_row, location_id,
-                      kind="reminder" if kind == "reminder" else "booking")
-            sent.append("guest_sms")
+            # Over the month's allowance the guest has the same message by e-mail: the guest e-mail
+            # above (when there is an address) is that message.
+            if _send_sms(phone, messages.guest_sms(kind, new, tenant_row, location, sms_link), tenant_row,
+                         location_id, kind="reminder" if kind == "reminder" else "booking",
+                         fallback=lambda: "guest_email" in sent) == "sms":
+                sent.append("guest_sms")
         except (BotoCoreError, ClientError) as exc:
             if not sent and _retryable(exc):
                 raise Retry from exc
@@ -607,6 +651,20 @@ def _order(record):
         # the amounts, and a short SMS so a guest who only gave a phone number
         # (or does not read mail) still hears about it.
         wants_sms, wants_email = True, True
+
+    def order_email():
+        """The order e-mail, once: the SMS fallback when the month's allowance is used up (True
+        when the guest has it)."""
+        if "guest_email" in sent:
+            return True
+        if not new.get("customerEmail"):
+            return False
+        subject, text, html_body = order_messages.email(kind, new, tenant_row, location, link)
+        _send_email(new["customerEmail"], subject, text, html_body, source=source, reply_to=reply_to,
+                    tenant_id=tenant_row.get("tenantId"), location_id=location_id)
+        sent.append("guest_email")
+        return True
+
     steps = []
     if wants_email and new.get("customerEmail"):
         steps.append("email")
@@ -623,8 +681,9 @@ def _order(record):
                             tenant_id=tenant_row.get("tenantId"), location_id=location_id)
                 sent.append("guest_email")
             else:
-                _send_sms(phone, order_messages.sms(kind, new, tenant_row, location, link), tenant_row, location_id, kind="order")
-                sent.append("guest_sms")
+                if _send_sms(phone, order_messages.sms(kind, new, tenant_row, location, link), tenant_row,
+                             location_id, kind="order", fallback=order_email) == "sms":
+                    sent.append("guest_sms")
         except (BotoCoreError, ClientError) as exc:
             if not sent and _retryable(exc):
                 raise Retry from exc
@@ -716,6 +775,7 @@ def _catering(record):
         logger.info(json.dumps({"guestChannel": "guest_sms", "reason": "not_textable",
                                 "requestId": new.get("requestId"), "notice": kind}))
     steps = []
+    sent, done_before, unguarded = [], [], False  # the SMS fallbacks below read sent and done_before
     # Owner steps first: the owner has to act on these notices, so a transient
     # failure there retries the whole record while nothing has gone out yet.
     if owner_mail and owner_email:
@@ -728,7 +788,9 @@ def _catering(record):
                                    "requestId": new.get("requestId"), "tenantId": tenant_id}))
     if owner_sms and owner_phone:
         steps.append(("owner_sms", lambda: _send_sms(
-            owner_phone, catering_messages.owner_sms(kind, new, tenant_row, location, admin_link), tenant_row, location_id, kind="catering")))
+            owner_phone, catering_messages.owner_sms(kind, new, tenant_row, location, admin_link), tenant_row, location_id, kind="catering",
+            # the owner e-mail step carries the message, when it actually went out (now or on an earlier try)
+            fallback=lambda: "owner_email" in sent or "owner_email" in done_before)))
     elif owner_sms:
         # A landline or no phone: normal for e-mail-only owners, not an alert.
         logger.info(json.dumps({"ownerChannel": "owner_sms", "reason": "no_contact",
@@ -739,21 +801,24 @@ def _catering(record):
             source=source, reply_to=_reply_to(tenant_row, location), tenant_id=tenant_id, location_id=location_id)))
     if guest_sms and phone:
         steps.append(("guest_sms", lambda: _send_sms(
-            phone, catering_messages.guest_sms(kind, new, tenant_row, location, guest_link), tenant_row, location_id, kind="catering")))
+            phone, catering_messages.guest_sms(kind, new, tenant_row, location, guest_link), tenant_row, location_id, kind="catering",
+            # the guest e-mail step carries it, when it actually went out (now or on an earlier try)
+            fallback=lambda: "guest_email" in sent or "guest_email" in done_before)))
     # Each step has its own sent marker (with the guard table), so a retryable
     # failure after another step went out retries the record and the retry
     # skips what was already sent: neither side's message is lost or doubled.
     record_marker = _marker_key(_table_name_of(record.get("eventSourceARN")), record) \
         if os.environ.get("REQUEST_GUARD_TABLE_NAME") else None
-    sent, done_before, unguarded = [], [], False
     for name, send in steps:
         step = _claim_step(record_marker, name)
         if step is False:
             done_before.append(name)
             continue
         try:
-            send()
-            sent.append(name)
+            # An SMS over the allowance with no e-mail that went out reaches nobody: not "sent",
+            # so the owner alert below still fires.
+            if send() != "dropped":
+                sent.append(name)
             unguarded = unguarded or step is None
         except (BotoCoreError, ClientError) as exc:
             _release(step)
@@ -824,7 +889,7 @@ def _release(key):
 
 _NOTICE_KIND = re.compile(r"([a-z][a-z-]*)\.([a-z][a-z-]*)")
 _NOTICE_FIELDS = {"version", "kind", "tenantId", "locationId", "channel", "to", "subject", "text", "html",
-                  "replyTo"}
+                  "replyTo", "fallbackEmail"}
 
 
 def _notice_payload(notice):
@@ -874,7 +939,25 @@ def _direct_notice(notice):
                     source=_from_address(tenant_row, location), reply_to=reply_to, tenant_id=tenant_id,
                     location_id=location_id)
     else:
-        _send_sms(notice["to"], notice["text"], tenant_row, location_id, kind=kind)
+        fallback = None
+        if marketing.valid_email(notice.get("fallbackEmail")):  # a bad address never stops the SMS
+            # The month's SMS allowance is used up: the same text goes to the guest by e-mail.
+            def fallback():
+                _send_email(notice["fallbackEmail"], f"Meddelande från {messages.restaurant_name(tenant_row, location)}",
+                            notice["text"], None, source=_from_address(tenant_row, location),
+                            reply_to=[] if notice.get("replyTo") is None else
+                            _reply_to(tenant_row, location if notice["replyTo"] == "location" else None),
+                            tenant_id=tenant_id, location_id=location_id)
+                return True
+        outcome = _send_sms(notice["to"], notice["text"], tenant_row, location_id, kind=kind, fallback=fallback)
+        if outcome == "dropped":
+            logger.info(json.dumps({"directNotice": "dropped", "reason": "sms_limit", "kind": kind,
+                                    "tenantId": tenant_id}))
+            return {"status": "dropped", "reason": "sms_limit"}
+        if outcome == "email":
+            logger.info(json.dumps({"directNotice": "sent", "kind": kind, "channel": "email",
+                                    "reason": "sms_limit", "tenantId": tenant_id}))
+            return {"status": "sent", "via": "email"}
     logger.info(json.dumps({"directNotice": "sent", "kind": kind, "channel": notice["channel"],
                             "tenantId": tenant_id}))
     return {"status": "sent"}

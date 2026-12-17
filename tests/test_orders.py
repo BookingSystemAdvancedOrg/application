@@ -938,6 +938,41 @@ def test_start_without_a_nordic_phone_is_an_email(env, notify):
     assert mail["Message"]["Subject"]["Data"] == "Vi har börjat laga din beställning #1 - Roma Södermalm"
 
 
+def _finance_table(monkeypatch, used):
+    from shared import sms_quota
+    boto3.client("dynamodb", region_name=REGION).create_table(
+        TableName="test-finance", BillingMode="PAY_PER_REQUEST",
+        KeySchema=[{"AttributeName": "PK", "KeyType": "HASH"}, {"AttributeName": "SK", "KeyType": "RANGE"}],
+        AttributeDefinitions=[{"AttributeName": "PK", "AttributeType": "S"}, {"AttributeName": "SK", "AttributeType": "S"}])
+    monkeypatch.setenv("FINANCE_TABLE_NAME", "test-finance")
+    table = boto3.resource("dynamodb", region_name=REGION).Table("test-finance")
+    key = sms_quota.key(TENANT_A, sms_quota.month_key())
+    table.put_item(Item={**key, "used": used})
+    return table, key
+
+
+def test_both_order_sms_are_counted_and_over_the_allowance_each_goes_by_email(env, notify, monkeypatch):
+    module, ses, sns = notify
+    table, key = _finance_table(monkeypatch, 298)
+    created = place_and_pay(env)
+    set_status(env, created["orderId"], "preparing")
+    module.handler({"Records": [order_record(stored(env, created["orderId"]))]}, None)
+    set_status(env, created["orderId"], "ready")
+    module.handler({"Records": [order_record(stored(env, created["orderId"]))]}, None)
+    assert len(sns.calls) == 2 and table.get_item(Key=key)["Item"]["used"] == 300  # started and ready: both texted
+    # Used up: the next order's two messages are e-mails with the same content as the SMS notices.
+    created = place_and_pay(env)
+    set_status(env, created["orderId"], "preparing")
+    module.handler({"Records": [order_record(stored(env, created["orderId"]))]}, None)
+    set_status(env, created["orderId"], "ready")
+    module.handler({"Records": [order_record(stored(env, created["orderId"]))]}, None)
+    assert len(sns.calls) == 2
+    assert [c["Message"]["Subject"]["Data"] for c in ses.calls[-2:]] == [
+        "Vi har börjat laga din beställning #2 - Roma Södermalm", "Din beställning #2 är klar att hämta - Roma Södermalm"]
+    item = table.get_item(Key=key)["Item"]
+    assert item["used"] == 300 and item["fellBack"] == 2
+
+
 def test_same_notice_is_not_sent_twice(env, notify):
     module, ses, sns = notify
     item = stored(env, place_and_pay(env)["orderId"])

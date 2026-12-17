@@ -3,7 +3,7 @@
 
 from typing import Literal, NotRequired, TypedDict
 
-CONTRACTS_HASH = "01df8a9bc7dc"
+CONTRACTS_HASH = "957b4209b8d4"
 
 FEATURE_KEYS = ('reservations',
  'ordering',
@@ -49,8 +49,9 @@ FEATURE_IDS = {'reservations': 'reservations',
  'phoneAgent': 'phone-agent'}
 SITE_CONFIG_FEATURES = ('reservations', 'ordering', 'catering', 'marketing', 'giftCards', 'waitlist', 'events')
 
-LIMITS = {'phoneAgentMinutesPerMonth': {'feature': 'phoneAgent', 'min': 0, 'max': 100000, 'default': 0}}
-LimitKey = Literal["phoneAgentMinutesPerMonth"]
+LIMITS = {'phoneAgentMinutesPerMonth': {'feature': 'phoneAgent', 'min': 0, 'max': 100000, 'default': 0},
+ 'smsPerMonth': {'feature': 'reservations', 'min': 0, 'max': 100000, 'default': 300}}
+LimitKey = Literal["phoneAgentMinutesPerMonth", "smsPerMonth"]
 
 EVENT_BUS = "booqy-events"
 EVENT_COMMON_FIELDS = {'tenantId': 'string', 'occurredAt': 'datetime', 'version': 'int'}

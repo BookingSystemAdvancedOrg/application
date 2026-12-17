@@ -489,3 +489,25 @@ def test_get_shows_the_payment_methods_of_the_stripe_account(app):
     shared_tenant.reset_caches()
     body = body_of(module.handler(make_event(), None))
     assert body["stripe"]["paymentMethods"] == {"card": "active", "swish": "inactive", "klarna": "unrequested"}
+
+
+def test_get_shows_this_months_sms_used_and_limit(app, monkeypatch):
+    from shared import sms_quota
+    module, tenants = app
+    # No counter yet, no finance table: 0 used of the contract default.
+    usage = body_of(module.handler(make_event(), None))["smsUsage"]
+    assert usage["used"] == 0 and usage["limit"] == 300 and usage["fellBack"] == 0
+    assert usage["month"] == sms_quota.month_key() and usage["resetsOn"] > usage["month"]
+    boto3.client("dynamodb", region_name=REGION).create_table(
+        TableName="test-finance", BillingMode="PAY_PER_REQUEST",
+        KeySchema=[{"AttributeName": "PK", "KeyType": "HASH"}, {"AttributeName": "SK", "KeyType": "RANGE"}],
+        AttributeDefinitions=[{"AttributeName": "PK", "AttributeType": "S"}, {"AttributeName": "SK", "AttributeType": "S"}])
+    monkeypatch.setenv("FINANCE_TABLE_NAME", "test-finance")
+    finance = boto3.resource("dynamodb", region_name=REGION).Table("test-finance")
+    finance.put_item(Item={**sms_quota.key(TENANT_A, sms_quota.month_key()), "used": 240, "fellBack": 2})
+    finance.put_item(Item={**sms_quota.key(TENANT_B, sms_quota.month_key()), "used": 7})
+    tenants.update_item(Key={"PK": f"TENANT#{TENANT_A}", "SK": "PROFILE"},
+                        UpdateExpression="SET entitlements.limits = :l", ExpressionAttributeValues={":l": {"smsPerMonth": 600}})
+    shared_tenant.reset_caches()
+    usage = body_of(module.handler(make_event(), None))["smsUsage"]
+    assert (usage["used"], usage["limit"], usage["fellBack"]) == (240, 600, 2)  # its own row, not tenant B's

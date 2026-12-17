@@ -268,7 +268,8 @@ def send(ctx, item, now, actor, *, lambda_context=None):
         _close(account, previous["sessionId"])
     text = messages.card_link_sms(item, ctx.tenant, ctx.location, url, snapshot_of(item["cardNeeded"]))
     result, why, maybe = link_sms.send(ctx.tenant_id, item["locationId"], item["customerPhone"], text,
-                                        reservation_id=item["reservationId"], lambda_context=lambda_context)
+                                        reservation_id=item["reservationId"], lambda_context=lambda_context,
+                                        email=item.get("customerEmail"))
     if result == "sent":
         return stored, True, None
     # Best effort: staff see it did not go out (the send still counts). No

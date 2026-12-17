@@ -52,6 +52,8 @@ def test_run0_addendum_entries():
     assert "events" in contracts.SITE_CONFIG_FEATURES and "phoneAgent" not in contracts.SITE_CONFIG_FEATURES
     assert contracts.LIMITS["phoneAgentMinutesPerMonth"] == {"feature": "phoneAgent", "min": 0, "max": 100000,
                                                               "default": 0}
+    # Guest SMS per calendar month: on reservations (every plan has it), 300 when a tenant has none set.
+    assert contracts.LIMITS["smsPerMonth"] == {"feature": "reservations", "min": 0, "max": 100000, "default": 300}
     purge = contracts.HOOKS["tenant.purge"]["targets"]
     assert len(purge) == len(set(purge)) == 11
     assert set(purge) == {contracts.FEATURE_IDS[k] for k in contracts.NEW_FEATURE_KEYS}

@@ -10871,6 +10871,22 @@ components:
           description: Days to pay an emailed invoice (10 without a card, 30 when invoicing was agreed); null when the card is charged.
         pastDue:
           type: boolean
+    SmsUsage:
+      type: object
+      additionalProperties: false
+      required: [month, used, limit, fellBack, resetsOn]
+      description: >-
+        This calendar month's (Europe/Stockholm) guest SMS against the plan's
+        `smsPerMonth` allowance. Once `used` reaches `limit` no SMS is sent:
+        the guest gets the same message by e-mail when there is an address,
+        and each such message counts in `fellBack`. The count starts again on
+        `resetsOn`.
+      properties:
+        month: {type: string, example: '2026-12', description: yyyy-mm}
+        used: {type: integer, minimum: 0}
+        limit: {type: integer, minimum: 0, description: The plan limit or the operator's override.}
+        fellBack: {type: integer, minimum: 0, description: Messages that went by e-mail (or not at all) because the allowance was used up.}
+        resetsOn: {type: string, format: date}
     Tenant:
       type: object
       additionalProperties: false
@@ -10880,6 +10896,7 @@ components:
         - status
         - entitlements
         - locationCount
+        - smsUsage
         - stripe
         - domains
         - branding
@@ -10930,6 +10947,8 @@ components:
               description: e.g. reservations, ordering, catering, marketing.
         locationCount:
           type: integer
+        smsUsage:
+          $ref: '#/components/schemas/SmsUsage'
         stripe:
           type: object
           additionalProperties: false

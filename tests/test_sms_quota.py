@@ -111,3 +111,22 @@ def test_limit_of_reads_the_plan_limit_and_defaults_to_300():
     assert sms_quota.limit_of(row) == 300
     row = {**row, "entitlements": {**(row.get("entitlements") or {}), "limits": {"smsPerMonth": 1500}}}
     assert sms_quota.limit_of(row) == 1500
+
+
+def test_a_tenant_without_the_limit_reads_its_plan_row_not_the_contract_default(aws, monkeypatch):
+    # Rolled out before the console copied smsPerMonth to the tenant: Pro still gets 2500, Bas 600.
+    monkeypatch.setenv("TENANT_TABLE_NAME", "test-tenant")
+    ddb = boto3.client("dynamodb", region_name=REGION)
+    ddb.create_table(TableName="test-tenant", BillingMode="PAY_PER_REQUEST",
+                     KeySchema=[{"AttributeName": "PK", "KeyType": "HASH"}, {"AttributeName": "SK", "KeyType": "RANGE"}],
+                     AttributeDefinitions=[{"AttributeName": "PK", "AttributeType": "S"},
+                                           {"AttributeName": "SK", "AttributeType": "S"}])
+    plans = boto3.resource("dynamodb", region_name=REGION).Table("test-tenant")
+    plans.put_item(Item={"PK": "PLAN#starter", "SK": "PLAN", "limits": {"smsPerMonth": 600}})
+    plans.put_item(Item={"PK": "PLAN#growth", "SK": "PLAN", "limits": {"smsPerMonth": 2500}})
+    tenant.reset_caches()
+    assert sms_quota.limit_of(tenant_row(TENANT_A, planId="starter")) == 600
+    assert sms_quota.limit_of(tenant_row(TENANT_A, planId="growth")) == 2500
+    assert sms_quota.limit_of(tenant_row(TENANT_A, planId="growth", limits={"smsPerMonth": 10})) == 10   # own value wins
+    assert sms_quota.limit_of(tenant_row(TENANT_A, planId="free")) == 300     # no row (Free): the contract default
+    assert sms_quota.limit_of(tenant_row(TENANT_A)) == 300                    # no plan id

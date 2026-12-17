@@ -252,11 +252,39 @@ def ever_on(tenant_row: dict, key: str) -> bool:
     return bool((entitlements.get("features") or {}).get(key)) or key in (entitlements.get("featuresEver") or ())
 
 
+_plan_limits_cache: dict = {}
+
+
+def _plan_limits(plan_id) -> dict:
+    """`limits` of the PLAN#<planId> catalogue row (cached per container for
+    TENANT_CACHE_SECONDS); {} for Free, an unknown plan, no table or a read
+    that fails."""
+    table = os.environ.get("TENANT_TABLE_NAME")
+    if not table or not isinstance(plan_id, str) or not plan_id:
+        return {}
+    now = time.monotonic()
+    hit = _plan_limits_cache.get(plan_id)
+    if hit and hit[0] > now:
+        return hit[1]
+    try:
+        item = dynamo.table(table).get_item(Key={"PK": f"PLAN#{plan_id}", "SK": "PLAN"}).get("Item") or {}
+    except Exception:  # noqa: BLE001 - a missing catalogue row must not take a request down
+        logging.getLogger(__name__).warning("plan row %s not read", plan_id, exc_info=True)
+        return {}
+    limits = item.get("limits") if isinstance(item.get("limits"), dict) else {}
+    _plan_limits_cache[plan_id] = (now + _cache_seconds(), limits)
+    return limits
+
+
 def limit(tenant_row: dict, name: str) -> int:
-    """A plan limit (`entitlements.limits`); missing counts as the contract
-    default. An unknown name raises KeyError (a typo must not read as 0)."""
+    """A plan limit (`entitlements.limits`). Missing on the tenant (a limit
+    added to the catalogue after the plan was assigned, until the console's
+    daily catalogue step has copied it) reads the plan row's value, then the
+    contract default. An unknown name raises KeyError (a typo must not read as 0)."""
     default = contracts.LIMITS[name]["default"]
     value = ((tenant_row.get("entitlements") or {}).get("limits") or {}).get(name)
+    if value is None:
+        value = _plan_limits(tenant_row.get("planId")).get(name)
     return default if value is None else int(value)
 
 

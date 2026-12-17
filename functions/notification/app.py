@@ -775,6 +775,7 @@ def _catering(record):
         logger.info(json.dumps({"guestChannel": "guest_sms", "reason": "not_textable",
                                 "requestId": new.get("requestId"), "notice": kind}))
     steps = []
+    sent, done_before, unguarded = [], [], False  # the SMS fallbacks below read sent and done_before
     # Owner steps first: the owner has to act on these notices, so a transient
     # failure there retries the whole record while nothing has gone out yet.
     if owner_mail and owner_email:
@@ -788,7 +789,8 @@ def _catering(record):
     if owner_sms and owner_phone:
         steps.append(("owner_sms", lambda: _send_sms(
             owner_phone, catering_messages.owner_sms(kind, new, tenant_row, location, admin_link), tenant_row, location_id, kind="catering",
-            fallback=lambda: bool(owner_mail and owner_email))))  # the owner e-mail step carries the message
+            # the owner e-mail step carries the message, when it actually went out (now or on an earlier try)
+            fallback=lambda: "owner_email" in sent or "owner_email" in done_before)))
     elif owner_sms:
         # A landline or no phone: normal for e-mail-only owners, not an alert.
         logger.info(json.dumps({"ownerChannel": "owner_sms", "reason": "no_contact",
@@ -800,21 +802,23 @@ def _catering(record):
     if guest_sms and phone:
         steps.append(("guest_sms", lambda: _send_sms(
             phone, catering_messages.guest_sms(kind, new, tenant_row, location, guest_link), tenant_row, location_id, kind="catering",
-            fallback=lambda: bool(guest_mail and new.get("customerEmail")))))  # the guest e-mail step carries it
+            # the guest e-mail step carries it, when it actually went out (now or on an earlier try)
+            fallback=lambda: "guest_email" in sent or "guest_email" in done_before)))
     # Each step has its own sent marker (with the guard table), so a retryable
     # failure after another step went out retries the record and the retry
     # skips what was already sent: neither side's message is lost or doubled.
     record_marker = _marker_key(_table_name_of(record.get("eventSourceARN")), record) \
         if os.environ.get("REQUEST_GUARD_TABLE_NAME") else None
-    sent, done_before, unguarded = [], [], False
     for name, send in steps:
         step = _claim_step(record_marker, name)
         if step is False:
             done_before.append(name)
             continue
         try:
-            send()
-            sent.append(name)
+            # An SMS over the allowance with no e-mail that went out reaches nobody: not "sent",
+            # so the owner alert below still fires.
+            if send() != "dropped":
+                sent.append(name)
             unguarded = unguarded or step is None
         except (BotoCoreError, ClientError) as exc:
             _release(step)

@@ -292,6 +292,24 @@ def test_live_call_books_pending_and_texts_the_link_through_notification(live, l
     assert "guaranteePending" not in ended          # not a contract field: events.publish would refuse it
 
 
+def test_live_call_over_the_sms_allowance_releases_the_tables_and_asks_for_a_callback(live, monkeypatch):
+    # notification answers {"status": "dropped", "reason": "sms_limit"}: the caller has no e-mail, so the
+    # link did not go out and the booking must not hold the tables.
+    monkeypatch.setattr(shared_guarantee, "required", lambda location, tenant_row, party: party >= 4)
+    live.live._clients["invoke"] = PendingInvoke(live.invoke)
+    live.lam.answer = {"status": "dropped", "reason": "sms_limit"}
+    live.availability.set(TOMORROW, ["19:00"])
+    phone = Phone(live)
+    phone.say(LINES["sv"]["book"])
+    phone.say(LINES["sv"]["yes"])
+    reply = phone.say(LINES["sv"]["name"])
+    assert reply != copy.GUARANTEE_LINK_SENT["sv"]
+    assert [c for c in live.invoke.calls if c[0] == "mark-arrived"]          # tables freed at once
+    phone.hang_up()
+    row = phone.row()
+    assert row["outcome"] != "booked" and not row.get("guaranteePending")
+
+
 # --- the location switch -------------------------------------------------------------------------------
 
 def test_phone_guarantee_setting_is_validated_returned_and_kept(env):

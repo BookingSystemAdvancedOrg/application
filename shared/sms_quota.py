@@ -63,7 +63,8 @@ def key(tenant_id, month):
 
 
 def limit_of(tenant_row):
-    """The restaurant's SMS allowance per month (plan limit, else the contract default)."""
+    """The restaurant's SMS allowance per month: its own limit, else its plan row's
+    (until the console has copied the catalogue to it), else the contract default."""
     return tenant.limit(tenant_row, LIMIT_KEY)
 
 

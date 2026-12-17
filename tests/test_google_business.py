@@ -3,6 +3,7 @@ D1-D11, hooks, the hourly sync job, the review request flow and the
 two-tenant isolation suite. Google is the simulator."""
 
 import importlib.util
+import io
 import json
 import re
 from datetime import date, datetime, timedelta, timezone
@@ -526,7 +527,7 @@ def test_review_sent_once_with_consent_and_withdraw_link(env):
 def test_review_sms_goes_through_notification_not_sns(env, monkeypatch):
     monkeypatch.setenv("NOTIFICATION_FUNCTION_NAME", "dev-notification:live")
     invoked = []
-    env.jobs._clients["lambda"] = SimpleNamespace(invoke=lambda **kw: invoked.append(kw) or {"StatusCode": 202})
+    env.jobs._clients["lambda"] = SimpleNamespace(invoke=lambda **kw: invoked.append(kw) or sent_answer())
     monkeypatch.setattr(boto3, "client", lambda name, *a, **k: pytest.fail("direct SNS") if name == "sns"
                         else real_client(name, *a, **k))
     enable(env, channels=["sms"])
@@ -541,7 +542,7 @@ def test_review_sms_goes_through_notification_not_sns(env, monkeypatch):
     env.jobs.schedule_review({**detail, "guestKey": consent.subject(TENANT_A, "sms", phone), "channels": ["sms"]})
     assert fire(env) == "sent"
     assert len(invoked) == 1 and invoked[0]["FunctionName"] == "dev-notification:live"
-    assert invoked[0]["InvocationType"] == "Event"
+    assert invoked[0]["InvocationType"] == "RequestResponse"
     notice = json.loads(invoked[0]["Payload"])["notice"]
     assert notice["kind"] == "google-business.review-request" and notice["channel"] == "sms"
     assert notice["to"] == phone and notice["tenantId"] == TENANT_A and notice["locationId"] == LOC_A
@@ -552,6 +553,30 @@ def test_review_sms_goes_through_notification_not_sns(env, monkeypatch):
 real_client = boto3.client
 
 
+def sent_answer(**answer):
+    """What a RequestResponse invoke of notification returns (default: sent)."""
+    return {"StatusCode": 200, "Payload": io.BytesIO(json.dumps(answer or {"status": "sent"}).encode("utf-8"))}
+
+
+def test_review_sms_over_the_allowance_is_skipped_not_lost_or_retried(env, monkeypatch):
+    monkeypatch.setenv("NOTIFICATION_FUNCTION_NAME", "dev-notification:live")
+    answers = [sent_answer(status="dropped", reason="sms_limit")]
+    env.jobs._clients["lambda"] = SimpleNamespace(invoke=lambda **kw: answers.pop(0))
+    enable(env, channels=["sms"])
+    phone = "+46701234567"
+    detail = visit(email="")
+    boto3.resource("dynamodb", region_name=REGION).Table(RES_TABLE).update_item(
+        Key={"PK": f"LOCATION#{LOC_A}", "SK": "RESERVATION#res-1"}, UpdateExpression="SET customerPhone = :p",
+        ExpressionAttributeValues={":p": phone})
+    consent.grant(boto3.resource("dynamodb", region_name=REGION).Table(CONSENT_TABLE), tenant_id=TENANT_A,
+                  restaurant="Bistro", version=consent.CURRENT, channels=["sms"], phone=phone, location_id=LOC_A,
+                  source="booking", ref="res-1")
+    env.jobs.schedule_review({**detail, "guestKey": consent.subject(TENANT_A, "sms", phone), "channels": ["sms"]})
+    assert fire(env) == "skipped:sms_limit"
+    assert not any(t == "ReviewRequest.Sent" for t, _ in env.published)
+    assert fire(env) == "done"          # no retry of a request that the allowance stopped
+
+
 def test_review_sms_invoke_failure_releases_the_job_for_a_retry(env, monkeypatch):
     monkeypatch.setenv("NOTIFICATION_FUNCTION_NAME", "dev-notification:live")
     invoked = []
@@ -560,7 +585,7 @@ def test_review_sms_invoke_failure_releases_the_job_for_a_retry(env, monkeypatch
         invoked.append(kw)
         if len(invoked) == 1:
             raise ClientError({"Error": {"Code": "TooManyRequestsException", "Message": "x"}}, "Invoke")
-        return {"StatusCode": 202}
+        return sent_answer()
 
     env.jobs._clients["lambda"] = SimpleNamespace(invoke=invoke)
     enable(env, channels=["sms"])

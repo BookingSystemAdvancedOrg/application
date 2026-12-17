@@ -12,6 +12,7 @@ right after a run. Credentials stay in this process (frozen environment variable
 
 from __future__ import annotations
 
+import io
 import json
 from contextlib import contextmanager
 from types import SimpleNamespace
@@ -56,6 +57,8 @@ class _GuardedLambda:
     def invoke(self, **kwargs):
         if "notification" in str(kwargs.get("FunctionName", "")):
             self.calls.append(json.loads(kwargs["Payload"]))
+            if kwargs.get("InvocationType") == "RequestResponse":
+                return {"StatusCode": 200, "Payload": io.BytesIO(b'{"status": "sent"}')}
             return {"StatusCode": 202}
         return self.real.invoke(**kwargs)
 
@@ -90,7 +93,7 @@ def dev_world(tenant: dict | None = None, *, now_ms=lambda: 0, glosses=None, lan
         invoker = _RecordingInvoker(lambda_invoker(lam))
         invoke = TimedInvoker(invoker, now_ms)
         live._clients.update({"voice": GatewayVoice(), "telephony": sup.SimulatedTelephony(), "invoke": invoke,
-                              "lambda": lam})
+                              "lambda": lam, "noticeLambda": lam})
         mp.setattr(live, "_endpoint_key", lambda: "dev-world-key")
         res = session.resource("dynamodb")
         table = res.Table(DEV_ENV["PHONE_AGENT_TABLE_NAME"])

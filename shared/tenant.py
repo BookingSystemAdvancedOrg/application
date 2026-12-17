@@ -452,3 +452,4 @@ def reset_caches() -> None:
     """Tests only."""
     _tenant_cache.clear()
     _location_tenant_cache.clear()
+    _plan_limits_cache.clear()

@@ -327,6 +327,11 @@ def render_appendix_html(request_id, appendix):
                  f"<td><strong>{_e(sig.get('name'))}</strong></td>"
                  f"<td>{_e(_METHODS.get(sig.get('method'), sig.get('method')))}{ref}</td>"
                  f"<td>{_signed_at(sig.get('signedAt'))}</td></tr>")
+    sigs = appendix.get("signatures") or []
+    if sigs and all(sig.get("method") == "bankid" for sig in sigs):
+        method_text = "Signeras med BankID via Booqy (IT Hjälparna Nordic AB). Restaurangen är den som lämnar offerten."
+    else:
+        method_text = "Signeringsmetod anges per part i tabellen ovan. Restaurangen är den som lämnar offerten."
     css = PAGE_CSS + BASE_CSS
     return f"""<!doctype html><html lang="sv"><head><meta charset="utf-8"><style>{css}</style></head><body>
 <h1>Signaturer</h1>
@@ -335,7 +340,7 @@ def render_appendix_html(request_id, appendix):
 <tbody>{rows}</tbody></table>
 <div class="box">Dokumentets SHA-256 (offerten före denna bilaga, det dokument som signerades):<br>
 <span style="font-family: 'DejaVu Sans Mono', monospace; font-size: 8pt">{_e(appendix.get('pdfSha256'))}</span></div>
-<p style="margin-top:6mm">Signeras med BankID via Booqy (IT Hjälparna Nordic AB). Restaurangen är den som lämnar offerten.</p>
+<p style="margin-top:6mm">{method_text}</p>
 <p class="muted">Signaturbevisen (BankID:s signatur och OCSP-svar) sparas låsta hos Booqy
 tillsammans med offerten.</p>
 </body></html>"""

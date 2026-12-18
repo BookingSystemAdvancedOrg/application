@@ -460,3 +460,16 @@ def test_the_appendix_page_is_swedish_and_has_no_page_counter(cf):
     assert "Signaturer" in html and "Enkelt godkännande" in html and "Anna &lt;b&gt;" in html
     assert "9 december 2026 kl. 14:05:00" in html and "counter(pages)" not in html
     assert "\u2014" not in html and "\u2013" not in html
+
+
+def test_the_appendix_only_claims_bankid_when_every_row_used_bankid(cf):
+    render = cf.m["document"].render_appendix_html
+    mixed = render("abc123", {"offerVersion": 1, "pdfSha256": "a" * 64, "signatures": [
+        {"role": "customer", "name": "Anna", "method": "simple_acceptance", "signedAt": "2026-12-09T13:05:00Z"},
+        {"role": "restaurant", "name": "Bo", "method": "bankid", "signedAt": "2026-12-19T13:05:00Z"}]})
+    assert "Signeras med BankID via Booqy" not in mixed
+    assert "Enkelt godkännande" in mixed and "BankID via Booqy" in mixed
+    both = render("abc123", {"offerVersion": 1, "pdfSha256": "a" * 64, "signatures": [
+        {"role": "customer", "name": "Anna", "method": "bankid", "signedAt": "2026-12-09T13:05:00Z"},
+        {"role": "restaurant", "name": "Bo", "method": "bankid", "signedAt": "2026-12-19T13:05:00Z"}]})
+    assert "Signeras med BankID via Booqy (IT Hjälparna Nordic AB)" in both

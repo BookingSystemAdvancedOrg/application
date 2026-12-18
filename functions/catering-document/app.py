@@ -184,7 +184,7 @@ def render_html(doc, restaurant):
 <p class="muted">Alla priser i svenska kronor inklusive moms. {payment}</p>
 {message}{terms}
 <h2>Godkännande</h2>
-<p>Avtalet blir bindande när både restaurangen och kunden har signerat den här versionen av offerten.
+<p>Signeras med BankID via Booqy. Avtalet blir bindande när både restaurangen och kunden har signerat den här versionen av offerten.
 Restaurangen signerar först. Ändras offerten efter att den skickats skapas en ny version och tidigare
 signaturer gäller inte.</p>
 <div class="sign"><div>Restaurangen<br>{_e(seller.get('name'))}</div><div>Kunden<br>{who}</div></div>
@@ -290,7 +290,7 @@ def render_v2(doc, restaurant):
 <p class="muted">Alla belopp i svenska kronor. {payment}</p>
 {message}{terms}
 <h2>Godkännande</h2>
-<p>{order_text} Ändras offerten efter att den skickats skapas en ny version och tidigare signaturer gäller inte.</p>
+<p>Signeras med BankID via Booqy. {order_text} Ändras offerten efter att den skickats skapas en ny version och tidigare signaturer gäller inte.</p>
 <div class="sign">{blocks}</div>
 <p class="muted" style="margin-top:8mm">Förfrågan {_e(doc.get('requestId'))}</p>
 </body></html>"""
@@ -303,7 +303,7 @@ def render_pdf(page_html):
 
 
 _ROLE_NAMES = {"customer": "Kund", "restaurant": "Restaurang"}
-_METHODS = {"bankid": "BankID", "simple_acceptance": "Enkelt godkännande", "simulator": "Simulator (test)"}
+_METHODS = {"bankid": "BankID via Booqy", "simple_acceptance": "Enkelt godkännande", "simulator": "Simulator (test)"}
 _STOCKHOLM = ZoneInfo("Europe/Stockholm")
 
 
@@ -335,7 +335,8 @@ def render_appendix_html(request_id, appendix):
 <tbody>{rows}</tbody></table>
 <div class="box">Dokumentets SHA-256 (offerten före denna bilaga, det dokument som signerades):<br>
 <span style="font-family: 'DejaVu Sans Mono', monospace; font-size: 8pt">{_e(appendix.get('pdfSha256'))}</span></div>
-<p class="muted" style="margin-top:6mm">Signaturbevisen (BankID:s signatur och OCSP-svar) sparas låsta hos Booqy
+<p style="margin-top:6mm">Signeras med BankID via Booqy (IT Hjälparna Nordic AB). Restaurangen är den som lämnar offerten.</p>
+<p class="muted">Signaturbevisen (BankID:s signatur och OCSP-svar) sparas låsta hos Booqy
 tillsammans med offerten.</p>
 </body></html>"""
 

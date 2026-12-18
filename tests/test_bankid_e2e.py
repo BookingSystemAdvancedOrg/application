@@ -240,7 +240,7 @@ def test_both_parties_sign_with_bankid_through_the_real_handlers(cf, notify, cus
     assert sent_sign["web"] == {"referringDomain": "roma.example.se", "userAgent": "E2E-Agent/1"}
     assert base64.b64decode(sent_sign["userNonVisibleData"]).decode() == f"sha256:{s['pdfSha256']}"
     shown = base64.b64decode(sent_sign["userVisibleData"]).decode()
-    assert "Jag godkänner offerten och villkoren." in shown and s["pdfSha256"][:32] in shown
+    assert "Jag godkänner offerten och villkoren och signerar via Booqy." in shown and s["pdfSha256"][:32] in shown
     assert body_of(guest(cf, "GET", "", rid, token))["signingOpen"] is True
 
     first = guest_poll(cf, rid, token)
@@ -282,7 +282,7 @@ def test_both_parties_sign_with_bankid_through_the_real_handlers(cf, notify, cus
     started = restaurant(cf, "POST", "/restaurant-sign", rid, headers=edge, source_ip="130.176.0.1")
     assert set(started) == {"kind", "autoStartToken", "qrData"} and started["autoStartToken"] == "ast-order-2"
     assert bank.calls[-1][1]["endUserIp"] == KARL["ip"]
-    assert "Restaurangen godkänner offerten." in base64.b64decode(bank.calls[-1][1]["userVisibleData"]).decode()
+    assert "Restaurangen godkänner offerten och signerar via Booqy." in base64.b64decode(bank.calls[-1][1]["userVisibleData"]).decode()
     assert restaurant(cf, "GET", "", rid)["signingOpen"] is True
     poll = dict(headers=edge, source_ip="130.176.0.1")
     first = restaurant(cf, "POST", "/restaurant-sign/status", rid, **poll)

@@ -850,7 +850,7 @@ def test_bankid_rp_api_calls(env, monkeypatch):
     assert staff(env, "POST", "/restaurant-sign", request_id=rid)["statusCode"] == 200
     assert body_of(staff(env, "POST", "/restaurant-sign/status", request_id=rid))["state"] == "signed"
     restaurant_text = base64.b64decode(calls[0][1]["userVisibleData"]).decode()
-    assert "Restaurangen godkänner offerten." in restaurant_text
+    assert "Restaurangen godkänner offerten och signerar via Booqy." in restaurant_text
     sends_to_customer(env, rid)
     calls.clear()
     start = body_of(guest(env, "POST", "/sign", rid, token))

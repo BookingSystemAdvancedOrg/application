@@ -156,11 +156,11 @@ def guest_email(kind, item, tenant_row, location, link):
             f"Uppdaterad cateringoffert från {name}" if revised else f"Din cateringoffert från {name}",
             _revised_lead(item, name) + (
                 (f"Här är offerten för catering {when}, totalt {total} inkl. moms. Läs den och signera med "
-                 f"BankID, eller be om ändringar, via länken nedan. Sista dag att signera är "
+                 f"BankID via Booqy, eller be om ändringar, via länken nedan. Sista dag att signera är "
                  f"{_valid_until(item)}. Restaurangen signerar efter dig. Avtalet blir bindande när båda har "
                  "signerat.") if cf else
                 (f"Här är offerten för catering {when}, totalt {total} inkl. moms. Restaurangen har signerat den. "
-             f"Du godkänner den genom att signera med BankID - eller ber om ändringar - via länken nedan. "
+             f"Du godkänner den genom att signera med BankID via Booqy - eller ber om ändringar - via länken nedan. "
              f"Sista dag att signera är {_valid_until(item)}. "
              "Priset är bindande först när du har signerat.")),
             "Visa och signera offerten"),
@@ -282,9 +282,9 @@ def guest_sms(kind, item, tenant_row, location, link):
             f"{name}: Din cateringoffert ({_when(item)}, {_total(item)}) är uppdaterad (version "
             f"{_offer_version(item)})."
             + (" Din tidigare signatur gäller inte längre." if (item.get("notice") or {}).get("resign") else "")
-            + f" Signera med BankID: {link}"
+            + f" Signera med BankID via Booqy: {link}"
             if _revised(item) else
-            f"{name}: Din cateringoffert ({_when(item)}, {_total(item)}) är klar. Signera med BankID: {link}"),
+            f"{name}: Din cateringoffert ({_when(item)}, {_total(item)}) är klar. Signera med BankID via Booqy: {link}"),
         "catering_sign_reminder": f"{name}: Påminnelse - din cateringoffert ({_when(item)}) väntar på din "
                                   f"signatur: {link}",
         "catering_declined": f"{name}: Tyvärr kan vi inte ta emot din cateringbeställning {_when(item)}. "

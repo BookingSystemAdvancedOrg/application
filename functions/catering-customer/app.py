@@ -11,8 +11,7 @@ TRIGGER:
                                        {"kind": "bankid", autoStartToken, qrData} or {"kind": "redirect", url}
     POST .../customer/sign/status      poll the signing (QR code, hints, result), also after the redirect back;
                                        ?qr=1: only a fresh qrData and the stored hint, no BankID collect
-    POST .../customer/accept           simple acceptance without BankID, where the restaurant allows it:
-                                       {"name", "role"?, "confirmAuthority"?, "acceptTerms": true}
+    POST .../customer/accept           retired: always 409 acceptance_not_allowed (BankID is the only way to sign)
     POST .../customer/checkout         private guest: pay the signed offer (Stripe Checkout);
                                        {"embedded": true} -> {clientSecret, stripeAccount}
                                        for the site's Payment Element, else {checkoutUrl};
@@ -205,24 +204,10 @@ def _sign_status(event):
 
 
 def _accept(event):
-    ctx, item = _context(event)
-    data = http.body(event, allowed={"name", "role", "confirmAuthority", "acceptTerms", "offerVersion"})
-    if not c.settings_of(ctx.location)["allowSimpleAcceptance"]:
-        raise c.InvalidState("acceptance_not_allowed")
-    _open_for_guest(item, "not_signable")
-    _same_version(item, data)
-    if data.get("acceptTerms") is not True:
-        raise ValueError("acceptTerms must be true")
-    signer = {"name": c.text(data.get("name"), "name", required=True, max_length=120)}
-    if item.get("customerType") == c.COMPANY:
-        if data.get("confirmAuthority") is not True:
-            raise ValueError("confirmAuthority must be true")
-        signer.update(role=c.text(data.get("role"), "role", required=True, max_length=80), authorityConfirmed=True)
-    _offer_still_valid(item, ctx.location, c.now_utc())
-    _binding_checks(item, ctx.location, c.now_utc())
-    _guard(event, item, "accept")
-    sign.accept(item, signer, http.source_ip(event), http.header(event, "user-agent"))
-    return http.respond(200, _view_of(ctx, c.load(item["locationId"], item["requestId"])))
+    """Retired 2026-12-18: every offer is signed with BankID (through Booqy). The route stays
+    so an old guest site gets a clear refusal; nothing is recorded."""
+    _context(event)
+    raise c.InvalidState("acceptance_not_allowed")
 
 
 def _expire_previous(item):

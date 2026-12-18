@@ -294,7 +294,7 @@ def test_the_webhook_without_a_provider_answers_200_and_records_nothing(env, cap
 
 # --- what the signer sees --------------------------------------------------------------
 
-ORDER = {"pdfSha256": "ab" * 32, "summary": "# Cateringoffert från Roma Södermalm\n\nSäljare: Roma AB\n\n"
+ORDER = {"pdfSha256": "ab" * 32, "summary": "# Cateringoffert via Booqy\n\nFrån: Roma Södermalm\n\nSäljare: Roma AB\n\n"
          "Kund: Anna Svensson\n\nLeverans: 2026-12-20 kl 12:00\n\nGäster: 40\n\nTotalt: 5 000 kr inkl. moms\n\n"
          "Sista dag att signera: 2026-12-15\n\nOffertversion: 1"}
 
@@ -302,11 +302,11 @@ ORDER = {"pdfSha256": "ab" * 32, "summary": "# Cateringoffert från Roma Söderm
 def test_visible_text_is_simple_markdown_with_the_hash_and_the_role():
     text = signing._visible_text(ORDER, "customer")
     paragraphs = text.split("\n\n")
-    assert paragraphs[0] == "# Cateringoffert från Roma Södermalm"
+    assert paragraphs[:2] == ["# Cateringoffert via Booqy", "Från: Roma Södermalm"]
     assert "Gäster: 40" in paragraphs and "Totalt: 5 000 kr inkl. moms" in paragraphs
     assert paragraphs[-3:] == ["## Signering", f"Dokument-ID (SHA-256): {'ab' * 16}",
-                               "Jag godkänner offerten och villkoren."]
-    assert signing._visible_text(ORDER, "restaurant").endswith("Restaurangen godkänner offerten.")
+                               "Jag godkänner offerten och villkoren och signerar via Booqy."]
+    assert signing._visible_text(ORDER, "restaurant").endswith("Restaurangen godkänner offerten och signerar via Booqy.")
     assert all(line.strip() == line for line in text.splitlines())
 
 
@@ -314,7 +314,7 @@ def test_visible_text_is_capped_on_a_paragraph_and_keeps_the_role():
     long = {**ORDER, "summary": "# Cateringoffert\n\n" + "\n\n".join(f"Rad {i}: " + "x" * 60 for i in range(60))}
     text = signing._visible_text(long, "customer")
     assert len(text) <= signing.VISIBLE_MAX
-    assert text.endswith("Jag godkänner offerten och villkoren.") and "\n\nRad " in text
+    assert text.endswith("Jag godkänner offerten och villkoren och signerar via Booqy.") and "\n\nRad " in text
     assert "xxxxx\n\n## Signering" in text  # cut between paragraphs, never inside one
 
 
@@ -338,7 +338,7 @@ def test_bankid_gets_base64_utf8_visible_data_and_the_full_hash(secret, monkeypa
     assert base64.b64decode(body["userNonVisibleData"]).decode() == f"sha256:{'ab' * 32}"
 
 
-def test_the_offer_summary_heads_with_the_restaurant(env, monkeypatch):  # noqa: F811
+def test_the_offer_summary_heads_with_booqy_and_names_the_restaurant(env, monkeypatch):  # noqa: F811
     seen = []
     real = signing.create_order
 
@@ -349,7 +349,7 @@ def test_the_offer_summary_heads_with_the_restaurant(env, monkeypatch):  # noqa:
     sent_offer(env, sign=False)
     (summary,) = seen
     lines = summary.split("\n\n")
-    assert lines[0] == "# Cateringoffert från Roma Södermalm"
+    assert lines[:2] == ["# Cateringoffert via Booqy", "Från: Roma Södermalm"]
     assert "Säljare: Roma AB" in lines and "Kund: Anna Svensson" in lines and lines[-1] == "Offertversion: 1"
 
 

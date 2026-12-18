@@ -75,11 +75,11 @@ def test_raising_the_limit_lets_more_through(aws):
     assert sms_quota.claim(TENANT_A, 5, DEC)[0]
 
 
-def test_concurrent_claims_never_pass_the_limit(aws):
-    from concurrent.futures import ThreadPoolExecutor
-    with ThreadPoolExecutor(8) as pool:
-        results = list(pool.map(lambda _: sms_quota.claim(TENANT_A, 5, DEC)[0], range(20)))
-    assert sum(results) == 5
+def test_claims_past_the_limit_are_refused_by_the_condition(aws):
+    # Atomicity under concurrency is DynamoDB's conditional write; moto is not
+    # thread safe, so this checks the condition itself, one claim at a time.
+    results = [sms_quota.claim(TENANT_A, 5, DEC)[0] for _ in range(20)]
+    assert results == [True] * 5 + [False] * 15
     assert aws.get_item(Key=KEY)["Item"]["used"] == 5
 
 

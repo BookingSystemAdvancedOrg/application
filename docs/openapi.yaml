@@ -7858,7 +7858,7 @@ paths:
         - Catering
       summary: The guest's view
       operationId: getCateringRequestAsGuest
-      description: 'Magic link: the token from the link in the X-Order-Token header (wrong token: 404). canSign once the version is sent (customer first: at once; legacy: once the restaurant has signed); canAccept where simple acceptance is allowed; customerSigned once the guest has signed (status customer_signed until the restaurant signs). Never a per-dish price: request and offer are guest projections (dishes with portions, fee lines, totalExVat, vat, total). invoiceDueDate for companies, payBy for private guests once binding.'
+      description: 'Magic link: the token from the link in the X-Order-Token header (wrong token: 404). canSign once the version is sent (customer first: at once; legacy: once the restaurant has signed); customerSigned once the guest has signed (status customer_signed until the restaurant signs). Never a per-dish price: request and offer are guest projections (dishes with portions, fee lines, totalExVat, vat, total). invoiceDueDate for companies, payBy for private guests once binding.'
       security: []
       x-required-groups: []
       responses:
@@ -7944,9 +7944,10 @@ paths:
     post:
       tags:
         - Catering
-      summary: Accept without BankID
+      summary: Accept without BankID (retired)
       operationId: acceptCateringOffer
-      description: 'Simple acceptance (off by default per restaurant): name, and for a company role and confirmAuthority. Name, time, IP, user agent and the PDF hash are stored as locked evidence. Limited per request and IP (429).'
+      deprecated: true
+      description: 'Retired 2026-12-18: every catering offer is signed with BankID through Booqy (POST .../customer/sign). Always answers 409 acceptance_not_allowed and records nothing; the body is ignored.'
       security: []
       x-required-groups: []
       requestBody:
@@ -9644,7 +9645,7 @@ components:
     CateringSettings:
       type: object
       additionalProperties: true
-      description: 'cateringSettings (shared/catering.py DEFAULT_SETTINGS): minGuests, leadTimeRules [{fromGuests, toGuests, days}], deliveryBands [{upToKm, price}], maxDeliveryKm, originAddress, defaultServiceIncluded, ownerReminderHours, signReminderDaysBefore, dayBeforeReminder, allowSimpleAcceptance, cleaningFeePerTray (whole kr per GN pan returned not cleaned, 0-10000, default 99), offerValidDays (days from sending for "Sista dag att signera", default 7), paymentTermsDays (days after Leverans for "Fakturan ska vara betald senast", companies, default 30), terms, ... The public GET shows cleaningFeePerTray; cleaningFee (a legacy fixed fee in kr) is still accepted and stored for older admins but no new offer uses it and it is not public.'
+      description: 'cateringSettings (shared/catering.py DEFAULT_SETTINGS): minGuests, leadTimeRules [{fromGuests, toGuests, days}], deliveryBands [{upToKm, price}], maxDeliveryKm, originAddress, defaultServiceIncluded, ownerReminderHours, signReminderDaysBefore, dayBeforeReminder, cleaningFeePerTray (whole kr per GN pan returned not cleaned, 0-10000, default 99), offerValidDays (days from sending for "Sista dag att signera", default 7), paymentTermsDays (days after Leverans for "Fakturan ska vara betald senast", companies, default 30), terms, ... The public GET shows cleaningFeePerTray; cleaningFee (a legacy fixed fee in kr) is still accepted and stored for older admins but no new offer uses it and it is not public. allowSimpleAcceptance (retired 2026-12-18, BankID is the only way to sign) is ignored when sent and never returned.'
       properties:
         cleaningFeePerTray: {type: integer, minimum: 0, maximum: 10000, description: 'Kronor per GN pan (bleck).'}
         cleaningFee: {type: integer, minimum: 0, maximum: 100000, deprecated: true, description: 'Legacy fixed fee (kr); owner PUT only.'}
@@ -9833,7 +9834,7 @@ components:
     CateringGuestView:
       type: object
       additionalProperties: true
-      description: 'The guest''s fields (status may be customer_signed: the guest signed, the restaurant signs next), request (CateringQuote, the guest projection), the current offer {version, lines [{name, quantity, kind}], deliveryFee, discountPercent, equipmentReturn, cleaningTrays?, cleaningFeePerTray?, cleaningFee, totalExVat, vat, vatRate, total, validUntil, invoiceDueDate? (company), deliveryDate, deliveryTime, message, terms, documentHash, sentAt}, canSign, canAccept, signingOpen (a BankID order the guest started under 3 minutes ago is still open, or its signature is saved but not yet recorded: poll sign/status once on load and when the page becomes visible again), canPay, customerSigned, signOrder (customer_first; absent = legacy), invoiceDueDate (company), payBy (private, once binding), paymentTermsDays (company, older sites), documents [offer, signed], signedBy, signedMethod, paidWith (PaidWith). Never a unitPrice, pricePerPortion, pricePerGuest, subtotal or offer.totals.'
+      description: 'The guest''s fields (status may be customer_signed: the guest signed, the restaurant signs next), request (CateringQuote, the guest projection), the current offer {version, lines [{name, quantity, kind}], deliveryFee, discountPercent, equipmentReturn, cleaningTrays?, cleaningFeePerTray?, cleaningFee, totalExVat, vat, vatRate, total, validUntil, invoiceDueDate? (company), deliveryDate, deliveryTime, message, terms, documentHash, sentAt}, canSign, signingOpen (a BankID order the guest started under 3 minutes ago is still open, or its signature is saved but not yet recorded: poll sign/status once on load and when the page becomes visible again), canPay, customerSigned, signOrder (customer_first; absent = legacy), invoiceDueDate (company), payBy (private, once binding), paymentTermsDays (company, older sites), documents [offer, signed], signedBy, signedMethod, paidWith (PaidWith). Never a unitPrice, pricePerPortion, pricePerGuest, subtotal or offer.totals.'
     CateringDishInput:
       type: object
       additionalProperties: false

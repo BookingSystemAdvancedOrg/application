@@ -11,16 +11,9 @@ import pytest
 
 from shared import bankid, signing
 from shared import catering as c
-from test_catering import (BUCKET, COMPANY, LOC_A, LOCATION_TABLE, OFFER, REGION, SETTINGS, TENANT_A, body_of, create,
+from test_catering import (BUCKET, LOC_A, LOCATION_TABLE, OFFER, REGION, SETTINGS, TENANT_A, body_of, create,
                            env, guest, location_item, restaurant_signs, sends_to_customer, sent_offer,
                            staff)  # noqa: F401 - env fixture
-
-
-def allow_acceptance(env):  # noqa: F811
-    env.res.Table(LOCATION_TABLE).put_item(Item=location_item(TENANT_A, LOC_A, cateringSettings={
-        **SETTINGS, "allowSimpleAcceptance": True}))
-    from shared import tenant
-    tenant.reset_caches()
 
 
 def use_redirect_provider(env):  # noqa: F811
@@ -35,40 +28,22 @@ def webhook(env, rid, token, body=None):  # noqa: F811
     return env.m["signing-webhook"].handler(event, None)
 
 
-def test_simple_acceptance_is_off_by_default_and_needs_the_restaurant_first(env):  # noqa: F811
+def test_bankid_is_the_only_way_to_accept(env):  # noqa: F811
     rid, token = sent_offer(env)
+    view = body_of(guest(env, "GET", "", rid, token))
+    assert view["canSign"] is True and "canAccept" not in view
+    for body in ({"name": "Anna Svensson", "acceptTerms": True}, {"name": "Anna Svensson"}, {}):
+        response = guest(env, "POST", "/accept", rid, token, body)
+        assert response["statusCode"] == 409 and body_of(response) == err("acceptance_not_allowed")
+    assert c.load(LOC_A, rid)["status"] == "offer_sent" and not c.load(LOC_A, rid).get("signature")
+    # a restaurant that still has the retired switch stored gets no way around it either
+    env.res.Table(LOCATION_TABLE).put_item(Item=location_item(TENANT_A, LOC_A, cateringSettings={
+        **SETTINGS, "allowSimpleAcceptance": True}))
+    from shared import tenant
+    tenant.reset_caches()
     response = guest(env, "POST", "/accept", rid, token, {"name": "Anna Svensson", "acceptTerms": True})
     assert response["statusCode"] == 409 and body_of(response) == err("acceptance_not_allowed")
-    allow_acceptance(env)
-    other, other_token = sent_offer(env, sign=False, phone="0701234568", email="b@example.se")
-    response = guest(env, "POST", "/accept", other, other_token, {"name": "Bo", "acceptTerms": True})
-    assert body_of(response) == err("awaiting_restaurant")
-
-
-def test_private_guest_accepts_without_bankid(env):  # noqa: F811
-    allow_acceptance(env)
-    rid, token = sent_offer(env)
-    assert body_of(guest(env, "GET", "", rid, token))["canAccept"] is True
-    assert guest(env, "POST", "/accept", rid, token, {"name": "Anna Svensson"})["statusCode"] == 400
-    view = body_of(guest(env, "POST", "/accept", rid, token, {"name": "Anna Svensson", "acceptTerms": True}))
-    assert view["status"] == "signed" and view["signedBy"] == "Anna Svensson" and view["canPay"] is True
-    item = c.load(LOC_A, rid)
-    assert item["signature"]["method"] == "simple_acceptance" and item["notice"]["type"] == "catering_signed"
-    s3 = boto3.client("s3", region_name=REGION)
-    evidence = json.loads(s3.get_object(Bucket=BUCKET, Key=item["signature"]["evidenceKey"])["Body"].read())
-    assert evidence["ip"] == "203.0.113.9" and evidence["pdfSha256"] == item["signing"]["pdfSha256"]
-    assert evidence["method"] == "simple_acceptance"
-
-
-def test_company_acceptance_needs_role_and_authority(env):  # noqa: F811
-    allow_acceptance(env)
-    rid, token = sent_offer(env, **COMPANY)
-    bad = guest(env, "POST", "/accept", rid, token, {"name": "Karl Ek", "acceptTerms": True})
-    assert body_of(bad) == err("confirmAuthority must be true")
-    ok = guest(env, "POST", "/accept", rid, token, {"name": "Karl Ek", "role": "VD", "confirmAuthority": True,
-                                                    "acceptTerms": True})
-    assert body_of(ok)["status"] == "signed"
-    assert c.load(LOC_A, rid)["signature"]["role"] == "VD"
+    assert "canAccept" not in body_of(guest(env, "GET", "", rid, token))
 
 
 def test_offer_document_reads_as_the_contract():

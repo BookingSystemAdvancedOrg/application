@@ -67,7 +67,8 @@ from shared import super_context
 
 ROLES = ("restaurant", "customer")
 _OLD_COLLECT_TIMEOUT = 4  # seconds: start() = collect old + cancel + sign, under the Lambda's 28 s
-_ROLE_TEXT = {"restaurant": "Restaurangen godkänner offerten.", "customer": "Jag godkänner offerten och villkoren."}
+_ROLE_TEXT = {"restaurant": "Restaurangen godkänner offerten och signerar via Booqy.",
+              "customer": "Jag godkänner offerten och villkoren och signerar via Booqy."}
 
 
 def provider():
@@ -154,9 +155,9 @@ def plain(text):
 
 
 def _visible_text(order, role):
-    """userVisibleData (simpleMarkdownV1): the offer summary (heading with
-    the restaurant, then customer, Leverans, guests, total, deadlines,
-    version), the document's hash and what the signer agrees to. Paragraphs
+    """userVisibleData (simpleMarkdownV1): the offer summary (heading naming
+    Booqy as the signing party, "Från: <restaurant>", then customer, Leverans,
+    guests, total, deadlines, version), the document's hash and what the signer agrees to. Paragraphs
     are separated by blank lines; at most VISIBLE_MAX characters."""
     tail = f"\n\n## Signering\n\nDokument-ID (SHA-256): {order['pdfSha256'][:32]}\n\n{_ROLE_TEXT[role]}"
     summary = str(order.get("summary") or "").strip()

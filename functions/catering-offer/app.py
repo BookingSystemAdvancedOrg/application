@@ -499,13 +499,14 @@ def _render_pdf(ctx, item, version, document):
 
 
 def _summary(ctx, item, offer):
-    """What BankID shows each party (simpleMarkdownV1, shared/signing.py
-    adds the document hash and the role sentence): who, when, how much,
-    which version. Names go through signing.plain (no markup)."""
+    """What BankID shows each party (simpleMarkdownV1; Booqy is the signing party,
+    the restaurant makes the offer; shared/signing.py adds the document hash and
+    the role sentence): who, when, how much, which version. Names go through signing.plain (no markup)."""
     seller = signing.plain(ctx.tenant.get("legalName") or ctx.tenant.get("name"))
     restaurant = signing.plain(restaurant_name(ctx.tenant, ctx.location)) or seller
     buyer = signing.plain(item.get("companyName") or item.get("customerName"))
-    return (f"# Cateringoffert från {restaurant}\n\n"
+    return ("# Cateringoffert via Booqy\n\n"
+            + f"Från: {restaurant}\n\n"
             + (f"Säljare: {seller}\n\n" if seller else "")
             + f"Kund: {buyer}\n\n"
             + f"Leverans: {item.get('deliveryDate')} kl {item.get('deliveryTime')}\n\n"

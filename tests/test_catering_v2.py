@@ -263,10 +263,6 @@ def test_guest_responses_have_no_unit_prices(cf, totals_only):
     menu = cf.m["settings"].handler({"routeKey": "GET /locations/{locationId}/catering/menu",
                                      "pathParameters": {"locationId": LOC_A}}, None)
     responses.append(menu)
-    from test_catering_signing import allow_acceptance
-    allow_acceptance(cf)
-    other, other_token = locked(cf, phone="0701234568", email="b@example.se")
-    responses.append(guest(cf, "POST", "/accept", other, other_token, {"name": "Bo", "acceptTerms": True}))
     for response in responses:
         assert response["statusCode"] in (200, 201), response["body"]
         assert _price_keys(body_of(response)) == [], response["body"]
@@ -440,23 +436,6 @@ def test_decline_from_customer_signed(cf):
     declined = body_of(staff(cf, "POST", "/decline", body={"reason": "Fullt"}, request_id=rid))
     assert declined["status"] == "declined" and c.load(LOC_A, rid)["notice"]["type"] == "catering_declined"
     assert body_of(staff(cf, "POST", "/cancel", body={"reason": "x"}, request_id=rid)) == err("not_cancellable")
-
-
-def test_simple_acceptance_customer_first(cf):
-    from test_catering_signing import allow_acceptance
-    allow_acceptance(cf)
-    rid, token = locked(cf)
-    view = body_of(guest(cf, "POST", "/accept", rid, token, {"name": "Anna Svensson", "acceptTerms": True}))
-    assert view["status"] == "customer_signed" and view["customerSigned"] is True
-    item = c.load(LOC_A, rid)
-    assert item["signing"]["signatures"]["customer"]["method"] == "simple_acceptance"
-    assert item["signing"]["signatures"]["customer"]["evidenceKey"].endswith("/v0001-customer-acceptance.json")
-    assert body_of(guest(cf, "POST", "/accept", rid, token, {"name": "Anna", "acceptTerms": True})) == \
-        err("already_signed")
-    restaurant_countersigns(cf, rid)
-    item = c.load(LOC_A, rid)
-    assert item["status"] == "signed" and item["signature"]["method"] == "simple_acceptance"
-    assert item["signature"]["evidenceKey"] == f"{TENANT_A}/signed/{rid}/v0001/customer-acceptance.json"
 
 
 def test_webhook_records_the_customer_then_the_restaurant_from_one_callback(cf):
@@ -761,25 +740,6 @@ def test_customer_first_customer_sign_refuses_a_passed_invoice_date(cf):
         Key=c.request_key(LOC_A, rid), UpdateExpression="SET invoiceDueDate = :d",
         ExpressionAttributeValues={":d": "2026-10-01"})
     assert body_of(guest(cf, "POST", "/sign", rid, token)) == err("invoice_due_passed")
-
-
-def test_acceptance_evidence_says_when_it_becomes_binding(cf, monkeypatch):
-    from test_catering_signing import allow_acceptance
-    allow_acceptance(cf)
-
-    def text(rid):
-        key = c.load(LOC_A, rid)["signing"]["signatures"]["customer"]["evidenceKey"]
-        return json.loads(_s3().get_object(Bucket=BUCKET, Key=key)["Body"].read())["text"]
-    rid, token = locked(cf)
-    guest(cf, "POST", "/accept", rid, token, {"name": "Anna", "acceptTerms": True})
-    assert text(rid) == sign.ACCEPT_TEXT_CUSTOMER_FIRST
-    assert "när restaurangen också har signerat" in sign.ACCEPT_TEXT_CUSTOMER_FIRST
-    monkeypatch.setattr(sign, "NEW_SIGN_ORDER", c.RESTAURANT_FIRST)
-    legacy, legacy_token = sent_offer(cf, phone="0701234568", email="b@example.se")
-    guest(cf, "POST", "/accept", legacy, legacy_token, {"name": "Bo", "acceptTerms": True})
-    item = c.load(LOC_A, legacy)
-    evidence = json.loads(_s3().get_object(Bucket=BUCKET, Key=item["signature"]["evidenceKey"])["Body"].read())
-    assert evidence["text"] == sign.ACCEPT_TEXT_LEGACY
 
 
 def _cancels(env):

@@ -366,11 +366,6 @@ def test_restaurant_first_revision_after_a_change_request_says_so(env):  # noqa:
 
 # --- 4. the offer version guard ---------------------------------------------------------------
 
-def _allow_acceptance(env):  # noqa: F811
-    from test_catering_signing import allow_acceptance
-    allow_acceptance(env)
-
-
 @pytest.mark.parametrize("order", ["cf", "legacy"])
 def test_sign_refuses_a_version_the_guest_has_not_seen(env, monkeypatch, order):  # noqa: F811
     from shared import catering_signing as sign
@@ -394,24 +389,13 @@ def test_sign_without_a_version_still_works(cf):  # noqa: F811
     assert guest(cf, "POST", "/sign", rid, token)["statusCode"] == 200
 
 
-def test_accept_refuses_a_version_the_guest_has_not_seen(cf):  # noqa: F811
-    from test_catering import OFFER
-    _allow_acceptance(cf)
+def test_accept_is_refused_whatever_version_the_guest_sends(cf):  # noqa: F811
     rid, token = locked(cf)
-    staff(cf, "POST", "/offer/version", body=OFFER, request_id=rid)
-    body = {"name": "Anna Svensson", "acceptTerms": True}
-    stale = guest(cf, "POST", "/accept", rid, token, {**body, "offerVersion": 1})
-    assert stale["statusCode"] == 409 and body_of(stale) == err("offer_changed")
+    for body in ({"name": "Anna Svensson", "acceptTerms": True, "offerVersion": 1},
+                 {"name": "Anna Svensson", "acceptTerms": True}):
+        refused = guest(cf, "POST", "/accept", rid, token, body)
+        assert refused["statusCode"] == 409 and body_of(refused) == err("acceptance_not_allowed")
     assert c.load(LOC_A, rid)["status"] == "offer_sent"
-    view = body_of(guest(cf, "POST", "/accept", rid, token, {**body, "offerVersion": 2}))
-    assert view["status"] == "customer_signed"
-
-
-def test_accept_without_a_version_still_works(cf):  # noqa: F811
-    _allow_acceptance(cf)
-    rid, token = locked(cf)
-    view = body_of(guest(cf, "POST", "/accept", rid, token, {"name": "Anna Svensson", "acceptTerms": True}))
-    assert view["status"] == "customer_signed"
 
 
 # --- 5. the guest's confirmation after signing (customer first) -------------------------------
@@ -436,16 +420,17 @@ def test_guest_who_accepted_reads_accepted_not_signed():
     assert "har godkänt offerten" in m.owner_email("catering_customer_signed", item, TENANT, LOCATION, "A")[1]
 
 
-def test_acceptance_customer_first_sends_the_accepted_mail(cf, notify):  # noqa: F811
+def test_bankid_customer_first_sends_the_signed_mail(cf, notify):  # noqa: F811
     module, ses, _ = notify
-    _allow_acceptance(cf)
     rid, token = locked(cf)
-    guest(cf, "POST", "/accept", rid, token, {"name": "Anna Svensson", "acceptTerms": True})
+    guest(cf, "POST", "/sign", rid, token)
+    guest(cf, "POST", "/sign/status", rid, token)
+    assert body_of(guest(cf, "POST", "/sign/status", rid, token))["status"] == "complete"
     item = c.load(LOC_A, rid)
     assert item["notice"]["type"] == "catering_customer_signed"
     module.handler({"Records": [stream_record(item, old={**item, "notice": {"id": "old"}})]}, None)
     guest_mail = next(x for x in ses.calls if x["Destination"] == {"ToAddresses": ["anna@example.se"]})
-    assert guest_mail["Message"]["Subject"]["Data"].startswith("Du har godkänt offerten, ")
+    assert guest_mail["Message"]["Subject"]["Data"].startswith("Du har signerat offerten, ")
 
 
 def test_customer_signed_notice_mails_the_guest_and_the_owner(cf, notify):  # noqa: F811

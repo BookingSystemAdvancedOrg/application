@@ -253,7 +253,7 @@ def test_validate_dish_without_a_tenant_refuses_a_photo():
 def test_new_settings_defaults_and_legacy_delivery_mapping():
     s = c.validate_settings({"maxDistanceKm": 25, "priceWithinLimit": 395, "priceBeyondLimit": 795,
                              "allowOutsideArea": True})
-    assert s["minGuests"] == 15 and s["leadTimeRules"] == [] and s["allowSimpleAcceptance"] is False
+    assert s["minGuests"] == 15 and s["leadTimeRules"] == [] and "allowSimpleAcceptance" not in s
     assert s["defaultServiceIncluded"] is True
     assert s["deliveryBands"] == [{"upToKm": 25, "price": 395}, {"upToKm": 1000, "price": 795}]
     assert s["maxDeliveryKm"] == 1000
@@ -281,11 +281,19 @@ def test_bands_drive_the_flat_prices():
     {"minGuests": 0},
     {"ownerReminderHours": 72, "requestExpiryHours": 72},
     {"signReminderDaysBefore": 7, "offerValidDays": 7},
-    {"allowSimpleAcceptance": "yes"},
 ])
 def test_settings_validation_rejects(change):
     with pytest.raises(ValueError):
         c.validate_settings(change)
+
+
+@pytest.mark.parametrize("value", [True, False, "yes"])
+def test_the_retired_simple_acceptance_switch_is_ignored_not_rejected(value):
+    """BankID is the only way to accept (2026-12-18): old admins still send the switch."""
+    s = c.validate_settings({"allowSimpleAcceptance": value, "minGuests": 20})
+    assert s["minGuests"] == 20 and "allowSimpleAcceptance" not in s
+    assert "allowSimpleAcceptance" not in c.public_settings(s)
+    assert "allowSimpleAcceptance" not in c.settings_of({"cateringSettings": {"allowSimpleAcceptance": value}})
 
 
 def test_partial_save_with_a_short_expiry_keeps_catering_on(env):
@@ -382,7 +390,7 @@ TWIN_CATERING = {
     "leadTimeRules": [{"fromGuests": 15, "toGuests": 50, "days": 5}, {"fromGuests": 51, "toGuests": 100, "days": 8},
                       {"fromGuests": 101, "toGuests": None, "days": 10}],
     "deliveryArea": "Testkommun", "deliveryBands": [{"upToKm": 10, "price": 295}, {"upToKm": 25, "price": 395}],
-    "maxDeliveryKm": 25, "cleaningFee": 300, "offerValidDays": 7, "allowSimpleAcceptance": True,
+    "maxDeliveryKm": 25, "cleaningFee": 300, "offerValidDays": 7,
     "terms": "Testvillkor i Booqys testmiljö. Inga riktiga beställningar tas emot.",
     "notifyEmail": "aws+roma@ithjalparna.se", "notifyPhone": "+46701740605",
 }
@@ -413,7 +421,7 @@ def test_dev_twin_seed_sets_catering_up_in_dev_and_is_refused_in_prod(env, monke
     saved = settings_m.handler(put, None)
     assert saved["statusCode"] == 200, saved
     out = body_of(saved)
-    assert out["enabled"] and out["pickup"] and out["delivery"] and out["allowSimpleAcceptance"] is True
+    assert out["enabled"] and out["pickup"] and out["delivery"] and "allowSimpleAcceptance" not in out
     assert out["maxDeliveryKm"] == 25 and out["originFound"] is True and out["notifyPhone"] == "+46701740605"
     first = settings_m.handler(dish_seed, None)
     second = settings_m.handler(seed_call("POST", f"{base}/menu/dishes", MENU + "/dishes",

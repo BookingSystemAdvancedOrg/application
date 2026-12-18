@@ -83,7 +83,7 @@ def _put(event):
     if ctx.super:       # money and delivery pricing stay exactly as stored
         data = {k: v for k, v in data.items()
                 if not (super_access.is_money_key(k)
-                        or k in ("deliveryBands", "terms", "allowSimpleAcceptance", "defaultServiceIncluded"))}
+                        or k in ("deliveryBands", "terms", "defaultServiceIncluded"))}
     current = ctx.location.get("cateringSettings")
     merged = {**(current if isinstance(current, dict) else {}), **data}
     settings = c.validate_settings(merged, phone_normalizer=normalize_phone)

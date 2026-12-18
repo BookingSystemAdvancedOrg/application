@@ -426,10 +426,9 @@ def test_a_handler_stop_is_logged_as_refused(world):
     assert sorted(r["outcome"] for r in log_rows(world)) == ["allowed", "refused"]
 
 
-def test_catering_settings_keep_acceptance_and_vat_choices(world):
+def test_catering_settings_keep_vat_choice_and_ignore_the_retired_acceptance_switch(world):
     from shared import catering
-    stored = catering.validate_settings({**catering.DEFAULT_SETTINGS, "allowSimpleAcceptance": False,
-                                         "defaultServiceIncluded": True})
+    stored = catering.validate_settings({**catering.DEFAULT_SETTINGS, "defaultServiceIncluded": True})
     table = world.Table("test-location")
     table.put_item(Item=location_row(TENANT_A, LOC_A, cateringSettings=stored))
     response = load("catering-settings").handler(event_for(
@@ -437,7 +436,7 @@ def test_catering_settings_keep_acceptance_and_vat_choices(world):
         body={"allowSimpleAcceptance": True, "defaultServiceIncluded": False}), None)
     assert response["statusCode"] == 200, response["body"]
     saved = table.get_item(Key={"PK": f"TENANT#{TENANT_A}", "SK": f"LOCATION#{LOC_A}"})["Item"]["cateringSettings"]
-    assert (saved["allowSimpleAcceptance"], saved["defaultServiceIncluded"]) == (False, True)
+    assert saved["defaultServiceIncluded"] is True and "allowSimpleAcceptance" not in saved
 
 
 def test_has_money_finds_nested_spend_rules():

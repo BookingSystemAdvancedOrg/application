@@ -90,13 +90,6 @@ def new_versions_customer_first():
     return NEW_SIGN_ORDER == CUSTOMER_FIRST
 
 
-# What the customer agrees to with simple acceptance (C8), the same words as
-# the guest's accept form: customer first it is not binding until the
-# restaurant has signed too.
-ACCEPT_TEXT_CUSTOMER_FIRST = "Jag godkänner offerten och villkoren. Avtalet blir bindande när restaurangen också har signerat."
-ACCEPT_TEXT_LEGACY = "Jag godkänner offerten och villkoren och att detta är ett bindande avtal."
-
-
 FINALIZING = "signing_finalizing"
 # A claim on finalizing older than this belongs to a request that died (the Lambda
 # has 28 s): the next one may take it over.
@@ -514,25 +507,6 @@ def _audit_ip(item, role, evidence, ip):
                                     ip=ip, deviceIp=signed_ip)])
         except (c.InvalidState, BotoCoreError, ClientError):
             logger.warning(json.dumps({"signing": "ip_audit_failed", "requestId": item["requestId"]}))
-
-
-def accept(item, signer, ip, user_agent):
-    """Simple acceptance by the customer (C8): name (+ role and authority for
-    a company), the exact PDF hash, time, IP and user agent. It only records
-    the customer: direct BankID and the simulator sign per role on the same
-    order, so customer first the restaurant signs on it next."""
-    s = _current(item)
-    _turn(item, CUSTOMER)
-    now = c.now_utc()
-    evidence = {"customer-acceptance.json": json.dumps({
-        "requestId": item["requestId"], "offerVersion": int(s["offerVersion"]), "pdfSha256": s["pdfSha256"],
-        "acceptedAt": c.iso(now), "method": "simple_acceptance", "signer": signer, "ip": ip,
-        "userAgent": (user_agent or "")[:300],
-        "text": ACCEPT_TEXT_CUSTOMER_FIRST if customer_first(item) else ACCEPT_TEXT_LEGACY,
-    }, ensure_ascii=False).encode("utf-8")}
-    order = s["order"]
-    signing.cancel(order)  # the customer's BankID order, if one is still running, is no longer needed
-    record(item, CUSTOMER, {**signer, "method": "simple_acceptance"}, evidence, ip, order)
 
 
 def record(item, role, signer, evidence, ip, order, run=None):

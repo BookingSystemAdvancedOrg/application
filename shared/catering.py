@@ -318,9 +318,9 @@ DEFAULT_SETTINGS = {
     "ownerReminderHours": 24,  # 0 = off
     "signReminderDaysBefore": 2,  # 0 = off
     "dayBeforeReminder": True,
-    "allowSimpleAcceptance": False,
     "originAddress": "",  # where deliveries start; empty = the location's address
 }
+RETIRED_SETTINGS = frozenset({"allowSimpleAcceptance"})
 MAX_LEAD_TIME_RULES = 10
 MAX_DELIVERY_BANDS = 10
 
@@ -329,13 +329,16 @@ def validate_settings(raw, *, phone_normalizer=None):
     """Owner input (merged over the defaults) -> stored settings."""
     if not isinstance(raw, dict):
         raise ValueError("cateringSettings must be an object")
+    # BankID is the only way to accept an offer (2026-12-18): the retired switch is still
+    # sent by old admin clients and found in stored settings, and is dropped silently.
+    raw = {k: v for k, v in raw.items() if k not in RETIRED_SETTINGS}
     unknown = sorted(set(raw) - set(DEFAULT_SETTINGS))
     if unknown:
         raise ValueError(f"unsupported catering settings: {', '.join(unknown)}")
     s = {**DEFAULT_SETTINGS, **raw}
     out = {}
     for flag in ("enabled", "pickup", "delivery", "allowOutsideArea", "defaultServiceIncluded",
-                 "dayBeforeReminder", "allowSimpleAcceptance"):
+                 "dayBeforeReminder"):
         if not isinstance(s[flag], bool):
             raise ValueError(f"{flag} must be true or false")
         out[flag] = s[flag]
@@ -450,7 +453,7 @@ def public_settings(settings):
     keys = ("enabled", "minPortions", "maxPortions", "advanceDays", "pickup", "delivery", "deliveryArea",
             "maxDistanceKm", "priceWithinLimit", "priceBeyondLimit", "allowOutsideArea", "cleaningFeePerTray", "terms",
             "offerValidDays", "paymentTermsDays", "minGuests", "leadTimeRules", "deliveryBands", "maxDeliveryKm",
-            "defaultServiceIncluded", "allowSimpleAcceptance")
+            "defaultServiceIncluded")
     return {k: settings[k] for k in keys}
 
 
@@ -1586,7 +1589,6 @@ def guest_view(item, offer=None, location=None, settings=None):
     # issue 5 M4 have no signing order: the restaurant sends them again).
     view["canSign"] = item.get("status") == OFFER_SENT and current and offer_at_customer(item) \
         and (cf or "restaurant" in signing_view)
-    view["canAccept"] = view["canSign"] and bool((settings or {}).get("allowSimpleAcceptance"))
     view["signingOpen"] = view["canSign"] and signing_open(item, "customer")
     view["canPay"] = item.get("status") == SIGNED and item.get("customerType") == PRIVATE
     view["customerSigned"] = item.get("status") == CUSTOMER_SIGNED or bool(item.get("signature"))

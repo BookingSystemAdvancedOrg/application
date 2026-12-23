@@ -39,6 +39,11 @@ PURPOSE:
     Abuse protection: attempts per IP and per phone/e-mail
     (shared/request_guard.py) and the bot check (shared/bot_check.py); quotes per IP.
 
+    requestId (optional, 32 hex characters, made by the site): the same
+    request posted again (the answer was lost) returns the first answer
+    instead of making a second request; other content under it is 409
+    changed_retry.
+
     The stored snapshot keeps the unit prices (staff only); the 201 answer
     is the guest projection.
 
@@ -80,7 +85,7 @@ _SELECTION = {"guests", "packages", "dishes", "items", "fulfilment", "deliveryAd
 _FIELDS = _SELECTION | {"customerType", "name", "email", "phone", "companyName", "orgNumber",
                         "invoiceReference", "deliveryTime", "notes", "language", "acceptTerms", "turnstileToken",
                         "attribution", "marketingOptIn", "marketingConsent", "signatoryName", "signatoryRole",
-                        "signatoryAuthority"}
+                        "signatoryAuthority", "requestId"}
 IP_LIMIT = (5, 10 * 60)
 CONTACT_LIMIT = (5, 24 * 60 * 60)
 QUOTE_IP_LIMIT = (120, 10 * 60)  # a calculator re-quotes as the guest types
@@ -207,12 +212,21 @@ def _create(event):
     opt_in = bool(ticked and consent.EMAIL in ticked[1])
     now = c.now_utc()
     day = data.get("deliveryDate")
-    wanted_day = c.check_date(settings, ctx.location, day, now, guests)
-    c.check_time(ctx.location, wanted_day, fields["deliveryTime"], now)
+    client_id = data.get("requestId")
+    if client_id is not None and not c.valid_id(client_id):
+        raise ValueError("requestId must be 32 lowercase hex characters")
+    request_id = c.request_id_for(ctx.tenant_id, location_id, client_id) if client_id else c.new_id()
+    digest = c.request_hash([fields, guests, selection, fulfilment, address, equipment, day]) if client_id else None
+    stored = _stored(location_id, request_id, digest) if client_id else None
+    if not stored:
+        wanted_day = c.check_date(settings, ctx.location, day, now, guests)
+        c.check_time(ctx.location, wanted_day, fields["deliveryTime"], now)
 
     ip = http.source_ip(event)
     request_guard.check([("catering-ip", ip, *IP_LIMIT)], now)
     bot_check.verify(event, "catering")
+    if stored:
+        return _created(stored)
     counted = request_guard.check([
         ("catering-phone", fields["customerPhone"], *CONTACT_LIMIT),
         ("catering-email", fields["customerEmail"], *CONTACT_LIMIT),
@@ -223,7 +237,6 @@ def _create(event):
         left = c.capacity_left(location_id, settings, day)
         if left is not None and left < priced["portions"]:
             raise c.Unavailable("catering_day_full")
-        request_id = c.new_id()
         item = {
             **c.request_key(location_id, request_id),
             "requestId": request_id,
@@ -246,18 +259,23 @@ def _create(event):
             "createdAt": c.iso(now),
             "updatedAt": c.iso(now),
             "notice": c.notice(c.N_REQUEST_RECEIVED, now),
+            **({"requestHash": digest} if digest else {}),
         }
         attribution = marketing.validate_attribution(data.get("attribution"))
         if attribution:
             item["attribution"] = attribution
-        token = c.token_for(item)
+        c.token_for(item)  # a missing link key fails the request before anything is written
         c.transact([
             {"Put": {"TableName": c.requests_table(), "Item": c.serialize(item),
                      "ConditionExpression": "attribute_not_exists(PK)"}},
             c.audit_put(request_id, "requested", "guest", now, ip=ip, total=priced["total"]),
         ])
-    except Exception:
+    except Exception as exc:
         request_guard.refund(counted)
+        # Two posts of the same request at once: the other one wrote it.
+        stored = _stored(location_id, request_id, digest) if client_id and isinstance(exc, c.InvalidState) else None
+        if stored:
+            return _created(stored)
         raise
     logger.info(json.dumps({"catering": "requested", "requestId": request_id, "tenantId": ctx.tenant_id,
                             "guests": guests, "total": priced["total"],
@@ -266,8 +284,25 @@ def _create(event):
     consent.record_from_form(ctx.tenant, ctx.tenant_id, parsed=ticked, email=fields.get("customerEmail"),
                              phone=fields.get("customerPhone"), location_id=location_id, source="catering",
                              ref=request_id)
-    return http.respond(201, {"requestId": request_id, "locationId": location_id, "token": token,
-                              "status": c.REQUESTED, "request": c.guest_quote(priced)})
+    return _created(item)
+
+
+def _stored(location_id, request_id, digest):
+    """The request an earlier POST with the same requestId made, or None; 409 changed_retry when it said
+    something else."""
+    try:
+        item = c.load(location_id, request_id)
+    except c.NotFound:
+        return None
+    if item.get("requestHash") != digest:
+        raise c.InvalidState("changed_retry")
+    return item
+
+
+def _created(item):
+    return http.respond(201, {"requestId": item["requestId"], "locationId": item["locationId"],
+                              "token": c.token_for(item), "status": c.REQUESTED,
+                              "request": c.guest_quote(item["request"])})
 
 
 def _marketing(ctx, item, opt_in):

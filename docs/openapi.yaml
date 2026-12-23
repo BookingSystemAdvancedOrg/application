@@ -5097,6 +5097,15 @@ paths:
         409 when ordering isn't possible now: `ordering_disabled`,
         `ordering_no_payments`, `ordering_paused`, `ordering_closed`,
         `ordering_pickup_off`, `ordering_no_site`.
+
+        `requestId` makes the call safe to repeat: the same order posted
+        again gets the first answer (`chargedAmount: 0` when nothing is left
+        to pay), 409 `changed_retry` when the content differs or that order
+        has failed (make a new requestId), and 503 `order_in_progress` with
+        Retry-After while the first call is still running (repeat with the
+        same id). `replacesOrderId` ends an abandoned unpaid order first and
+        frees its gift card and discount code; 409 `previous_order_paid`
+        when it turned out to be paid (nothing is released or created).
         At most 10 orders per IP address per 10 minutes and 10 per phone
         number / e-mail per hour (429); bot check: the post must come
         through the site's AWS WAF when enforced (400 `bot_check_failed`).
@@ -7417,7 +7426,7 @@ paths:
         '400': {$ref: '#/components/responses/BadRequest'}
         '404':
           description: Unknown location (or another tenant's), catering not in the plan, unknown request or wrong link token.
-        '409': {description: 'catering_disabled, catering_too_soon, catering_closed_day, catering_day_full, catering_outside_area, ... (with field deliveryDate / deliveryTime when it is about Leverans)'}
+        '409': {description: 'catering_disabled, catering_too_soon, catering_closed_day, catering_day_full, catering_outside_area, ... (with field deliveryDate / deliveryTime when it is about Leverans); changed_retry (same requestId, other content)'}
         '429': {description: too_many_requests (Retry-After).}
         '503':
           description: The catering service (or a provider it needs) is unavailable.
@@ -9774,6 +9783,7 @@ components:
             signatoryName: {type: string, description: 'Company only, required.'}
             signatoryRole: {type: string, description: 'Company only, required.'}
             signatoryAuthority: {type: boolean, description: 'Company only, must be true.'}
+            requestId: {type: string, pattern: '^[0-9a-f]{32}$', description: 'Random, made by the site and kept until the content changes. The same request posted again gets the first answer; other content under the same id is 409 changed_retry.'}
             deliveryDate: {type: string, format: date, description: 'Leverans: the day the guest wants the food (lead time, closed days, within a year).'}
             deliveryTime: {type: string, pattern: '^(?:[01]\d|2[0-3]):[0-5]\d$', description: 'Leverans: the time of day; today at least an hour ahead.'}
             notes: {type: string, maxLength: 1000}
@@ -11504,6 +11514,21 @@ components:
             card_expired, insufficient_balance), gift_card_min_order when
             less than 3 kr would be left to pay by card; 503
             gift_card_unavailable.
+        requestId:
+          type: string
+          pattern: '^[0-9a-f]{32}$'
+          description: |
+            Random, made by the site and kept until the cart, the contact
+            details or the codes change. The order is made once per id.
+        replacesOrderId:
+          type: string
+          pattern: '^[0-9a-f]{32}$'
+          description: |
+            The unpaid order the guest left to change the cart. Needs
+            replacesOrderToken; an unknown order or a wrong token is ignored.
+        replacesOrderToken:
+          type: string
+          description: The statusToken of replacesOrderId.
 
     OrderCreated:
       type: object
@@ -11550,7 +11575,10 @@ components:
             debitedOre: {type: integer}
         chargedAmount:
           type: integer
-          description: With giftCardCode only. What the guest pays by card (öre); 0 = no checkout.
+          description: |
+            With giftCardCode, or when a repeated requestId finds the order
+            already paid. What the guest pays by card (öre); 0 = no checkout,
+            go to the status page.
 
     OrderLine:
       type: object

@@ -36,9 +36,12 @@ ADR: `infrastructure/docs/adr/ADR-E-gift-cards.md`. Contract: CONTRACTS.md 6.E, 
   read back (`GET /v1/payment_intents/<id>` on the same connected account)
   and its client secret returned; no second create. A declined attempt
   (`payment_intent.payment_failed`, purchase `failed`) followed by
-  `succeeded` on the same intent still issues one card.
+  `succeeded` on the same intent still issues one card. Another amount,
+  buyer, recipient or message under the same `purchaseId` is 409
+  `changed_retry`, so a code never goes to the address typed first.
 - **Online**: `checkout.giftcard` reserve debits `min(balance, total)` with
-  TX `order-<orderId>`; reverse / refund credit it back once per order.
+  TX `order-<orderId>`; reverse / refund credit it back once per order,
+  and a new reserve for that order id is then refused (`changed_retry`).
 - **Kassa** (E11-E13, the `kassa.giftcard` hook and the nightly reversal of
   unverified Kassa redemptions) was removed on 2026-11-14: gift cards are
   redeemed online only. See `docs/FUTURE-kassa.md`.
@@ -61,13 +64,18 @@ ADR: `infrastructure/docs/adr/ADR-E-gift-cards.md`. Contract: CONTRACTS.md 6.E, 
 - `charge.dispute.closed` lacks `metadata.kind` (Run 0 note), so disputes are
   not routed to this feature yet. `charge.refunded` voids the card only on a
   full refund (`amount_refunded == amount`); a partial refund made in Stripe
-  is logged and flagged on the card (`partialRefundOre`, `partialRefundAt`)
-  for the owner to settle by hand.
+  is logged and flagged on the card (`partialRefundOre`, `partialRefundAt`):
+  the owner sees it, and E9 sends Stripe that much less.
 - E9 refund writes the card first (refund TX for the balance it read, with a
   version condition: a redemption in between is 409 `changed_retry`), then
-  refunds exactly that amount in Stripe (key `giftcard-refund-<txId>`). A
-  Stripe failure is 502 with the card already void; the same `txId` again
-  finishes the Stripe refund (`stripeRefundId` on the TX marks it done).
+  refunds that amount less `partialRefundOre` in Stripe (key
+  `giftcard-refund-<txId>`; `stripeAmountOre` on the TX says how much). A
+  Stripe failure is 502 with the card already void and `refundPending`: any
+  later E9 call finishes that refund, whatever `txId` it sends and also after
+  14 days (`stripeRefundId` on the TX marks it done). A retry first reads the
+  payment's refunds, so a refund whose answer was lost, or one made in the
+  Dashboard meanwhile, is never paid twice. The accounting posting is the
+  whole amount taken off the card: Dashboard part and Booqy's part together.
 - The code email stamps `codeSentAt` on the card once notification has it.
   A `payment_intent.succeeded` replay for an issued card without
   `codeSentAt` (older than 2 minutes) rotates the code and sends it again.

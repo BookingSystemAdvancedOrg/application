@@ -303,3 +303,19 @@ def test_campaign_codes_are_exported_and_erased_unless_in_use(env, guest):
     left = sorted(i["SK"] for i in mk.scan()["Items"])
     # The unused code and its pointer are gone; the redeemed one stays as evidence of a paid order; others untouched.
     assert left == sorted([f"CODE#CCCC-DDDD", f"CMP#c2#{sid}", "CODE#EEEE-FFFF"])
+
+
+def test_an_abandoned_checkout_does_not_block_the_erasure(env, guest):
+    """Unpaid orders are stored for days (late Stripe events); only one that can still be paid is kept."""
+    from datetime import datetime, timedelta, timezone
+
+    from shared import orders
+    now, pk = datetime.now(timezone.utc), f"LOCATION#{LOC_A}"
+    for oid, age in (("open", 5), ("gone", 180)):
+        guest["order"].put_item(Item={"PK": pk, "SK": f"ORDER#2999-01-01#{oid}", "orderId": oid, "locationId": LOC_A,
+                                      "date": "2999-01-01", "status": "pending_payment",
+                                      "createdAt": orders.iso(now - timedelta(minutes=age)), **ANNA})
+    kept = call(env, "POST", "/privacy/guests/erase", {"email": "anna@example.se"})[1]["kept"]
+    assert [k["id"] for k in kept if k["kind"] == "order"] == ["open"]
+    gone = guest["order"].get_item(Key={"PK": pk, "SK": "ORDER#2999-01-01#gone"})["Item"]
+    assert "customerEmail" not in gone and gone["status"] == "pending_payment"

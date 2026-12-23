@@ -72,7 +72,7 @@ paths:
             application/json:
               schema: *id001
         '409':
-          description: changed_retry (same purchaseId, other amount), no_stripe_account.
+          description: changed_retry (same purchaseId, other amount, buyerEmail, recipientName, recipientEmail or message), no_stripe_account.
           content:
             application/json:
               schema: *id001
@@ -369,7 +369,7 @@ paths:
           content:
             application/json:
               schema:
-                $ref: '#/components/schemas/GiftCardsCard'
+                $ref: '#/components/schemas/GiftCardsCardChanged'
         '400':
           description: shorter expiry.
           content:
@@ -428,7 +428,7 @@ paths:
           content:
             application/json:
               schema:
-                $ref: '#/components/schemas/GiftCardsCard'
+                $ref: '#/components/schemas/GiftCardsCardChanged'
         '400':
           description: Validation error (unsupported fields, bad values).
           content:
@@ -455,7 +455,7 @@ paths:
             application/json:
               schema: *id001
         '502':
-          description: stripe_unavailable.
+          description: stripe_unavailable. The card is void and refundPending; call again to finish the refund.
           content:
             application/json:
               schema: *id001
@@ -656,9 +656,26 @@ components:
         cursor:
           type: string
           nullable: true
+    GiftCardsRefundState:
+      type: object
+      properties:
+        refundPending:
+          type: boolean
+          description: The card is void and its Stripe refund never went through. The refund call finishes it, whatever txId it sends.
+        partialRefundOre:
+          type: integer
+          description: Already refunded in the Stripe Dashboard; 0 when none.
+        refundAmountOre:
+          type: integer
+          description: What a refund would send to Stripe now.
+    GiftCardsCardChanged:
+      allOf:
+      - $ref: '#/components/schemas/GiftCardsCard'
+      - $ref: '#/components/schemas/GiftCardsRefundState'
     GiftCardsCardDetail:
       allOf:
       - $ref: '#/components/schemas/GiftCardsCard'
+      - $ref: '#/components/schemas/GiftCardsRefundState'
       - type: object
         properties:
           transactions:

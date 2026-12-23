@@ -121,7 +121,6 @@ _GUEST_ROWS = (("booking", "RESERVATION_TABLE_NAME", "RESERVATION#", "bookings")
                ("card", "ORDER_TABLE_NAME", "CARD#", "cardPayments"))
 _CATERING_IN_PROGRESS = (catering.REQUESTED, catering.OFFER_SENT, catering.CUSTOMER_SIGNED,
                          catering.CHANGE_REQUESTED, catering.SIGNED, catering.CONFIRMED)
-_ORDER_IN_PROGRESS = (orders.PENDING_PAYMENT, *orders.OPEN_STATUSES)
 
 
 def _notice(ctx, method, event):
@@ -510,7 +509,8 @@ def _in_progress(kind, item, today):
     if kind == "booking":
         return item.get("status") in r.ACTIVE and str(item.get("date") or "") >= today
     if kind == "order":
-        return item.get("status") in _ORDER_IN_PROGRESS
+        # An abandoned checkout is stored for days (late Stripe events) but is over once it can't be paid.
+        return item.get("status") in orders.OPEN_STATUSES or orders.awaiting_payment(item, orders.now_utc())
     if kind == "card":
         return False
     return item.get("status") in _CATERING_IN_PROGRESS

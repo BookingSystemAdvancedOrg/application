@@ -226,6 +226,11 @@ def valid_id(value):
     return isinstance(value, str) and _ID.fullmatch(value) is not None
 
 
+def request_id_for(tenant_id, location_id, client_id):
+    """The id of a client's requestId: the same POST always names the same request."""
+    return hashlib.sha256(f"catering|{tenant_id}|{location_id}|{client_id}".encode("utf-8")).hexdigest()[:32]
+
+
 def location_pk(location_id):
     return f"LOCATION#{location_id}"
 
@@ -1269,6 +1274,13 @@ def reset_cache():
     _link_cache.update(key=None, at=0.0)
 
 
+def request_hash(content):
+    """Keyed hash of what a guest asked for: tells a repeated POST from a changed one. Keyed, so it
+    says nothing about the guest once the request is anonymised."""
+    message = "catering-request|v1|" + json.dumps(plain(content), sort_keys=True, default=str)
+    return hmac.new(_link_key(), message.encode("utf-8"), hashlib.sha256).hexdigest()
+
+
 def token_for(item):
     message = f"{item['locationId']}#{item['requestId']}#{int(item.get('linkVersion') or 1)}".encode("utf-8")
     return base64.urlsafe_b64encode(hmac.new(_link_key(), message, hashlib.sha256).digest()).rstrip(b"=").decode()
@@ -1604,7 +1616,7 @@ def staff_view(item):
     # staleSigningOrder: provider state with the callback token, like signing
     # guestOfferSent: internal, picks the guest's "revised offer" wording
     view = {k: v for k, v in item.items() if k not in ("PK", "SK", "signing", "notice", "staleSigningOrder",
-                                                       "guestOfferSent")}
+                                                       "guestOfferSent", "requestHash")}
     view.pop("signature", None)
     sig = item.get("signature") or {}
     if sig:

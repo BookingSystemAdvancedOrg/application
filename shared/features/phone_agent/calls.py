@@ -254,6 +254,13 @@ def process(call, *, state=None, at=None, notify_cap=None):
     if call.get("status") != "ended":
         return call
     state = state or {}
+    transfer = pa.plain(call.get("transfer") or {})
+    if transfer.get("pending"):
+        # Asked of the provider and no later turn disproved it: transferred, billed up to the asking.
+        transfer = {"answered": True, "at": transfer.get("at")}
+        call, state = {**call, "transfer": transfer}, {**state, "outcome": "transferred"}
+    else:
+        transfer = None
     minutes = billed_minutes(call)
     end = pa.period_end(pa.parse_iso(call.get("endedAt")) or at)
     outcome = call.get("outcome") or state.get("outcome") or ("abandoned" if minutes == 0 else "info")
@@ -277,13 +284,18 @@ def process(call, *, state=None, at=None, notify_cap=None):
         expr += ", GSI2PK = :g2pk, GSI2SK = :g2sk"
         sets.update({":g2pk": f"{pa.tenant_pk(call['tenantId'])}#RES#{state['reservationId']}",
                      ":g2sk": call.get("startedAt") or ""})
-    expr += " REMOVE lastTurn"      # the retry memory holds the last reply: never kept past the call
+    names = {"#st": "status"}
+    if transfer:
+        expr += ", #tr = :tr"
+        names["#tr"], sets[":tr"] = "transfer", transfer
+    # The retry memory and a held unfinished sentence hold call text: never kept past the call.
+    expr += " REMOVE lastTurn, heldFragment"
     try:
         dynamo.client().transact_write_items(TransactItems=[
             {"Update": {"TableName": table_name, "Key": _typed({"PK": call["PK"], "SK": call["SK"]}),
                         "UpdateExpression": expr,
                         "ConditionExpression": "#st = :ended AND metered = :f AND version = :v",
-                        "ExpressionAttributeNames": {"#st": "status"}, "ExpressionAttributeValues": _typed(sets)}},
+                        "ExpressionAttributeNames": names, "ExpressionAttributeValues": _typed(sets)}},
             {"Update": {"TableName": table_name, "Key": _typed(usage_key),
                         "UpdateExpression": "ADD minutes :m, calls :one, loc.#l :m",
                         "ExpressionAttributeNames": {"#l": call["locationId"]},

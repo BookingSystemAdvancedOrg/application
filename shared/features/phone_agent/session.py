@@ -93,6 +93,7 @@ def _read_back_again(state, at_turn):
     looked up in `at_turn`, so create, move or cancel needs a read-back in
     the new language and a clear yes in a later utterance (the same rule as
     executor.not_heard; the proposals keep their day, time and party)."""
+    state.pop("said", None)       # a move or cancellation is read back again too
     for proposal in (state.get("proposals") or {}).values():
         if isinstance(proposal, dict) and proposal.get("turn") is not None and int(proposal["turn"]) < at_turn:
             proposal["turn"] = at_turn
@@ -157,8 +158,12 @@ def _unsupported_reply(executor, state, code, messages, connect=False, current="
     (topic language:<code>), says so and ends."""
     again = state.get("unsupported") == code
     state["unsupported"] = code
-    if again and not state.get("callbackId"):
-        executor.request_callback({"topic": f"language:{code}"})
+    promised = again and _language_callback(executor, state, code)
+    if again and not promised:     # no number to call back on: nothing is promised, the call goes on
+        reply = copy.UNSUPPORTED_NO_CALLBACK["en"]
+        state.pop("unsupportedStep", None)
+        agent.replace_last_reply(messages, reply)
+        return reply
     reply = copy.unsupported_language(code, callback=again, connect=connect, current=current)
     if again:
         state.pop("unsupportedStep", None)
@@ -167,6 +172,15 @@ def _unsupported_reply(executor, state, code, messages, connect=False, current="
         state["unsupportedStep"] = "english"
     agent.replace_last_reply(messages, reply)
     return reply
+
+
+def _language_callback(executor, state, code) -> bool:
+    """A callback about the language is saved for this call (now or earlier):
+    only then may the caller be told the restaurant will call. The simulator
+    has no caller ID and saves nothing."""
+    if state.get("callbackId"):
+        return True
+    return bool(executor.request_callback({"topic": f"language:{code}"}).get("requested"))
 
 
 def _unsupported_answer(executor, state, answer, messages, connect=False, current="sv"):
@@ -183,12 +197,10 @@ def _unsupported_answer(executor, state, answer, messages, connect=False, curren
     if step == "english" and answer == "yes":
         state.pop("unsupported", None)
         reply, target = copy.UNSUPPORTED_CONTINUE["en"], "en"
-    elif step == "english":
+    elif step == "english" and (executor.caller_known or executor.dry_run or state.get("callbackId")):
         state["unsupportedStep"] = "callback"
         reply = copy.unsupported_language(code, connect=connect, current=current, ask_callback=True)
-    elif answer == "yes":
-        if not state.get("callbackId"):
-            executor.request_callback({"topic": f"language:{code}"})
+    elif answer == "yes" and step != "english" and _language_callback(executor, state, code):
         reply = copy.unsupported_language(code, callback=True, connect=connect, current=current)
         state.setdefault("providerActions", []).append({"name": "end_call", "arguments": {"reason": "callback"}})
     else:

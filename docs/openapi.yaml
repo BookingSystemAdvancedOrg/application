@@ -6570,6 +6570,7 @@ paths:
       tags:
         - Marketing
       summary: Unsubscribe (button or RFC 8058 one-click)
+      description: Also turns down a sign-up that is still pending, so using its code no longer subscribes it.
       operationId: marketingUnsubscribe
       security: []
       x-required-groups: []
@@ -6684,7 +6685,10 @@ paths:
         - {name: token, in: path, required: true, schema: {type: string}}
       responses:
         '200':
-          description: HTML confirmation; the address is subscribed.
+          description: >-
+            HTML confirmation; the address is subscribed. An address that is no
+            longer pending (unsubscribed since) gets a page saying the link no
+            longer works, on GET too.
 
   /m/w/{token}:
     get:
@@ -6850,8 +6854,9 @@ paths:
       description: >-
         GDPR art. 15/20. The subscriber and welcome-offer code, the consent
         history, and the guest's bookings, orders and catering requests in
-        every location of the restaurant, matched on e-mail (any case) or
-        phone. Keys, link hashes and expiry fields are left out. A catering
+        every location of the restaurant (deleted locations too), matched on
+        e-mail (any case) or phone; feature data such as ticket orders is
+        matched the same way. Keys, link hashes and expiry fields are left out. A catering
         request carries its signature (name, masked personal number, signedAt),
         signatureEvidence (the guest's evidence file in the documents bucket:
         file, method, signedAt, what it contains, locked, lockedUntil,

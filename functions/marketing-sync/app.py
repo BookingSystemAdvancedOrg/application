@@ -15,7 +15,10 @@ PURPOSE:
              campaign it came from (its `attribution`)
           -> guest ticked "offers": subscribed (consent time + source kept)
       reservation arrives, or is reserved for a date
-          -> the subscriber's last visit (for "visited within / not since")
+          -> the subscriber's last visit (for "visited within / not since");
+             a date still ahead is held apart and counts once it is here
+      reservation cancelled, missed or moved
+          -> its held date is taken back
       order payment turns paid
           -> +1 order and its total for its channel and campaign
           -> its welcome-offer code is used up (offer results); a pending
@@ -58,6 +61,7 @@ logger.setLevel(logging.INFO)
 _deserializer = TypeDeserializer()
 _COUNTED = ("reserved", "arrived")
 _SUPPRESSED = ("bounced", "complained")
+_NO_VISIT = ("cancelled", "no_show")  # status prefixes (shared/reservations.py)
 
 
 def _image(raw):
@@ -102,6 +106,10 @@ def _reservation(new, old):
         guests = int(new.get("partySize") or 0)
         m.bump_stats(table, tenant_id, day, new.get("locationId"), channel, campaign, bookings=1, guests=guests)
         m.bump_campaign(table, tenant_id, campaign_id, bookings=1, guests=guests)
+    email, was_email = new.get("customerEmail"), (old or {}).get("customerEmail")
+    if m.valid_email(was_email) and (str(status).startswith(_NO_VISIT) or new.get("date") != old.get("date")
+                                     or (m.valid_email(email) and email != was_email)):
+        m.forget_visit(table, tenant_id, was_email, old.get("date"), new.get("reservationId"))
     if status in _COUNTED and m.valid_email(new.get("customerEmail")):
         _subscriber(table, tenant_row, new, opted_in=bool(new.get("marketingOptIn")) and was not in _COUNTED)
 
@@ -110,7 +118,8 @@ def _subscriber(table, tenant_row, item, *, opted_in, source="booking"):
     m.upsert_subscriber(table, tenant_id=item["tenantId"], restaurant=tenant_row.get("name"),
                         email=item["customerEmail"], name=item.get("customerName"), source=source,
                         ref_id=item.get("reservationId") or item.get("orderId") or "",
-                        location_id=item.get("locationId"), visit=item.get("date"), opted_in=opted_in)
+                        location_id=item.get("locationId"), visit=item.get("date"), opted_in=opted_in,
+                        expected=item.get("status") == "reserved" and source == "booking")
 
 
 # --- orders ---------------------------------------------------------------------------

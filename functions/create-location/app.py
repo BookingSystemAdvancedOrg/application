@@ -799,11 +799,19 @@ def _delete_location_and_count(ctx, expected):
         "ConditionExpression": "locationCount > :zero",
         "ExpressionAttributeValues": {":one": {"N": "1"}, ":zero": {"N": "0"}},
     }}
+    # Orders, catering and bookings stay under the id: tenant-purge,
+    # data-retention and guest-privacy find them through this marker (no
+    # locationId attribute, or byLocationId would resolve the location again).
+    marker = {"Put": {
+        "TableName": LOCATION_TABLE_NAME,
+        "Item": _ddb({"PK": expected["PK"], "SK": f"DELETEDLOCATION#{expected['locationId']}",
+                      "deletedAt": _utc_now()}),
+    }}
     version = expected.get("updatedAt") or expected.get("createdAt")
     try:
         try:
             _transact(
-                [delete, decrement],
+                [delete, decrement, marker],
                 token=_token("delete", ctx.tenant_id, expected["locationId"], version),
             )
         except ClientError as exc:
@@ -814,7 +822,7 @@ def _delete_location_and_count(ctx, expected):
                 raise _LocationServiceFailure from None
             # The count is already 0 (drifted) - still delete the location.
             _transact(
-                [delete],
+                [delete, marker],
                 token=_token("delete-uncounted", ctx.tenant_id, expected["locationId"], version),
             )
     except ClientError as exc:

@@ -1222,7 +1222,15 @@ def test_delete_frees_the_plan_slot(app_and_table):
         make_event(method="DELETE", location_id=created["locationId"]), None)
 
     assert response["statusCode"] == 204
-    assert table_items(location_table) == [] and location_count() == 0
+    assert_only_deleted_marker(location_table, created["locationId"])
+    assert location_count() == 0
+
+
+def assert_only_deleted_marker(location_table, location_id):
+    """The row is gone; what is left lets privacy and retention jobs find its guest data."""
+    (marker,) = table_items(location_table)
+    assert marker["SK"] == f"DELETEDLOCATION#{location_id}" and marker["deletedAt"]
+    assert "locationId" not in marker  # or the byLocationId index would resolve it again
 
 
 @pytest.mark.parametrize("method", ["PUT", "DELETE"])
@@ -1299,7 +1307,8 @@ def test_delete_never_drives_the_count_below_zero(app_and_table):
     response = app.handler(make_event(method="DELETE", location_id="location-id"), None)
 
     assert response["statusCode"] == 204
-    assert table_items(location_table) == [] and location_count() == 0
+    assert_only_deleted_marker(location_table, "location-id")
+    assert location_count() == 0
 
 
 def test_suspension_a_moment_ago_reads_as_inactive_not_quota(app_and_table):

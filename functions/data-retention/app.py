@@ -41,7 +41,8 @@ PURPOSE:
     PDFs (S3 Object Lock), tenant profiles, statistics without personal data.
 
     DRY_RUN=true (the default until the owner switches it off) only counts:
-    nothing is written or deleted. Logs and the summary hold counts and
+    nothing is deleted or anonymised. The one write it makes is "protect":
+    extending a charged booking's expiry to the end of the accounting period. Logs and the summary hold counts and
     tenant ids only, never personal data. Every step is idempotent: an item
     that is already gone or anonymised is skipped, so a run that stops
     halfway is finished by the next one. Stream consumers ignore these
@@ -171,6 +172,16 @@ def _set_ttl(table_name, item, ttl, budget):
             raise
 
 
+def _protect(table_name, pk, item, ttl, budget):
+    """Moves a charged booking (and its RID# pointer) to the end of the
+    accounting period. Deletes nothing, so it also runs in a dry run, but
+    there only ever to extend an expiry."""
+    if dry_run() and not 0 < int(item.get("ttl") or 0) < ttl:
+        return
+    _set_ttl(table_name, item, ttl, budget)
+    _set_ttl(table_name, {"PK": pk, "SK": f"RID#{item.get('reservationId')}"}, ttl, budget)
+
+
 # ----------------------------------------------------------------- per type
 def _bookings(location_id, policy, today, now, counts, budget):
     name = os.environ["RESERVATION_TABLE_NAME"]
@@ -181,16 +192,15 @@ def _bookings(location_id, policy, today, now, counts, budget):
             continue
         if isinstance(action, tuple):
             counts["bookingsProtected"] += 1
-            if not dry_run():
-                _set_ttl(name, item, action[1], budget)
-                pointer = {"PK": pk, "SK": f"RID#{item.get('reservationId')}"}
-                _set_ttl(name, pointer, action[1], budget)
+            _protect(name, pk, item, action[1], budget)
             continue
         if action == "anonymise":
             counts["bookingsAnonymised"] += 1
-            if not dry_run():
-                # Only charged bookings are anonymised: they keep the receipt until the period ends.
-                ttl = retention.accounting_ttl(retention.parse_day(item["date"]), policy.accounting_years)
+            # Only charged bookings are anonymised: they keep the receipt until the period ends.
+            ttl = retention.accounting_ttl(retention.parse_day(item["date"]), policy.accounting_years)
+            if dry_run():
+                _protect(name, pk, item, ttl, budget)
+            else:
                 _anonymise(name, item, "booking", now, budget, ttl=ttl)
                 _set_ttl(name, {"PK": pk, "SK": f"RID#{item.get('reservationId')}"}, ttl, budget)
             continue
@@ -242,9 +252,9 @@ def _catering(location_id, policy, today, now, counts, budget):
             if not dry_run():
                 _anonymise(name, item, "catering", now, budget)
                 counts["cateringOffersAnonymised"] += _anonymise_offers(name, history, item, now, budget)
-        elif action is None and item.get("anonymisedAt") and not item.get("offersAnonymisedAt"):
-            # Anonymised by an erasure (guest-privacy) or before the offer rows were
-            # covered: their documents still hold the guest's name, e-mail and address.
+        elif action is None and item.get("anonymisedAt") and not item.get("guestTextAnonymisedAt"):
+            # Anonymised by an erasure (guest-privacy) or before the history was
+            # covered: it may still hold the guest's name, e-mail, address and messages.
             if dry_run():
                 counts["cateringOffersAnonymised"] += 1
             else:
@@ -262,14 +272,14 @@ def _catering(location_id, policy, today, now, counts, budget):
 
 
 def _anonymise_offers(name, history, item, now, budget):
-    """The request's OFFER#vNNNN history rows lose the guest's name, e-mail
-    and (private guest) delivery address (retention.offer_row_anonymise_update),
-    then the request records it (offersAnonymisedAt) so the next run skips it.
-    -> rows changed."""
+    """The request's history loses the guest's name, e-mail, (private guest)
+    delivery address and own messages (retention.history_row_anonymise_update),
+    then the request records it so the next run skips it.
+    -> offer rows changed."""
     request_id = item.get("requestId") or str(item["SK"]).removeprefix("REQUEST#")
     changed = 0
-    for row in _query(history, Key("PK").eq(f"REQUEST#{request_id}") & Key("SK").begins_with("OFFER#")):
-        update = retention.offer_row_anonymise_update(row, item, _iso(now))
+    for row in _query(history, Key("PK").eq(f"REQUEST#{request_id}")):
+        update = retention.history_row_anonymise_update(row, item, _iso(now))
         if not update:
             continue
         budget.check()
@@ -279,15 +289,17 @@ def _anonymise_offers(name, history, item, now, budget):
             dynamo.table(history).update_item(Key={"PK": row["PK"], "SK": row["SK"]}, UpdateExpression=expr,
                                               ConditionExpression="attribute_exists(#pk)",
                                               ExpressionAttributeNames=names, ExpressionAttributeValues=values)
-            changed += 1
+            changed += row["SK"].startswith("OFFER#")
         except ClientError as exc:
             if not _missing(exc):
                 raise
     budget.check()
     try:
         dynamo.table(name).update_item(Key={"PK": item["PK"], "SK": item["SK"]},
-                                       UpdateExpression="SET #oa = :oa", ConditionExpression="attribute_exists(#pk)",
-                                       ExpressionAttributeNames={"#oa": "offersAnonymisedAt", "#pk": "PK"},
+                                       UpdateExpression=retention.CATERING_HISTORY_DONE,
+                                       ConditionExpression="attribute_exists(#pk)",
+                                       ExpressionAttributeNames={"#oa": "offersAnonymisedAt",
+                                                                 "#gt": "guestTextAnonymisedAt", "#pk": "PK"},
                                        ExpressionAttributeValues={":oa": _iso(now)})
     except ClientError as exc:
         if not _missing(exc):
@@ -400,8 +412,8 @@ def _tenants():
 def _locations(tenant_id):
     for row in _query(os.environ["LOCATION_TABLE_NAME"], Key("PK").eq(f"TENANT#{tenant_id}")):
         sk = str(row.get("SK", ""))
-        if sk.startswith("LOCATION#"):
-            yield row.get("locationId") or sk.removeprefix("LOCATION#")
+        if sk.startswith(("LOCATION#", "DELETEDLOCATION#")):  # a deleted location's guest data stays
+            yield row.get("locationId") or sk.split("#", 1)[1]
 
 
 def run_tenant(tenant_id, policy, now, counts, budget):

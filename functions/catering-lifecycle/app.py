@@ -232,9 +232,11 @@ def _expire(payload):
         sets.append("staleSigningOrder = :so")  # the signing webhook cancels it (it has the secret)
         values[":so"] = order
     _, location = _context(item)
+    # A signed contract keeps its signing record (signers, locked evidence, PDF).
+    removes = [] if item["status"] == c.SIGNED else ["signing"]
     try:
         c.transact([
-            c.head_update(item, to_status=c.EXPIRED, sets=sets, values=values, removes=["signing"]),
+            c.head_update(item, to_status=c.EXPIRED, sets=sets, values=values, removes=removes),
             c.capacity_change(item["locationId"], c.settings_of(location), item["deliveryDate"],
                               -int(item.get("capacityHeld") or 0)),
             c.audit_put(item["requestId"], "expired", "system", now, kind=kind),

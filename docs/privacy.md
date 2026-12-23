@@ -142,7 +142,7 @@ only), `functions/guest-privacy`:
 - **Export:** `GET /privacy/guests?email=&phone=` returns, as JSON, the
   subscriber and welcome-offer code, the consent history, and every
   booking, order and catering request of the guest in all the restaurant's
-  locations (matched on e-mail, any case, or phone). A catering request
+  locations, deleted ones too (matched on e-mail, any case, or phone). A catering request
   includes its signature (name, masked personal number, time), the guest's
   own events from the history (request, signing with IP and method) and
   `signatureEvidence`: the guest's evidence file in the documents bucket,
@@ -180,9 +180,9 @@ only), `functions/guest-privacy`:
   - the catering history's offer documents (`OFFER#vNNNN`) lose the
     guest's name, e-mail and a private guest's delivery address
     (`offerRecordsAnonymised`; needs UpdateItem on the history table,
-    otherwise data-retention's next run does it). The audit events (IP and
-    user agent of signing events) are not touched (signature evidence,
-    section 7).
+    otherwise data-retention's next run does it). The same step removes
+    the guest's own change and rejection messages from the audit events; their
+    IP and user agent are not touched (signature evidence, section 7).
   - anything still in progress (a coming booking, an open or unpaid order,
     a catering request not yet delivered or closed) is kept and listed;
     the restaurant cancels it, then erases again.
@@ -196,7 +196,9 @@ only), `functions/guest-privacy`:
   conditional on `attribute_not_exists(anonymisedAt)`. A run that stops is
   finished by the next one.
 - **Dry run first.** With `var.data_retention_dry_run = true`, the default in
-  both environments, it only logs counts per data type. Check them in dev
+  both environments, it only logs counts per data type. The one write it
+  still makes extends the expiry of a booking with a card charge to the end
+  of the accounting period (nothing is deleted). Check the counts in dev
   (CloudWatch, log line `{"retention": ...}`), then set it to false.
 - **Counts only.** Logs and failure e-mails hold counts and tenant ids, never
   personal data.
@@ -212,8 +214,13 @@ only), `functions/guest-privacy`:
   row's signature copies, the signing order down to its reference, and
   the offer documents in the history (`OFFER#vNNNN`: name, e-mail, a
   private guest's delivery address; also for requests an erasure
-  anonymised, picked up by the missing `offersAnonymisedAt`). Amounts, VAT, lines, numbers, dates, payment ids and company invoice
+  anonymised, picked up by the missing `guestTextAnonymisedAt`), and the
+  guest's change and rejection messages (on the request and in its audit
+  events). Amounts, VAT, lines, numbers, dates, payment ids and company invoice
   details stay.
+- **Deleted locations** keep a `DELETEDLOCATION#<id>` marker in the location
+  table, so retention, export, erasure and the purge still reach their guest
+  data.
 - **Offboarding** stays with `tenant-purge` (90 days), which now also deletes
   the restaurant's consent records.
 - **Marketing subscriber rows:** unconfirmed sign-ups deleted after 30 days;
@@ -268,9 +275,7 @@ only), `functions/guest-privacy`:
    personal number) stay until the 13-month lifecycle rule: deleting them at
    binding needs `s3:ListBucketVersions` and `s3:DeleteObjectVersion` on
    `*/offers/*` for catering-offer, catering-customer and
-   catering-signing-webhook; (e) guest-privacy needs UpdateItem on the
-   catering-request-history table to strip the offer documents at once
-   (data-retention has it and does it at its next run).
+   catering-signing-webhook.
 6. **LEGAL REVIEW:** the privacy notice template
    (`shared/privacy_notice.py`) and the guest notice texts.
 7. Booking confirmations carry the withdrawal link (`shared/messages.py`,

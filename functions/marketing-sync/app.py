@@ -110,10 +110,13 @@ def _reservation(new, old):
         guests = int(new.get("partySize") or 0)
         m.bump_stats(table, tenant_id, day, new.get("locationId"), channel, campaign, bookings=1, guests=guests)
         m.bump_campaign(table, tenant_id, campaign_id, bookings=1, guests=guests)
-    email, was_email = new.get("customerEmail"), (old or {}).get("customerEmail")
-    if m.valid_email(was_email) and (str(status).startswith(_NO_VISIT) or new.get("date") != old.get("date")
+    # The old row's date is not on a move's INSERT, so every date held for the
+    # booking goes; the one it has now is put back below.
+    email, was_email = new.get("customerEmail"), (old or new).get("customerEmail")
+    moved = new.get("date") != old.get("date") if old else not is_new
+    if m.valid_email(was_email) and (str(status).startswith(_NO_VISIT) or moved
                                      or (m.valid_email(email) and email != was_email)):
-        m.forget_visit(table, tenant_id, was_email, old.get("date"), new.get("reservationId"))
+        m.forget_visit(table, tenant_id, was_email, new.get("reservationId"))
     if status in _COUNTED and m.valid_email(new.get("customerEmail")):
         _subscriber(table, tenant_row, new, opted_in=bool(new.get("marketingOptIn")) and is_new)
 

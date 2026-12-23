@@ -318,8 +318,13 @@ def _gift_card_answer(tenant_id, payload):
 def _reserve_gift_card(ctx, location_id, order_id, code, total):
     """{cardId, last4, debitedOre} reserved for this order, or raises Closed
     (409) with the feature's code."""
-    answer = _gift_card_answer(ctx.tenant_id, {"op": "reserve", "locationId": location_id, "orderId": order_id,
-                                               "code": code, "totalOre": total})
+    try:
+        answer = _gift_card_answer(ctx.tenant_id, {"op": "reserve", "locationId": location_id, "orderId": order_id,
+                                                   "code": code, "totalOre": total})
+    except feature_hooks.HookFailed:
+        # The debit may be made with only its answer lost; without one this reverses nothing.
+        _reverse_gift_card(ctx.tenant_id, location_id, order_id)
+        raise
     if not answer["ok"]:
         raise o.Closed(str(answer.get("code") or "gift_card_refused"))
     gift = {"cardId": answer["cardId"], "last4": answer["cardLast4"], "debitedOre": int(answer["debitedOre"])}
@@ -331,8 +336,9 @@ def _reserve_gift_card(ctx, location_id, order_id, code, total):
 
 
 def _reverse_gift_card(tenant_id, location_id, order_id):
-    """Gives a reserved amount back. Best effort here: the order never got
-    paid, and the feature also reverses on its own expiry."""
+    """Gives a reserved amount back. Best effort: no job repeats it, so a
+    logged reverse_failed means the card may still be debited for an order
+    that does not exist."""
     try:
         _gift_card_answer(tenant_id, {"op": "reverse", "locationId": location_id, "orderId": order_id})
     except feature_hooks.HookFailed:

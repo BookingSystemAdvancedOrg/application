@@ -215,7 +215,8 @@ over after 60 minutes.
 **Sent again (`requestId`, optional):** the order id is derived from it, so
 a POST repeated after a lost answer returns the first answer and never makes
 (or debits a gift card for) a second order. Same id with other content, or an
-order that failed: 409 `changed_retry`, the site makes a new id. While the
+order that failed: 409 `changed_retry`, the site makes a new id (also when the
+gift card's answer was lost and its debit given back). While the
 first POST is still running (lease `REQ#<orderId>`): 503 `order_in_progress`.
 
 **Back from the payment step (`replacesOrderId`, `replacesOrderToken`):** the

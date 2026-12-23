@@ -760,13 +760,17 @@ def upsert_subscriber(table, *, tenant_id, restaurant, email, name, source, ref_
     return sid
 
 
-def forget_visit(table, tenant_id, email, date, ref_id):
-    """Takes back a booked date: the booking was cancelled, missed or moved."""
+def forget_visit(table, tenant_id, email, ref_id):
+    """Takes back every date held for a booking that was cancelled, missed or moved."""
     from botocore.exceptions import ClientError
+    key = sub_key(tenant_id, subscriber_id(tenant_id, email.strip().lower()))
+    row = table.get_item(Key=key, ConsistentRead=True).get("Item") or {}
+    held = {v for v in row.get("upcomingVisits") or () if str(v).partition("#")[2] == ref_id}
+    if not held:
+        return
     try:
-        table.update_item(Key=sub_key(tenant_id, subscriber_id(tenant_id, email.strip().lower())),
-                          UpdateExpression="DELETE upcomingVisits :v", ConditionExpression="attribute_exists(PK)",
-                          ExpressionAttributeValues={":v": {f"{date}#{ref_id}"}})
+        table.update_item(Key=key, UpdateExpression="DELETE upcomingVisits :v",
+                          ConditionExpression="attribute_exists(PK)", ExpressionAttributeValues={":v": held})
     except ClientError as exc:
         if not dynamo.conditional_failed(exc):
             raise

@@ -517,7 +517,8 @@ def _accept_dpa(ctx, event):
     body = _body(event)
     if set(body) - {"version"}:
         raise ValueError("only version may be sent")
-    if body.get("version") != dpa.CURRENT_VERSION:
+    version = body.get("version")
+    if not dpa.acceptable(version, _fresh_profile(ctx.tenant_id)):
         return http.respond(
             HTTPStatus.CONFLICT.value,
             {"error": "dpa_version_outdated", "currentVersion": dpa.CURRENT_VERSION},
@@ -525,13 +526,13 @@ def _accept_dpa(ctx, event):
     accepted_at = _now()
     user = _accepting_user(ctx)
     record = {
-        **dpa.record_key(ctx.tenant_id, accepted_at),
+        **dpa.record_key(ctx.tenant_id, version, accepted_at),
         "tenantId": ctx.tenant_id,
-        "version": dpa.CURRENT_VERSION,
+        "version": version,  # the text the owner read
         "acceptedAt": accepted_at,
         "acceptedBy": user,
     }
-    summary = {"version": dpa.CURRENT_VERSION, "acceptedAt": accepted_at, "acceptedBySub": ctx.sub}
+    summary = {"version": version, "acceptedAt": accepted_at, "acceptedBySub": ctx.sub}
     # The resource's client takes plain Python values, like Table calls.
     table(TENANT_TABLE_NAME).meta.client.transact_write_items(
         TransactItems=[

@@ -123,6 +123,20 @@ def test_a_cancelled_future_booking_leaves_the_last_visit_alone(mkt_env):  # noq
     assert m.in_audience(row, lapsed, today) and not m.in_audience(row, recent, today)
 
 
+def test_a_booking_moved_to_another_date_leaves_no_visit_behind(mkt_env):  # noqa: F811
+    sync = load("marketing-sync")
+    sync.handler(stream(RES_TABLE, booking(date=_day(10), version=1)), None)
+    sync.handler(stream(RES_TABLE, booking(reservationId="r2", date=_day(12), version=1)), None)
+    # A new date is a new key: the stream has an INSERT without an old image.
+    moved = booking(date=_day(20), version=2)
+    sync.handler(stream(RES_TABLE, moved), None)
+    assert subscriber(mkt_env)["upcomingVisits"] == {f"{_day(20)}#r1", f"{_day(12)}#r2"}
+    sync.handler(stream(RES_TABLE, {**moved, "status": "cancelled_no_charge", "version": 3}, old=moved), None)
+    row = subscriber(mkt_env)
+    assert row["upcomingVisits"] == {f"{_day(12)}#r2"}  # the guest's other booking stays
+    assert m.last_visit(row, _day(11)) is None
+
+
 def test_anonymising_a_past_booking_keeps_the_visit(mkt_env):  # noqa: F811
     sync = load("marketing-sync")
     today = booking(date=_day(0))

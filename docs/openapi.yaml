@@ -3579,7 +3579,9 @@ paths:
       description: |
         Owner only. Records that the caller accepted `version`, which must be
         the current DPA version (409 `dpa_version_outdated` with
-        `currentVersion` otherwise). Each acceptance is an append-only row
+        `currentVersion` otherwise). While a new version rolls out, the one
+        before it is taken too, as long as the current one isn't accepted;
+        `dpa.upToDate` then stays false. Each acceptance is an append-only row
         (version, time, accepting user); the response is the tenant with an
         updated `dpa`. A new tenant (`dpa.required`) serves no public routes
         until a version is accepted.

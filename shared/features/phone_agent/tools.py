@@ -212,6 +212,8 @@ _TODAY_WORDS = re.compile(r"(?<!\w)(i dag|idag|i kväll|ikväll|i kveld|i aften|
                           r"(?!\w)")
 _WEEK_WORDS = re.compile(r"(?<!\w)(vecka|veckan|veckor|week|weeks|woche|wochen|uke|uka|uker|uge|ugen|uger)(?!\w)")
 _DAY_OF_MONTH = re.compile(r"(?<!\w)(den|the|am|le|el|il)\s+\d{1,2}(?![\d:.]\d)")
+_DIGIT_DAY = re.compile(r"(?<!\w)(?:den|the|am|le|el|il)\s+(\d{1,2})(?!\d|[:.]\d)")
+_ISO_DATE = re.compile(r"(?<!\d)\d{4}-\d{2}-\d{2}(?!\d)")
 # "andra" is also "other", "second" also a unit: no date by themselves.
 _AMBIGUOUS_ORDINALS = frozenset(("andra", "second", "andre", "anden"))
 _NO_WORDS = frozenset("nej nä nää nope no nein nei nee".split())
@@ -1556,7 +1558,9 @@ class Executor:
         name the old slot `was` too (a move), but no third time: a list of
         free times is an offer, not a read-back. In a language whose words
         are not read (readback.PARSED) a question naming no other time
-        counts, as in readback.covers."""
+        counts, as in readback.covers. A date or weekday that is neither
+        this day's nor `was`'s contradicts it; a named date must include this
+        day, and only without one does the weekday stand for it."""
         if not self.tracked or self.turn is None:
             return True
         said = self.state.get("said") or {}
@@ -1573,9 +1577,33 @@ class Executor:
         if lang not in readback.PARSED and re.search(r"[?？؟]", text):
             return True
         when = date.fromisoformat(day)
-        return (any(readback.same_clock(t, time) for t in times)
-                and (day in text or when.weekday() in readback.weekdays(text, lang)
-                     or when in readback.dates(text, lang, when, self.today)))
+        slots = [when] + ([date.fromisoformat(was[0])] if was else [])
+        weekdays = readback.weekdays(text, lang)
+        if weekdays - {d.weekday() for d in slots}:
+            return False
+        # (month, day of month) as said, either may be left out ("den tionde").
+        low = " ".join(text.lower().split())
+        said_days = readback._month_day(text, lang)
+        said_days += [(None, int(n)) for n in _DIGIT_DAY.findall(low)]
+        for code in dict.fromkeys(x for x in (lang, "en") if x in readback.ORDINALS):
+            words = readback.ORDINALS[code]
+            alternation = readback._alternation(set(words) - _AMBIGUOUS_ORDINALS)
+            said_days += [(None, words[w]) for w in re.findall(rf"(?<![\w-])(?:{alternation})(?!\w)", low)]
+        exact = readback.relative_dates(text, lang, self.today)
+        exact += [d for d in slots if d.isoformat() in text]
+
+        def fits(said_day, d):
+            return said_day[0] in (None, d.month) and said_day[1] in (None, d.day)
+
+        if (any(not any(fits(s, d) for d in slots) for s in said_days) or any(d not in slots for d in exact)
+                or any(iso not in [d.isoformat() for d in slots] for iso in _ISO_DATE.findall(text))):
+            return False
+        numbered = [s for s in said_days if s[1] is not None]
+        if numbered or exact:
+            named = when in exact or any(fits(s, when) for s in numbered)
+        else:
+            named = when.weekday() in weekdays
+        return named and any(readback.same_clock(t, time) for t in times)
 
     def move_reservation(self, args):
         self._own(args["reservationId"])

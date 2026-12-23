@@ -387,7 +387,7 @@ def handler(event, context):
     deadline = time.monotonic() + max(10.0, remaining - 60)
     due = table.query(KeyConditionExpression=Key("PK").eq("SCHEDULE") & Key("SK").lte(now.isoformat() + "~"),
                       Limit=20).get("Items") or []
-    handled = 0
+    handled = failures = 0
     for entry in due:
         if time.monotonic() > deadline:
             break
@@ -402,6 +402,7 @@ def handler(event, context):
             sendable = _tenant_can_send(tenant_id)
         except (BotoCoreError, ClientError):
             logger.exception("tenant read failed; next run retries")
+            failures += 1
             table.update_item(Key={"PK": m.cmp_pk(tenant_id), "SK": f"CMP#{campaign_id}"},
                               UpdateExpression="REMOVE leaseUntil")
             continue
@@ -423,6 +424,7 @@ def handler(event, context):
             continue
         except (BotoCoreError, ClientError, feature_hooks.HookFailed):
             logger.exception("marketing campaign run failed; next run resumes")
+            failures += 1
             table.update_item(Key={"PK": m.cmp_pk(tenant_id), "SK": f"CMP#{campaign_id}"},
                               UpdateExpression="REMOVE leaseUntil")
             continue
@@ -445,4 +447,6 @@ def handler(event, context):
         handled += 1
         logger.info(json.dumps({"marketing": "campaign_run", "tenantId": tenant_id, "campaignId": campaign_id,
                                 "outcome": outcome}))
+    if failures:  # one line per failed run, counted by the metric filter alarm
+        logger.error(json.dumps({"marker": "MARKETING_SEND_RUN_FAILED", "failed": failures}))
     return {"campaigns": handled}

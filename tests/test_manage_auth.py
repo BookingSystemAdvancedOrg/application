@@ -712,6 +712,8 @@ def guard(app, monkeypatch):
     monkeypatch.setattr(request_guard, "table", lambda name: table)
     monkeypatch.setattr(app, "FORGOT_LIMIT", (2, 900))
     monkeypatch.setattr(app, "RESET_LIMIT", (2, 900))
+    frozen = app._now()
+    monkeypatch.setattr(app, "_now", lambda: frozen)  # fixed windows: no boundary mid-test
     return table
 
 

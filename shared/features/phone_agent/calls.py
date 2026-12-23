@@ -305,13 +305,17 @@ def process(call, *, state=None, at=None, notify_cap=None):
 
 
 def check_cap(tenant_row, config, end, *, warn):
-    """After metering: 80 % warns the owner once, 100 % publishes CapReached once."""
+    """After metering: 80 % warns the owner once, 100 % publishes CapReached once.
+    warn=None (the caller cannot send it): the 80 % step is left, unmarked,
+    for a later call."""
     tenant_id = tenant_row["tenantId"]
     row = pa.usage(tenant_id, end)
     minutes, cap = int(row.get("minutes") or 0), pa.tenant_cap(tenant_row, config)
     if cap <= 0:
         return
     for flag, threshold in (("warned80", 0.8), ("capReached", 1.0)):
+        if flag == "warned80" and warn is None:
+            continue
         if minutes >= cap * threshold and not row.get(flag):
             try:
                 pa.table().update_item(Key=pa.usage_key(tenant_id, end), UpdateExpression=f"SET {flag} = :t",

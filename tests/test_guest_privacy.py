@@ -319,3 +319,17 @@ def test_an_abandoned_checkout_does_not_block_the_erasure(env, guest):
     assert [k["id"] for k in kept if k["kind"] == "order"] == ["open"]
     gone = guest["order"].get_item(Key={"PK": pk, "SK": "ORDER#2999-01-01#gone"})["Item"]
     assert "customerEmail" not in gone and gone["status"] == "pending_payment"
+
+
+def test_export_carries_no_card_link_secrets(env, guest):
+    guest["reservation"].update_item(
+        Key={"PK": f"LOCATION#{LOC_A}", "SK": "RESERVATION#2999-01-10#next"}, UpdateExpression="SET cardLink = :l",
+        ExpressionAttributeValues={":l": {"code": "SecretCode1", "url": "https://x.se/k/SecretCode1",
+                                          "sessionId": "cs_live_secret", "sends": 1,
+                                          "textedAt": "2026-10-01T10:00:00Z",
+                                          "earlier": [{"code": "SecretCode0", "sessionId": "cs_old_secret"}]}})
+    body = call(env, "GET", "/privacy/guests", query={"email": "anna@example.se"})[1]
+    dumped = json.dumps(body)
+    assert "SecretCode" not in dumped and "_secret" not in dumped
+    (link,) = [b["cardLink"] for b in body["bookings"] if "cardLink" in b]
+    assert link == {"sends": 1, "textedAt": "2026-10-01T10:00:00Z"}

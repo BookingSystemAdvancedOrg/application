@@ -240,7 +240,7 @@ def test_both_parties_sign_with_bankid_through_the_real_handlers(cf, notify, cus
     assert sent_sign["web"] == {"referringDomain": "roma.example.se", "userAgent": "E2E-Agent/1"}
     assert base64.b64decode(sent_sign["userNonVisibleData"]).decode() == f"sha256:{s['pdfSha256']}"
     shown = base64.b64decode(sent_sign["userVisibleData"]).decode()
-    assert "Jag godkänner offerten och villkoren och signerar via Booqy." in shown and s["pdfSha256"][:32] in shown
+    assert "Jag godkänner offerten med villkoren och signerar via Booqy." in shown and s["pdfSha256"][:32] in shown
     assert body_of(guest(cf, "GET", "", rid, token))["signingOpen"] is True
 
     first = guest_poll(cf, rid, token)

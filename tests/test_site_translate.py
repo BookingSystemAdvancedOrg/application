@@ -184,6 +184,7 @@ def test_limit_env_names_match_terraform():
 
 
 def test_over_a_budget_the_misses_stay_swedish_but_hits_are_served(app, monkeypatch):
+    freeze_clock(app, monkeypatch)
     call(app, {"lang": "en", "texts": ["Boka bord"]})
     monkeypatch.setenv("SITE_TRANSLATE_TENANT_CHARS_PER_30D", "20")
     status, body, _ = call(app, {"lang": "en", "texts": ["Boka bord", "En mycket lång text här"]})
@@ -195,7 +196,14 @@ def test_over_a_budget_the_misses_stay_swedish_but_hits_are_served(app, monkeypa
     assert used == {"tr-ip-chars": 9, "tr-tenant-chars": 9, "tr-global-chars": 9}
 
 
+def freeze_clock(app, monkeypatch):
+    """The limits count in fixed windows: no boundary mid-test."""
+    frozen = datetime.now(timezone.utc)
+    monkeypatch.setattr(app["m"], "datetime", type("Frozen", (datetime,), {"now": classmethod(lambda cls, tz=None: frozen)}))
+
+
 def test_the_ip_character_budget_is_per_ip(app, monkeypatch):
+    freeze_clock(app, monkeypatch)
     monkeypatch.setenv("SITE_TRANSLATE_IP_CHARS_PER_HOUR", "10")
     assert call(app, {"lang": "en", "texts": ["Boka bord"]})[1]["partial"] is False
     assert call(app, {"lang": "en", "texts": ["Avboka"]})[1]["partial"] is True
@@ -203,6 +211,7 @@ def test_the_ip_character_budget_is_per_ip(app, monkeypatch):
 
 
 def test_requests_per_ip_are_limited(app, monkeypatch):
+    freeze_clock(app, monkeypatch)
     monkeypatch.setenv("SITE_TRANSLATE_IP_REQUESTS_PER_5MIN", "2")
     assert call(app, {"lang": "en", "texts": ["A b"]})[0] == 200
     assert call(app, {"lang": "en", "texts": ["A b"]})[0] == 200

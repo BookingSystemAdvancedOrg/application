@@ -38,7 +38,7 @@ from decimal import Decimal
 
 from botocore.exceptions import ClientError
 
-from shared import dynamo, payment_methods, refunds, sms
+from shared import dynamo, payment_methods, refunds, retention, sms
 from shared import reservations as r
 from shared import stripe_client as stripe
 
@@ -729,7 +729,27 @@ def record_outcome(item, kind, pay_status, intent_id, error, now, actor):
         ExpressionAttributeNames=names,
         ExpressionAttributeValues=values,
     )
+    if pay_status == PAY_SUCCEEDED:
+        _keep_receipt(item)
     return {**item, "status": new_status, "payment": payment}
+
+
+def _keep_receipt(item):
+    """A charged fee is bookkeeping: the booking and its pointer outlive the
+    booking's TTL until the accounting period ends (also set by data-retention,
+    which may only be counting)."""
+    day = retention.parse_day(item.get("date"))
+    if not day:
+        return
+    ttl = retention.accounting_ttl(day, retention.policy().accounting_years)
+    for key in (_key(item), r.pointer_key(item["locationId"], item["reservationId"])):
+        try:
+            dynamo.table(r.reservation_table()).update_item(
+                Key=key, UpdateExpression="SET #t = :t", ConditionExpression="attribute_exists(PK)",
+                ExpressionAttributeNames={"#t": "ttl"}, ExpressionAttributeValues={":t": ttl})
+        except ClientError as exc:
+            if not dynamo.conditional_failed(exc):
+                raise
 
 
 def run_charge(item, kind, now, actor, amount=None):

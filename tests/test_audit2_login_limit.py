@@ -31,6 +31,8 @@ def guard(app, monkeypatch):  # noqa: F811
     table = _GuardTable()
     monkeypatch.setattr(request_guard, "table", lambda name: table)
     monkeypatch.setattr(app, "LOGIN_LIMITS", (("auth-login-ip", 3, 300), ("auth-login-ip-hour", 5, 3600)))
+    frozen = app._now()
+    monkeypatch.setattr(app, "_now", lambda: frozen)  # fixed windows: no boundary mid-test
     return table
 
 

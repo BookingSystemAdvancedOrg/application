@@ -235,13 +235,18 @@ def _plain(value):
     return value
 
 
+_CARD_LINK_EXPORTED = ("expiresAt", "partySize", "sends", "textedAt", "doneAt")
+
+
 def _export_view(item):
-    """A stored row without keys, link hashes, expiry and a phone booking's
-    card link url (a bearer link; by, sends and textedAt stay)."""
+    """A stored row without keys, link hashes, expiry and the card links'
+    bearer secrets (url, code, Stripe sessions, earlier links)."""
     view = {k: _plain(v) for k, v in item.items()
             if k not in ("PK", "SK", "ttl") and not k.endswith("Hash")}
     if isinstance(view.get("guaranteeLink"), dict):
         view["guaranteeLink"] = {k: v for k, v in view["guaranteeLink"].items() if k != "url"}
+    if isinstance(view.get("cardLink"), dict):
+        view["cardLink"] = {k: v for k, v in view["cardLink"].items() if k in _CARD_LINK_EXPORTED}
     return view
 
 

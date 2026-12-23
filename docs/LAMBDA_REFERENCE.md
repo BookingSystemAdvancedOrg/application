@@ -1180,7 +1180,8 @@ lead time, party size, fees), table minutes booked and open (opening hours
 x the published layout), paid orders per hour (revenue, table/pickup, prep
 time, late), dishes per hour, dish pairs, catering (requests, offers,
 accepted, delivered revenue, reply hours) and website visits per channel.
-Rows are overwritten whole: idempotent.
+Rows are overwritten whole: idempotent. A location that fails does not stop
+the others; the run then raises, so the errors alarm fires.
 
 ### 33. `insights`
 **Trigger:** API Gateway `GET /insights` - Auth: `JWT` (owner; staff when the owner allows it)

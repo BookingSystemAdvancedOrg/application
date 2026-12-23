@@ -95,7 +95,11 @@ def _reservation(new, old):
         return
     table = _table()
     status, was = new.get("status"), (old or {}).get("status")
-    if status == "reserved" and was not in _COUNTED and new.get("source") == "online" \
+    # A moved booking arrives as an INSERT (delete + put on the new date) with
+    # a bumped version, and an undone no-show comes back to reserved/arrived:
+    # neither is a new booking, so neither counts again nor re-subscribes.
+    is_new = was in ("pending", "held") if old else int(new.get("version") or 1) == 1
+    if status == "reserved" and is_new and new.get("source") == "online" \
             and m.first_time(table, tenant_id, "BOOKING", new.get("reservationId")):
         channel, campaign, campaign_id = _attr(new)
         day = m.local_day(new.get("createdAt"), new.get("timezone"))
@@ -103,7 +107,7 @@ def _reservation(new, old):
         m.bump_stats(table, tenant_id, day, new.get("locationId"), channel, campaign, bookings=1, guests=guests)
         m.bump_campaign(table, tenant_id, campaign_id, bookings=1, guests=guests)
     if status in _COUNTED and m.valid_email(new.get("customerEmail")):
-        _subscriber(table, tenant_row, new, opted_in=bool(new.get("marketingOptIn")) and was not in _COUNTED)
+        _subscriber(table, tenant_row, new, opted_in=bool(new.get("marketingOptIn")) and is_new)
 
 
 def _subscriber(table, tenant_row, item, *, opted_in, source="booking"):

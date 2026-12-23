@@ -10,7 +10,7 @@ short of time). Any error, a FunctionError or a dropped notice is a
 failure. Logged without the phone, the text or the link.
 
 Used by mark-arrived: the card link of a booking that grew past the card
-threshold (shared/card_link.py).
+threshold (shared/card_link.py). The waitlist sends its own kinds through it.
 
 ENV_VARS:
     NOTIFICATION_FUNCTION_NAME   the notification:live alias ARN (unset: no SMS)
@@ -50,9 +50,9 @@ def _client(read_timeout=READ_SECONDS):
     return client
 
 
-def _invoke(tenant_id, location_id, phone, text, read_timeout, email=None):
-    notice = {"version": 1, "kind": KIND, "tenantId": tenant_id, "locationId": location_id,
-              "channel": "sms", "to": phone, "text": text, "replyTo": None}
+def _invoke(tenant_id, location_id, phone, text, read_timeout, email=None, kind=KIND, reply_to=None):
+    notice = {"version": 1, "kind": kind, "tenantId": tenant_id, "locationId": location_id,
+              "channel": "sms", "to": phone, "text": text, "replyTo": reply_to}
     if email:
         notice["fallbackEmail"] = email  # the restaurant's SMS allowance is used up: the link goes by e-mail
     try:
@@ -73,7 +73,8 @@ def _invoke(tenant_id, location_id, phone, text, read_timeout, email=None):
     return "failed", str(out.get("reason") or "dropped"), False
 
 
-def send(tenant_id, location_id, phone, text, *, reservation_id, lambda_context=None, email=None):
+def send(tenant_id, location_id, phone, text, *, reservation_id, lambda_context=None, email=None, kind=KIND,
+         reply_to=None):
     """Texts `text` to `phone`. Returns (result, reason, maybe_sent):
     ("sent", None, False) or ("failed", reason, maybe_sent)."""
     if not configured():
@@ -84,7 +85,7 @@ def send(tenant_id, location_id, phone, text, *, reservation_id, lambda_context=
         result, reason, maybe_sent = "failed", "no_time", False
     else:
         read_timeout = READ_SECONDS if seconds is None else max(1, min(READ_SECONDS, int(seconds - 4)))
-        result, reason, maybe_sent = _invoke(tenant_id, location_id, phone, text, read_timeout, email)
+        result, reason, maybe_sent = _invoke(tenant_id, location_id, phone, text, read_timeout, email, kind, reply_to)
     (logger.info if result == "sent" else logger.warning)(json.dumps({
-        "cardLinkSms": result, "reservationId": reservation_id, "reason": reason, "maybeSent": maybe_sent}))
+        "cardLinkSms" if kind == KIND else "noticeSms": result, "kind": kind, "reservationId": reservation_id, "reason": reason, "maybeSent": maybe_sent}))
     return result, reason, maybe_sent

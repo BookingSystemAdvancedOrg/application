@@ -226,4 +226,6 @@ def handler(event, context):
 
     summary = {"days": done, "failed": failed, "round": round_no, "handedOverAfter": handed_over}
     logger.info(json.dumps(summary))
+    if failed:  # fails the invocation, so the errors alarm fires
+        raise RuntimeError(f"insights-rollup failed for {len(failed)} location(s)")
     return summary

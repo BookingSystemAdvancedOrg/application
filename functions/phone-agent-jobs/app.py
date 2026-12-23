@@ -56,6 +56,13 @@ def _scan(filter_expression):
         args["ExclusiveStartKey"] = page["LastEvaluatedKey"]
 
 
+def _check_cap(tenant_id, end):
+    """CapReached for minutes only the sweep metered. No 80 % e-mail from
+    here: this function may not invoke notification."""
+    row = {**(tenant.get_tenant(tenant_id, fresh=True) or {}), "tenantId": tenant_id}
+    calls.check_cap(row, pa.get_config(tenant_id), end, warn=None)
+
+
 def sweep(at=None):
     at = at or pa.now()
     rows = _scan(Attr("SK").begins_with("CALL#") & Attr("status").is_in(list(calls.OPEN) + ["ended"]))
@@ -79,7 +86,7 @@ def sweep(at=None):
         elif at - (pa.parse_iso(call.get("endedAt")) or at) < STUCK_ENDED:
             continue
         state = json.loads(call.get("toolState") or "{}")
-        calls.process(call, state=state, at=at)
+        calls.process(call, state=state, at=at, notify_cap=_check_cap)
         processed += 1
     return {"ended": ended, "processed": processed}
 

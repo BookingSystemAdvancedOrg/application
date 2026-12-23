@@ -5,6 +5,7 @@ fake answers of the existing Lambdas), each in Swedish and English, each
 asserting that the art. 50 disclosure is the first agent turn."""
 
 import json
+from datetime import timedelta
 
 import pytest
 
@@ -330,6 +331,20 @@ def test_cap_reached_mid_month_refuses_and_warns(live):
     _refused_ref = Phone(live, "ref-cap-3").row()
     assert _refused_ref["refusedReason"] == "cap"
     assert [c["notice"]["kind"] for c in live.lam.calls] == ["phone-agent.cap-warning"]   # warned once
+
+
+def test_the_sweep_publishes_cap_reached_but_leaves_the_80_percent_warning(live):
+    call(live, "PUT", "/tenant/phone-agent/config", body={"agentName": "Sara", "tone": "friendly",
+                                                          "languages": ["sv"], "recording": {"enabled": False},
+                                                          "minutesCapPerMonth": 1, "version": 0})
+    Phone(live)
+    jobs = __import__("test_phone_agent_support").load("phone-agent-jobs")
+    jobs._clients["voice"] = live.voice
+    assert jobs.sweep(live.clock.value + timedelta(minutes=10))["processed"] == 1
+    assert any(t == "PhoneMinutes.CapReached" for t, _ in live.published)
+    (usage,) = [i for i in pa.query_all(pa.tenant_pk(TENANT_A), "USAGE#")]
+    assert usage["capReached"] is True and "warned80" not in usage
+    assert live.lam.calls == []
 
 
 def test_webhooks_also_answer_on_the_function_url(live):

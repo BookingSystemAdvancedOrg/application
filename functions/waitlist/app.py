@@ -49,7 +49,7 @@ import boto3
 from botocore.exceptions import BotoCoreError, ClientError
 
 from shared import availability, booking_rules, dynamo, events, guarantee, http, manage_link, request_guard, site, tenant
-from shared import bot_check, console_invoke, table_names
+from shared import bot_check, console_invoke, link_sms, table_names
 from shared import reservations as r
 from shared.features import waitlist as wl
 from shared import super_access
@@ -106,8 +106,10 @@ def _text(kind, entry, location, link):
 
 def _notify(ctx_tenant, entry, location, kind):
     """Records notice{kind, at} on the entry first (conditional on the version
-    written by the caller), then invokes notification once; a failed invoke
-    leaves no sentAt so staff see "Sms ej skickat"."""
+    written by the caller), then invokes notification once and waits for its
+    answer. sentAt only when it says "sent"; anything else (invoke error, SMS
+    allowance used up with no e-mail) leaves staff "Sms ej skickat".
+    notice.unconfirmed: no answer came back, so the SMS may have gone out."""
     if not entry.get("phone"):
         return entry
     at = wl.now()
@@ -123,21 +125,19 @@ def _notify(ctx_tenant, entry, location, kind):
         raise
     link = _site_link(entry["tenantId"], ctx_tenant, wl.token_for(entry["locationId"], entry["date"],
                                                                   entry["entryId"]))
-    notice = {"version": 1, "kind": f"waitlist.{kind}", "tenantId": entry["tenantId"],
-              "locationId": entry["locationId"], "channel": "sms", "to": entry["phone"],
-              "text": _text(kind, updated, location, link), "replyTo": "location"}
-    if entry.get("email"):
-        notice["fallbackEmail"] = entry["email"]  # SMS allowance used up: the same text by e-mail
-    try:
-        _client("lambda").invoke(FunctionName=os.environ["NOTIFICATION_FUNCTION_NAME"], InvocationType="Event",
-                                 Payload=json.dumps({"notice": notice}).encode("utf-8"))
-    except (BotoCoreError, ClientError, KeyError) as exc:
-        logger.warning(json.dumps({"notice": kind, "invoke": "failed", "type": type(exc).__name__}))
+    result, _reason, maybe_sent = link_sms.send(
+        entry["tenantId"], entry["locationId"], entry["phone"], _text(kind, updated, location, link),
+        reservation_id=entry["entryId"], email=entry.get("email"), kind=f"waitlist.{kind}", reply_to="location")
+    if result == "sent":
+        field, value = "sentAt", wl.iso(wl.now())
+    elif maybe_sent:
+        field, value = "unconfirmed", True
+    else:
         return updated
     return wl.table().update_item(
         Key=wl.entry_key(entry["locationId"], entry["date"], entry["entryId"]),
-        UpdateExpression="SET notice.sentAt = :at", ConditionExpression="attribute_exists(notice)",
-        ExpressionAttributeValues={":at": wl.iso(wl.now())}, ReturnValues="ALL_NEW")["Attributes"]
+        UpdateExpression=f"SET notice.{field} = :v", ConditionExpression="attribute_exists(notice)",
+        ExpressionAttributeValues={":v": value}, ReturnValues="ALL_NEW")["Attributes"]
 
 
 # --- expiry timer ------------------------------------------------------------------------------
@@ -497,7 +497,7 @@ def offer(event, ctx):
         # Retry after success: one hold. The guest's SMS is sent now if the
         # first try never got that far (or the invoke failed).
         notice = entry.get("notice") or {}
-        if notice.get("kind") != "offered" or not notice.get("sentAt"):
+        if notice.get("kind") != "offered" or not (notice.get("sentAt") or notice.get("unconfirmed")):
             entry = _notify(ctx.tenant, entry, ctx.location, "offered")
         return http.respond(200, wl.staff_view(entry))
     if wl.offer_expired(entry, now):

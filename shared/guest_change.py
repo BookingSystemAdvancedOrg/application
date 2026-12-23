@@ -249,6 +249,7 @@ def hold(ctx, item, data, now):
     hold_id = r.new_id()
     expires = now + timedelta(minutes=r.HOLD_MINUTES)
     card = card_step_needed(ctx, item, party)
+    snap, projected = _fees(ctx, item, party, card)
     hold_item = {
         **r.reservation_key(location_id, date_str, hold_id),
         "reservationId": hold_id, "tenantId": ctx.tenant_id, "locationId": location_id,
@@ -267,6 +268,8 @@ def hold(ctx, item, data, now):
     labels = table_names.stamp(tables, slot["tables"])
     if labels:
         hold_item["tableLabels"] = labels
+    if card:
+        hold_item["changeGuarantee"] = snap  # the amounts shown here are the ones confirm binds
     pointer = {**r.pointer_key(location_id, hold_id), "reservationId": hold_id, "date": date_str,
                "tenantId": ctx.tenant_id, "ttl": hold_item["ttl"]}
     r.transact(
@@ -293,7 +296,6 @@ def hold(ctx, item, data, now):
                    ":h": {"holdId": hold_id, "expiresAt": r.iso(expires)}, ":reserved": r.RESERVED,
                    ":v": int(item.get("version", 0)), **({":prev": pointer_id} if pointer_id else {})}),
            }}])
-    snap, projected = _fees(ctx, item, party, card)
     body = {
         "holdId": hold_id, "expiresAt": r.iso(expires), "holdMinutes": r.HOLD_MINUTES,
         "date": date_str, "startTime": slot["startTime"], "endTime": slot["endTime"], "tableIds": tables,
@@ -405,7 +407,7 @@ def _new_booking(ctx, item, hold_item, now, intent):
             pm = pm.get("id")
         if not isinstance(pm, str):
             raise r.InvalidState("card_not_confirmed")
-        new.update({"guarantee": guarantee.snapshot(ctx.location, party),
+        new.update({"guarantee": hold_item.get("changeGuarantee") or guarantee.snapshot(ctx.location, party),
                     "stripeAccountId": hold_item["stripeAccountId"],
                     "stripeCustomerId": hold_item["stripeCustomerId"], "setupIntentId": hold_item["setupIntentId"],
                     "stripePaymentMethodId": pm})
@@ -528,7 +530,9 @@ def confirm(ctx, item, hold_id, now):
         _release_hold(hold_item, now, action="change_outdated", actor="system")
         raise r.InvalidState(reason)
     intent = None
-    if hold_item.get("cardRequired") and not guarantee.is_guaranteed(item):
+    # A hold made before changeGuarantee was stored needs the policy to still be on.
+    if hold_item.get("cardRequired") and not guarantee.is_guaranteed(item) \
+            and (hold_item.get("changeGuarantee") or guarantee.policy_of(ctx.location)):
         account = guarantee.stripe_account(ctx.tenant, ctx.location)
         if not account:
             raise r.InvalidState("card_unavailable")

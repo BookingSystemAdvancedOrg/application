@@ -94,7 +94,7 @@ from decimal import Decimal
 
 from botocore.exceptions import BotoCoreError, ClientError
 
-from shared import availability, booking_rules, card_link, departure, guarantee, http, refunds, table_names, tenant
+from shared import availability, booking_rules, card_link, departure, dynamo, guarantee, http, refunds, table_names, tenant
 from shared import reservations as r
 from shared import stripe_client as stripe
 from shared import super_access
@@ -523,6 +523,25 @@ def _card_link(ctx, after, now, lambda_context, *, force=False, notify=True):
     return card_link.send(ctx, after, now, ctx.sub, lambda_context=lambda_context)
 
 
+def _text_change(stored, reason, now):
+    """A new `changed` notice that notification texts itself, for a guest
+    without e-mail. Not after sms_unconfirmed: the card link may have arrived.
+    Best effort; returns (booking, whether the guest is being told)."""
+    if reason == "sms_unconfirmed":
+        return stored, False
+    notice = r.notice(r.NOTICE_CHANGED, now)
+    try:
+        dynamo.table(r.reservation_table()).update_item(
+            Key=r.reservation_key(stored["locationId"], stored["date"], stored["reservationId"]),
+            UpdateExpression="SET notice = :n",
+            ConditionExpression="version = :v",
+            ExpressionAttributeValues={":n": notice, ":v": stored["version"]})
+    except (BotoCoreError, ClientError):
+        logger.warning(json.dumps({"changeNotice": "not_written", "reservationId": stored["reservationId"]}))
+        return stored, False
+    return {**stored, "notice": notice}, True
+
+
 def _edit(event, ctx, item, lambda_context=None):
     data = http.body(event, allowed=_EDIT_FIELDS)
     notify = r.notify_flag(data)
@@ -748,6 +767,11 @@ def _edit(event, ctx, item, lambda_context=None):
     if party_change is not None or send_link or link_closes:
         stored, sent, reason = _card_link(ctx, new_item, now, lambda_context, force=send_link,
                                           notify=notify)
+    if new_item.get("notice", {}).get("smsBy") == "card_link" and not sent and not new_item.get("customerEmail"):
+        # The change SMS was left to the card link text, which did not go out.
+        stored, told = _text_change(stored, reason, now)
+        if party_change:
+            party_change["notified"] = told
     view = r.staff_view(stored)
     if party_change:
         party_change["cardLinkSent"] = sent

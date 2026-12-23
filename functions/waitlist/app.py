@@ -170,9 +170,12 @@ def _drop_schedule(entry_id):
 
 # --- availability --------------------------------------------------------------------------------
 
-def _day_free(ctx, location_id, day, now):
+def _day_free(ctx, location_id, day, now, drop_in=False):
     availability.set_tenant(ctx.tenant_id)
-    context = availability.day_context(location_id, day, now, include_started=True)
+    if drop_in:  # one slot starting now, like a staff walk-in
+        context = availability.walk_in_context(location_id, day, now)
+    else:
+        context = availability.day_context(location_id, day, now, include_started=True)
     if context is None:
         raise tenant.TenantError(404, "not found")
     occupancies = availability.query_occupancies(location_id, day) if context["slots"] else []
@@ -208,11 +211,16 @@ def suggestions(ctx, location_id, day, entries, now):
     return out
 
 
-def _checked(ctx, location_id, day, start_time, table_ids, party, now):
+def _checked(ctx, location_id, day, start_time, table_ids, party, now, drop_in=False):
     """Lock versions first (a write in between fails the transaction), then
-    the live check, exactly like a staff walk-in in create-pending-reservation."""
+    the live check. ``drop_in`` (a party seated now) uses the walk-in slot of
+    create-pending-reservation instead of ``start_time``."""
     versions = r.read_lock_versions(location_id, day, table_ids)
-    context, free = _day_free(ctx, location_id, day, now)
+    context, free = _day_free(ctx, location_id, day, now, drop_in)
+    if drop_in:
+        if not context["slots"]:
+            raise wl.WaitlistError(409, "table_taken", "tableIds")
+        start_time = context["slots"][0]["startTime"]
     try:
         slot, seats = r.check_tables(context, free, start_time, table_ids, party, None)
     except r.Conflict:
@@ -552,12 +560,8 @@ def seat(event, ctx):
         raise wl.WaitlistError(409, "invalid_state")
     table_ids = r.validate_table_ids(body.get("tableIds"))
     day = _slot_day(ctx, entry)
-    context, _ = _day_free(ctx, ctx.location_id, day, now)
-    slot = _current_slot(context, now)
-    if not slot:
-        raise wl.WaitlistError(409, "table_taken", "tableIds")
-    versions, context, slot, seats = _checked(ctx, ctx.location_id, day, slot["startTime"], table_ids,
-                                              int(entry["partySize"]), now)
+    versions, context, slot, seats = _checked(ctx, ctx.location_id, day, None, table_ids,
+                                              int(entry["partySize"]), now, drop_in=True)
     booked, puts = _reservation(ctx, entry, context, slot, seats, table_ids, now, day=day, status=r.ARRIVED,
                                 by=ctx.sub)
     _transact(r.lock_updates(ctx.location_id, day, versions)

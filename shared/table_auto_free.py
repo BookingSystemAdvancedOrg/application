@@ -17,7 +17,8 @@ holds are gone:
   (``departure.leave``).
 
 An order without a booking (a restaurant without bookings) is only freed
-when it was opened before the restaurant's current day. Every write is
+when it was opened before the restaurant's current day (yesterday's orders
+stay until table_orders.LATE_NIGHT_UNTIL_HOUR, 06:00). Every write is
 conditional (tab version, lock owner, booking version), so overlapping or
 retried runs never do anything twice.
 """
@@ -52,11 +53,11 @@ def stay_over(booking, now):
     return _seated(booking) and end is not None and end <= now
 
 
-def _tab_due(tab, booking, today, now):
+def _tab_due(tab, booking, cutoff, now):
     if booking is not None and booking.get("status") == r.ARRIVED:
         end = _ends_at(booking)
         return end is not None and end <= now
-    return (tab.get("openedDate") or today) < today
+    return (tab.get("openedDate") or cutoff) < cutoff
 
 
 def park(tab, now):
@@ -85,6 +86,8 @@ def sweep(location, now):
     {"closed": n, "parked": n, "left": n}."""
     location_id = location["locationId"]
     today = t.local_date(location, now)
+    # Yesterday's tabs stay until late_night_date says its guests are gone.
+    cutoff = t.late_night_date(location, now) or today
     done = {"closed": 0, "parked": 0, "left": 0}
     locks = t.open_locks(location_id, now)
     tabs = t.load_by_locks(location_id, locks) if locks else []
@@ -100,7 +103,7 @@ def sweep(location, now):
         if tab.get("parkedAt"):
             continue
         booking = bookings.get(tab.get("reservationId") or "")
-        if not _tab_due(tab, booking, today, now):
+        if not _tab_due(tab, booking, cutoff, now):
             continue
         before = int(tab["version"])
         paid_nothing = int(tab.get("referenceTotal") or 0) == 0

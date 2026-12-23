@@ -534,7 +534,8 @@ paths:
         operator console. A caller cannot change their own email: that
         answers 403 `{"error": "forbidden", "field": "email", "reason":
         "own_email_locked"}` (an owner changes a staff user's email, Booqy
-        changes an owner's). The resulting location must remain non-empty for
+        changes an owner's). Staff with the Personal area cannot change a
+        colleague's email: 403 with `reason` `email_owner_only`. The resulting location must remain non-empty for
         staff (and one of the tenant's locations) and empty for owners.
       security:
         - bearerAuth: []

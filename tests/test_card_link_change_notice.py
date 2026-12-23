@@ -1,0 +1,43 @@
+"""An edit that leaves the change SMS to the card link text puts the SMS back
+when the card link does not go out."""
+
+import pytest
+
+from shared import guarantee as shared_guarantee
+from test_card_link import cl, edit, env, g, grown, no_card_booking  # noqa: F401
+from test_guarantee import stored
+from test_reservations import body_of
+
+
+@pytest.mark.parametrize("mode, rewritten", [("function_error", True), ("timeout", False)])
+def test_a_phone_only_guest_when_the_card_link_sms_fails(cl, mode, rewritten):
+    cl["lambda"].mode = mode
+    rid = no_card_booking(cl, party=3, minPartySize=4)
+    cl["res"].Table("test-reservation").update_item(
+        Key={k: stored(cl, rid)[k] for k in ("PK", "SK")}, UpdateExpression="REMOVE customerEmail")
+    body = body_of(edit(cl, rid, {"partySize": 4}))
+    notice = stored(cl, rid)["notice"]
+    assert notice["type"] == "changed"
+    assert ("smsBy" not in notice) is rewritten
+    assert body["partyChange"]["notified"] is rewritten
+
+
+def test_stripe_down_sends_the_change_sms(cl, monkeypatch):
+    rid = no_card_booking(cl, party=3, minPartySize=4)
+    cl["res"].Table("test-reservation").update_item(
+        Key={k: stored(cl, rid)[k] for k in ("PK", "SK")}, UpdateExpression="REMOVE customerEmail")
+
+    def down(*args, **kwargs):
+        raise shared_guarantee.stripe.StripeUnavailable("down")
+
+    monkeypatch.setattr(shared_guarantee.stripe, "request", down)
+    body = body_of(edit(cl, rid, {"partySize": 4}))
+    assert body["partyChange"]["cardLinkSkipped"] == "payment_unavailable"
+    assert body["partyChange"]["notified"] is True and "smsBy" not in stored(cl, rid)["notice"]
+
+
+def test_with_an_email_the_first_notice_stands(cl):
+    cl["lambda"].mode = "function_error"
+    rid, body = grown(cl)
+    assert stored(cl, rid)["notice"]["smsBy"] == "card_link"  # no second notice, no second e-mail
+    assert body["partyChange"]["notified"] is True

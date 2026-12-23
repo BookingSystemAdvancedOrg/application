@@ -51,7 +51,7 @@ in section 5.
 | Order: name, e-mail, phone, notes, lines, VAT, totals, payment ids, number | order table `ORDER#<date>#<id>` + `OID#` | Prepare and hand over the order, receipt | Contract; legal obligation (receipt) | Paid or refunded: guest fields removed at `guest_months` (24), the receipt fields kept until 31 Dec of the year + `accounting_years` (7). Never paid: deleted at `cancelled_months` (12). Abandoned checkout: TTL 60 min | Staff and owners in admin; the guest through the order status token |
 | Card payment records from before 2026-11-13 (card payments at the till were removed then; none are written now): amount, note, card brand + last four digits and EMV receipt fields, payment ids; an e-mail address only if staff sent a receipt | order table `CARD#<date>#<id>` + `CID#` | Receipt (legal obligation) | Legal obligation (receipt) | Paid or refunded: the receipt address removed at `guest_months` (24), the rest kept until 31 Dec of the year + `accounting_years` (7). Never paid: deleted at `cancelled_months` (12). Covered by guest export and erasure | System only |
 | Catering request: contact person, e-mail, phone, company name, org.nr, invoice reference, delivery address, guests, notes, dishes, prices | catering-requests table `REQUEST#<id>` | Quote, contract, delivery, invoice | Pre-contract steps; contract; legal obligation (invoice) | Declined, rejected, expired or cancelled without payment: deleted (with history) `cancelled_months` (12) after the last change. Paid, invoiced or signed (a binding contract): contact fields removed at `guest_months` (24) after delivery (a private person's delivery address too; a company's invoice details stay), deleted at 31 Dec of the delivery year + 7 (a signed one: of the later of the signing and the delivery year, the same end as its locked package). Others: deleted `guest_months` after delivery | Owners and staff in admin; the guest through their signed link |
-| Catering history: offers (`OFFER#vNNNN`: the offer document as sent, with the guest's name, e-mail and delivery address), audit (actor, IP, user agent, document hash, BankID signature events) | catering-request-history table | Evidence of the offer and the signature | Contract; legal obligation | Deleted with the request (see above). When the request is anonymised (retention or erasure) the offer documents lose the guest's name, e-mail and a private guest's delivery address too (`offersAnonymisedAt` on the request); lines, amounts, terms and hashes stay. **LEGAL REVIEW:** IP and user agent are kept as long as the request (signature evidence) | System; owners see the history |
+| Catering history: offers (`OFFER#vNNNN`: the offer document as sent, with the guest's name, e-mail and delivery address), audit (actor, IP, user agent, document hash, BankID signature events) | catering-request-history table | Evidence of the offer and the signature | Contract; legal obligation | Deleted with the request (see above). When the request is anonymised (retention or erasure) the offer documents lose the guest's name, e-mail and a private guest's delivery address too (`offersAnonymisedAt` on the request); lines, amounts, terms and hashes stay. **Open:** the table policy blocks this today (section 7, item 9). **LEGAL REVIEW:** IP and user agent are kept as long as the request (signature evidence) | System; owners see the history |
 | Catering offer PDFs and the parties' BankID or acceptance evidence as first written (an offer not yet binding, and the unlocked copies of a binding contract's evidence, `signing.pendingEvidenceKept`: name and **personal number**) | S3 `catering-documents` `<tenant>/offers/<request>/` (no lock, tagged `retention=offer`) | Quote, signing | Pre-contract steps | Expired by the bucket lifecycle 13 months after they were written; erased (every version) on a guest's erasure request once the function has the bucket (see 4a) | Presigned links only |
 | Binding catering contract: the signed offer PDF, `signed.pdf` (with the "Signaturer" page: names, method, time, BankID orderRef, never a personal number), each party's evidence (BankID: name, **personal number**, device IP, the signed text, BankID's signature and OCSP response; simple acceptance: name, role, IP, browser, the accepted text) and the manifest of hashes | S3 `catering-documents` `<tenant>/signed/<request>/vNNNN/`, every object with its own Object Lock | Proof of the contract; bookkeeping record | Contract; legal obligation (bokföringslagen 7 kap. 2 §) | Prod: COMPLIANCE until 31 Dec of the later of the signing year and the delivery year + `accounting_years` (7), the same end as the request's own records (`shared/catering_signing.retain_until`, stored as `signing.lockedUntil`). Dev: GOVERNANCE, 1 day. Kept on an erasure request and when the restaurant is purged (the lock can't be lifted); **open:** nothing deletes it after the lock ends yet (infrastructure lifecycle rule, section 7) | The full personal number: inside the locked evidence file, and in the unlocked copy under `offers/` until the lifecycle rule removes it (up to 13 months after signing; deleting it at binding is open, section 7 item 8 d). Staff can download the locked file (`documents/signature`, owners and staff of the location); never in logs, notices, the guest's view, the guest's links or `signed.pdf`. The request row keeps a masked number (birth date) for staff only |
 | Marketing consent records (grant, withdrawal): identifier (e-mail or phone), restaurant, location, channel, exact checkbox wording + version id, time, source form, reference | `consent-log` table, append-only (section 3) | Proof of consent; the check before every marketing send | Consent; legal obligation to show consent (art. 7.1) | Kept while the latest record is a grant. After a withdrawal, the full records stay `consent_history_days` (30, **LEGAL REVIEW**), then only a suppression record (channel, time, hashed subject, no address or number) for `suppression_months` (36, **LEGAL REVIEW**), then deleted | Owners (Inställningar > Integritet); the guest through the withdrawal link |
@@ -179,10 +179,11 @@ only), `functions/guest-privacy`:
     lifecycle removes them after 13 months.
   - the catering history's offer documents (`OFFER#vNNNN`) lose the
     guest's name, e-mail and a private guest's delivery address
-    (`offerRecordsAnonymised`; needs UpdateItem on the history table,
-    otherwise data-retention's next run does it). The same step removes
+    (`offerRecordsAnonymised`). The same step removes
     the guest's own change and rejection messages from the audit events; their
     IP and user agent are not touched (signature evidence, section 7).
+    **Open:** today the history table's resource policy refuses this step, so
+    the text and the offer documents stay (section 7, item 9).
   - anything still in progress (a coming booking, an open or unpaid order,
     a catering request not yet delivered or closed) is kept and listed;
     the restaurant cancels it, then erases again.
@@ -197,8 +198,8 @@ only), `functions/guest-privacy`:
   finished by the next one.
 - **Dry run first.** With `var.data_retention_dry_run = true`, the default in
   both environments, it only logs counts per data type. The one write it
-  still makes extends the expiry of a booking with a card charge to the end
-  of the accounting period (nothing is deleted). Check the counts in dev
+  still makes extends the expiry of a booking whose card charge succeeded
+  or was refunded to the end of the accounting period (nothing is deleted). Check the counts in dev
   (CloudWatch, log line `{"retention": ...}`), then set it to false.
 - **Counts only.** Logs and failure e-mails hold counts and tenant ids, never
   personal data.
@@ -216,7 +217,8 @@ only), `functions/guest-privacy`:
   private guest's delivery address; also for requests an erasure
   anonymised, picked up by the missing `guestTextAnonymisedAt`), and the
   guest's change and rejection messages (on the request and in its audit
-  events). Amounts, VAT, lines, numbers, dates, payment ids and company invoice
+  events). **Open:** the history part is refused today (section 7, item 9).
+  Amounts, VAT, lines, numbers, dates, payment ids and company invoice
   details stay.
 - **Deleted locations** keep a `DELETEDLOCATION#<id>` marker in the location
   table, so retention, export, erasure and the purge still reach their guest
@@ -276,6 +278,16 @@ only), `functions/guest-privacy`:
    binding needs `s3:ListBucketVersions` and `s3:DeleteObjectVersion` on
    `*/offers/*` for catering-offer, catering-customer and
    catering-signing-webhook.
+9. **Open (owner and infrastructure, IAM; settle before
+   `data_retention_dry_run` is switched off):** the catering-request-history
+   table's resource policy (`DenyHistoryMutation`) denies UpdateItem and
+   DeleteItem to every principal, with no exemption, so neither guest-privacy
+   nor data-retention can change the history, whatever their role policies
+   allow. Guest text and offer documents (name, e-mail, address) stay in the
+   history after an erasure or a retention period. guest-privacy only logs
+   the refusal. data-retention does not catch it: with the dry run off, that
+   restaurant's run fails every night before its consent and subscriber
+   steps. The fix is an exemption in that policy for those two execution roles.
 6. **LEGAL REVIEW:** the privacy notice template
    (`shared/privacy_notice.py`) and the guest notice texts.
 7. Booking confirmations carry the withdrawal link (`shared/messages.py`,

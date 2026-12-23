@@ -361,9 +361,10 @@ def _anonymise_offers(table_name, item, now):
     """The request's history loses the guest's name, e-mail, (private guest)
     delivery address and own messages, as data-retention does
     (retention.history_row_anonymise_update); then the request records it
-    (offersAnonymisedAt, guestTextAnonymisedAt). Needs UpdateItem on the history table: without it
-    (AccessDenied) the rows stay as they are and data-retention's next run
-    strips them (it picks up every anonymised request without guestTextAnonymisedAt).
+    (offersAnonymisedAt, guestTextAnonymisedAt). Needs UpdateItem on the history table. Today
+    the table's resource policy (DenyHistoryMutation) denies it to every
+    principal, data-retention too, so the rows stay as they are until the
+    policy exempts both roles (docs/privacy.md section 7).
     -> offer rows changed."""
     history = os.environ.get("CATERING_REQUEST_HISTORY_TABLE_NAME")
     request_id = item.get("requestId")

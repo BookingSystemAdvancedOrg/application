@@ -6913,7 +6913,9 @@ paths:
         and recorded on the request as privacyErasure; the row's copies of
         the guest's name and masked personal number go, and the offer
         documents in the history lose the guest's name, e-mail and a private
-        guest's delivery address (offerRecordsAnonymised). Unlocked offer
+        guest's delivery address (offerRecordsAnonymised; today the history
+        table's resource policy refuses this, so they stay and the count is
+        0, see docs/privacy.md section 7). Unlocked offer
         files (also the unlocked copies of a binding contract's evidence)
         are deleted where the function has the documents bucket
         (documentsDeleted). Items still in progress are kept and listed;

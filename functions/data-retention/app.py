@@ -42,7 +42,8 @@ PURPOSE:
 
     DRY_RUN=true (the default until the owner switches it off) only counts:
     nothing is deleted or anonymised. The one write it makes is "protect":
-    extending a charged booking's expiry to the end of the accounting period. Logs and the summary hold counts and
+    extending the expiry of a booking whose charge went through (succeeded or
+    refunded) to the end of the accounting period. Logs and the summary hold counts and
     tenant ids only, never personal data. Every step is idempotent: an item
     that is already gone or anonymised is skipped, so a run that stops
     halfway is finished by the next one. Stream consumers ignore these
@@ -175,8 +176,11 @@ def _set_ttl(table_name, item, ttl, budget):
 def _protect(table_name, pk, item, ttl, budget):
     """Moves a charged booking (and its RID# pointer) to the end of the
     accounting period. Deletes nothing, so it also runs in a dry run, but
-    there only ever to extend an expiry."""
-    if dry_run() and not 0 < int(item.get("ttl") or 0) < ttl:
+    there only ever to extend an expiry, and only when the charge went
+    through: a pending one can still fail, and a dry run never deletes the
+    row afterwards."""
+    if dry_run() and ((item.get("payment") or {}).get("status") not in ("succeeded", "refunded")
+                      or not 0 < int(item.get("ttl") or 0) < ttl):
         return
     _set_ttl(table_name, item, ttl, budget)
     _set_ttl(table_name, {"PK": pk, "SK": f"RID#{item.get('reservationId')}"}, ttl, budget)

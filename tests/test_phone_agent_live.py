@@ -402,7 +402,7 @@ def test_elevenlabs_call_from_initiation_to_post_call(live, monkeypatch):
     transfer = tools[1]["arguments"]
     assert transfer["transfer_number"] == "+46812345678" and transfer["client_message"]
     call_row = live.live.calls.get_call(TENANT_A, ids["callId"])
-    assert call_row["outcome"] == "transferred" and call_row["status"] == "processed"
+    assert call_row["status"] == "transferring" and "outcome" not in call_row   # asked for, not yet settled
 
     # the post-call webhook: art. 50 evidence from the transcript, metered once
     start = int(pa.now().timestamp())
@@ -418,6 +418,7 @@ def test_elevenlabs_call_from_initiation_to_post_call(live, monkeypatch):
     assert fn_url(live, hook, raw, headers)[0] == 200
     assert fn_url(live, hook, raw, headers)[0] == 200          # retried by ElevenLabs: no second metering
     row = live.live.calls.get_call(TENANT_A, ids["callId"])
+    assert row["outcome"] == "transferred" and row["status"] == "processed"
     assert row["disclosure"]["playedAt"] and row["disclosure"]["verbatim"] is True
     assert len([d for t, d in live.published if t == "PhoneCall.Ended"]) == 1
 

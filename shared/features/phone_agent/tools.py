@@ -189,6 +189,10 @@ SAY = {
                    "`guaranteeTerms.sentence` now and end with `guaranteeTerms.question` (no amounts unless "
                    "asked). Then read back the booking, and after a clear yes call create_reservation again."),
     "phoneInvalid": "The phone number could not be used. Ask for it again, or book without a number.",
+    # request_callback: without a number nobody can call back.
+    "callbackPhone": ("The callback is not saved: there is no number to call back on. Ask for the caller's phone "
+                      "number and call request_callback again with it. Never say the restaurant will call before "
+                      "that."),
     # Retest 2026-11-20: "fredag" said on a Friday was taken for next Friday, then the dates got mixed.
     "whichDay": ("Nothing looked up yet: the caller said {weekday}, and today is {weekday}. Ask once, in the "
                  "caller's language, whether they mean today or next {weekday} (in Swedish: \"I dag eller nästa "
@@ -491,6 +495,7 @@ class Executor:
             self.state.pop("readBack", None)
         self.state["resume"] = True
         self.state["heard"] = self.turn       # nothing of this utterance was read back
+        self.state.pop("said", None)          # ... nor a booking's move or cancellation
         if self.turn is None:
             return
         now, later = int(self.turn), int(self.turn) + 1
@@ -1207,6 +1212,10 @@ class Executor:
                     p.pop("guaranteeSaid", None)
         self.state["heard"] = turn
         self.state["heardBefore"] = {"readBack": self.state.get("readBack")}
+        if error:
+            self.state.pop("said", None)
+        else:    # what a move or cancellation is checked against in a later utterance (_named)
+            self.state["said"] = {"turn": turn, "text": str(reply or "")[:600], "lang": lang or self.language}
         question = self._day_question()
         if (question and question.get("asked") is None and "?" in str(reply or "")
                 and question["weekday"] in readback.weekdays(reply, lang or self.language)):
@@ -1385,7 +1394,8 @@ class Executor:
                 return self._held_for_card(proposal, reservation_id, answer)
         proposal["reservationId"] = reservation_id
         # The caller's own booking: it may be moved or cancelled in this call (also with a hidden number).
-        self._remember_found([{"reservationId": reservation_id, "partySize": int(proposal["partySize"])}])
+        self._remember_found([{"reservationId": reservation_id, "partySize": int(proposal["partySize"]),
+                               "date": proposal["date"], "time": proposal["time"]}])
         self.state.update({"outcome": "booked", "reservationId": reservation_id, "bookedTurn": self.turn,
                            "accepted": self._accepted(proposal)})
         return {"reservationId": reservation_id, "booked": True, "date": proposal["date"],
@@ -1419,7 +1429,7 @@ class Executor:
             self.state.setdefault("guaranteeLinks", {})[reservation_id] = {"text": text}
         proposal.update({"reservationId": reservation_id, "pending": True})
         self._remember_found([{"reservationId": reservation_id, "partySize": int(proposal["partySize"]),
-                               "pending": True}])
+                               "date": proposal["date"], "time": proposal["time"], "pending": True}])
         self.state.update({"outcome": "booked", "reservationId": reservation_id, "guaranteePending": True,
                            "accepted": self._accepted(proposal)})
         return {"reservationId": reservation_id, "booked": False, "pending": True, "guaranteeLinkSent": True,
@@ -1525,6 +1535,8 @@ class Executor:
                 ids.append(rid)
             if isinstance(f.get("partySize"), int) and not isinstance(f["partySize"], bool):
                 party[rid] = int(f["partySize"])
+            if f.get("date") and f.get("time"):
+                self.state.setdefault("foundSlot", {})[rid] = [f["date"], f["time"]]
             if f.get("pending") and rid not in self.state.setdefault("foundPending", []):
                 self.state["foundPending"].append(rid)   # waiting for the card: its party stays
             if self.turn is not None:
@@ -1537,6 +1549,33 @@ class Executor:
     def _heard(self, reservation_id):
         """The booking was found in an earlier utterance than this one (so it can have been read back)."""
         return self._heard_before((self.state.get("foundTurn") or {}).get(reservation_id))
+
+    def _named(self, day, time, *, was=None, party=None):
+        """The reply the caller heard in an earlier utterance read this day
+        and time back (tracked executors, like _read_back_problem). It may
+        name the old slot `was` too (a move), but no third time: a list of
+        free times is an offer, not a read-back. In a language whose words
+        are not read (readback.PARSED) a question naming no other time
+        counts, as in readback.covers."""
+        if not self.tracked or self.turn is None:
+            return True
+        said = self.state.get("said") or {}
+        if said.get("turn") is None or int(said["turn"]) >= int(self.turn):
+            return False
+        text, lang = said.get("text") or "", said.get("lang")
+        times = readback.clock_times(text, lang)
+        allowed = [time] + ([was[1]] if was else [])
+        if any(not any(readback.same_clock(t, a) for a in allowed) for t in times):
+            return False
+        sizes = readback.party_sizes(text, lang)
+        if party and sizes and int(party) not in sizes:
+            return False
+        if lang not in readback.PARSED and re.search(r"[?？؟]", text):
+            return True
+        when = date.fromisoformat(day)
+        return (any(readback.same_clock(t, time) for t in times)
+                and (day in text or when.weekday() in readback.weekdays(text, lang)
+                     or when in readback.dates(text, lang, when, self.today)))
 
     def move_reservation(self, args):
         self._own(args["reservationId"])
@@ -1557,7 +1596,9 @@ class Executor:
             problem = self._party_problem(party)
         if problem:
             return {"ok": False, **problem}
-        if not self._heard(args["reservationId"]):
+        was = (self.state.get("foundSlot") or {}).get(args["reservationId"])
+        if not self._heard(args["reservationId"]) or not self._named(
+                day, time, was=was, party=party if party != known else None):
             return {"ok": False, **_say("readBackFirst")}
         if not self.dry_run:
             body = {"date": day, "startTime": time}
@@ -1576,13 +1617,15 @@ class Executor:
                     return {"ok": False, "code": "move_refused"}
                 return {**self._counter(check, time), "ok": False, "code": "time_taken"}
         self.state.update({"outcome": "moved", "reservationId": args["reservationId"]})
+        self.state.setdefault("foundSlot", {})[args["reservationId"]] = [day, time]
         return {"ok": True, "moved": True, "date": day, "weekday": _weekday(day), "time": time}
 
     def cancel_reservation(self, args):
         self._own(args["reservationId"])
         if args.get("confirmed") is not True:
             return {"ok": False, **_say("notConfirmed")}
-        if not self._heard(args["reservationId"]):
+        slot = (self.state.get("foundSlot") or {}).get(args["reservationId"])   # unknown: found before a deploy
+        if not self._heard(args["reservationId"]) or (slot and not self._named(*slot)):
             return {"ok": False, **_say("readBackFirst")}
         if not self.dry_run:
             # The staff status route (no manage-link secret needed); "before it
@@ -1638,20 +1681,26 @@ class Executor:
         return topic
 
     def request_callback(self, args):
-        phone = self.caller_phone or ""
+        # Never a hidden or malformed caller ID: nobody could dial it.
+        phone, explicit = self.caller_phone if self.caller_known else "", False
+        again = bool(self.state.get("callbackId"))     # a correction or a second matter in this call
         if args.get("phone"):
             try:
-                phone = pa.normalize_e164(str(args["phone"]))
+                phone, explicit = pa.normalize_e164(str(args["phone"])), True
             except pa.PhoneAgentError:
-                if not self.caller_known:
-                    return {"ok": False, **_say("phoneInvalid")}
+                if not self.caller_known or again:
+                    return {"ok": False, "code": "phoneInvalid", "say": SAY["callbackPhone"]}
+        if not phone and not again and not self.dry_run:
+            return {"ok": False, "code": "phoneInvalid", "say": SAY["callbackPhone"]}
         topic = self._topic(args.get("topic"))
         self._remember_name(" ".join(str(args.get("name") or "").split())[:80])
         if self.dry_run or not self.callbacks:
             callback_id = "sim-callback"
         else:
             callback_id = self.callbacks(name=" ".join(str(args.get("name") or "").split())[:80], phone=phone,
-                                         topic=topic, preferred=args.get("preferredTime"))
+                                         topic=topic, preferred=args.get("preferredTime"), explicit=explicit)
+            if not callback_id:
+                return {"ok": False, "code": "callback_failed"}
         self.state.update({"outcome": "callback", "callbackId": callback_id})
         return {"callbackId": callback_id, "requested": True}
 

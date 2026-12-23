@@ -150,6 +150,10 @@ CONFIRMATIONS = {   # tool -> (sv, en) said after its tool_result
                             "details on the phone."),
     "find_reservations": ("Jag hittade din bokning {date} klockan {time}. Ska jag {action} den?",
                           "I found your booking on {date} at {time}. Shall I {action} it?"),
+    "find_reservations_move": ("Jag hittade din bokning {date} klockan {time}. Ska jag flytta den till {new_date} "
+                               "klockan {new_time}?",
+                               "I found your booking on {date} at {time}. Shall I move it to {new_date} at "
+                               "{new_time}?"),
     "find_reservations_none": ("Jag hittar tyvärr ingen bokning.", "I'm afraid I can't find a booking."),
     "move_reservation": ("Klart, bokningen är flyttad.", "Done, your booking has been moved."),
     "cancel_reservation": ("Klart, bokningen är avbokad.", "Done, your booking is cancelled."),
@@ -571,6 +575,9 @@ class SimulatedAgentModel(external_client.Simulated, AgentModel):
                 return self._say("find_reservations_none", lang)
             # Read back and ask, also when the caller named the new time: the yes moves it (_confirm).
             action = _ACTION.get(intent, _ACTION["cancel"])[0 if lang == _SV else 1]
+            if intent == "move" and "date" in slots and "time" in slots:
+                return self._say("find_reservations_move", lang, date=found[0].get("date", ""),
+                                 time=found[0].get("time", ""), new_date=slots["date"], new_time=slots["time"])
             return self._say("find_reservations", lang, date=found[0].get("date", ""),
                              time=found[0].get("time", ""), action=action)
         if name == "hold_table":

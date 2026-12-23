@@ -537,6 +537,23 @@ def test_a_late_payment_failed_event_never_marks_a_paid_invoice_past_due(app, sn
     assert "pastDueSince" not in _billing(TENANT_A) and sns == []
 
 
+@pytest.mark.parametrize("status, acts", [("open", True), ("uncollectible", False), ("void", False)])
+def test_a_failed_payment_older_than_the_consoles_row_counts_while_the_invoice_is_open(app, sns, status, acts):
+    """The console stamps the row with its own clock right after the decline,
+    so Stripe's event is older than the row although nothing is settled."""
+    from shared import billing as shared_billing
+    row = _invoice(status=status, created=1_800_100_005)["data"]["object"]
+    shared_billing.record_invoice(TENANT_A, row, 1_800_100_005)
+    failed = _invoice(status="open", created=1_800_100_000, kind="invoice.payment_failed")
+    result = _send(app, failed)
+    assert result.startswith("stale") and result.endswith(":alerted") is acts
+    assert ("pastDueSince" in _billing(TENANT_A)) is acts and len(sns) == acts
+    action = _invoice(status="open", created=1_800_100_001, kind="invoice.payment_action_required")
+    assert _send(app, action).endswith(":alerted") is acts and len(sns) == 2 * acts
+    # the console's newer row stays
+    assert _fin(finance.tenant_pk(TENANT_A), "INVOICE#2027-01-14#in_1")["eventCreated"] == 1_800_100_005
+
+
 def test_a_voided_or_uncollectible_invoice_no_longer_keeps_past_due(app, sns):
     _send(app, _invoice(invoice_id="in_1", created=1_800_050_000, kind="invoice.payment_failed"))
     _send(app, _invoice(invoice_id="in_2", created=1_800_050_100, kind="invoice.payment_failed"))

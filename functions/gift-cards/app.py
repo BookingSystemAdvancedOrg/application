@@ -700,7 +700,6 @@ def accounting_hook(event):
             if not start:
                 break
         sold = online = expired = refunded = order_refund = 0
-        by_order = {}
         for tx in rows:
             amount, kind, channel = int(tx["amountOre"]), tx["kind"], tx.get("channel")
             if kind == "issue":
@@ -710,12 +709,10 @@ def accounting_hook(event):
             elif kind in ("refund", "void"):
                 refunded += -amount
             elif channel == "online" and kind in ("redeem", "reverse"):
-                order_id = (tx.get("ref") or {}).get("orderId")
                 if str(tx["txId"]).startswith("refund-order-"):
                     order_refund += amount
                 else:
-                    by_order[order_id] = by_order.get(order_id, 0) - amount
-        online = sum(v for v in by_order.values() if v > 0)
+                    online -= amount  # negative when an earlier day's redemption is reversed
         postings, warnings = [], []
         if sold:
             postings += [{"role": "stripe", "amount": sold, "text": T_SOLD},

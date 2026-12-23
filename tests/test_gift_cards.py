@@ -650,6 +650,35 @@ def test_accounting_events_balanced_sale_online_breakage(env):
     assert other["events"] == []  # A's TX rows never in B's Bokföring
 
 
+def test_accounting_events_a_checkout_abandoned_over_midnight_is_reversed_the_next_day(env):
+    """500 kr card, 200 kr used on the evening of 4 Nov, credited back after
+    midnight, while another order that day uses 50 kr: the reversal is never
+    lost, nor netted away."""
+    code, card_id = issue(env)
+    order = {"tenantId": TENANT_A, "locationId": LOC_A}
+    env.clock.value = datetime(2026, 11, 4, 22, 45, tzinfo=timezone.utc)  # 23:45 in Sweden
+    hook(env, "checkout.giftcard", **order, op="reserve", orderId="ord9", code=code, totalOre=20000)
+    env.clock.value = datetime(2026, 11, 4, 23, 16, tzinfo=timezone.utc)  # 00:16 on 5 Nov
+    assert hook(env, "checkout.giftcard", **order, op="reverse", orderId="ord9")["reversedOre"] == 20000
+    assert int(gc.get_card(TENANT_A, card_id)["balanceOre"]) == 50000
+
+    def by_day():
+        days = {}
+        for e in hook(env, "accounting.events", **order, first="2026-11-04", last="2026-11-05")["events"]:
+            assert sum(p["amount"] for p in e["postings"]) == 0
+            roles = days.setdefault(e["day"], {})
+            for p in e["postings"]:
+                roles[p["role"]] = roles.get(p["role"], 0) + p["amount"]
+        return days
+    assert by_day() == {"2026-11-04": {"stripe": 50000 - 20000, "giftCardLiability": -50000 + 20000},
+                        "2026-11-05": {"stripe": 20000, "giftCardLiability": -20000}}
+    hook(env, "checkout.giftcard", **order, op="reserve", orderId="ord10", code=code, totalOre=5000)
+    days = by_day()
+    assert days["2026-11-05"] == {"stripe": 15000, "giftCardLiability": -15000}
+    # the liability is what is left on the card
+    assert -sum(d["giftCardLiability"] for d in days.values()) == int(gc.get_card(TENANT_A, card_id)["balanceOre"])
+
+
 def test_privacy_export_and_erase_keep_the_card(env):
     _, card_id = issue(env)
     exported = hook(env, "privacy.export", tenantId=TENANT_A, email="sara@example.se")

@@ -250,7 +250,8 @@ def _reservation(ctx, entry, context, slot, seats, table_ids, now, *, day, statu
         item.update({"holdOnly": True, "fromHold": True, "pendingExpiresAt": r.iso(hold_expires),
                      "ttl": int(hold_expires.timestamp()) + 2 * 86400})
     else:
-        item.update({"arrivedAt": r.iso(now), "ttl": r.retention_ttl(slot["endUtc"])})
+        # Seated on the spot: staff may end it like a walk-in, whatever source says.
+        item.update({"dropIn": True, "arrivedAt": r.iso(now), "ttl": r.retention_ttl(slot["endUtc"])})
     pointer = {**r.pointer_key(entry["locationId"], rid), "reservationId": rid, "date": day,
                "tenantId": ctx.tenant_id, "ttl": r.retention_ttl(slot["endUtc"])}
     puts = [{"Put": {"TableName": r.reservation_table(), "Item": r.serialize(item),

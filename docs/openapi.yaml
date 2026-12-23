@@ -10277,7 +10277,10 @@ components:
           description: Staff sent `waiveCard` and the threshold was crossed.
         notified:
           type: boolean
-          description: The guest gets a `changed` notice (false with notifyGuest false or no contact details).
+          description: |
+            The guest gets a `changed` notice (false with notifyGuest false or no contact details, and when
+            the card link SMS that was to say it did not go out, the guest has no e-mail and no other SMS
+            can be sent: the restaurant's guest SMS setting is off, or that SMS is unconfirmed).
 
     ReservationUpdateRequest:
       type: object
@@ -10340,8 +10343,9 @@ components:
             overrideRule. 409 `after_closing` (also for an end past midnight),
             `table_taken`, `already_ended`. Needs the Bokningar area (403
             `no_access` for staff with Planritning only).
-            A walk-in may end after closing, and its quarters may also count
-            from its own start (17:35 gives 19:50).
+            A walk-in, or a party seated from the waitlist, may end after
+            closing, and its quarters may also count from its own start
+            (17:35 gives 19:50).
         overrideRule:
           type: boolean
           description: Staff override of the extension rule (logged in history as override).

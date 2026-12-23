@@ -88,6 +88,7 @@ Full details: docs/RESERVATIONS.md
 """
 
 import json
+import os
 import logging
 from datetime import date, timedelta
 from decimal import Decimal
@@ -305,7 +306,7 @@ def _extend(ctx, item, end_time, override, now):
     if end < start:
         # Past midnight ("00:15" after 23:00): bookings end by 24:00 on their own day.
         raise r.InvalidState("after_closing")
-    walk_in = item.get("source") == "walk_in"
+    walk_in = item.get("source") == "walk_in" or item.get("dropIn") is True  # or seated from the queue
     # A drop-in starts on any 5 minutes: its quarters may count from its start.
     if end % booking_rules.TIME_STEP and not (walk_in and (end - start) % booking_rules.TIME_STEP == 0):
         raise ValueError(f"endTime must be in steps of {booking_rules.TIME_STEP} minutes")
@@ -523,11 +524,14 @@ def _card_link(ctx, after, now, lambda_context, *, force=False, notify=True):
     return card_link.send(ctx, after, now, ctx.sub, lambda_context=lambda_context)
 
 
-def _text_change(stored, reason, now):
+def _text_change(ctx, stored, reason, now):
     """A new `changed` notice that notification texts itself, for a guest
     without e-mail. Not after sms_unconfirmed: the card link may have arrived.
     Best effort; returns (booking, whether the guest is being told)."""
-    if reason == "sms_unconfirmed":
+    # notification only texts it with the SMS setting on (every time in dev).
+    texts = (os.environ.get("ENVIRONMENT") == "dev"
+             or (ctx.tenant.get("notifications") or {}).get("sms") is True)
+    if reason == "sms_unconfirmed" or not texts:
         return stored, False
     notice = r.notice(r.NOTICE_CHANGED, now)
     try:
@@ -769,7 +773,7 @@ def _edit(event, ctx, item, lambda_context=None):
                                           notify=notify)
     if new_item.get("notice", {}).get("smsBy") == "card_link" and not sent and not new_item.get("customerEmail"):
         # The change SMS was left to the card link text, which did not go out.
-        stored, told = _text_change(stored, reason, now)
+        stored, told = _text_change(ctx, stored, reason, now)
         if party_change:
             party_change["notified"] = told
     view = r.staff_view(stored)

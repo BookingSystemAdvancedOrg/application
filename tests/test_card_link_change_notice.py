@@ -4,9 +4,11 @@ when the card link does not go out."""
 import pytest
 
 from shared import guarantee as shared_guarantee
+from shared import tenant as shared_tenant
 from test_card_link import cl, edit, env, g, grown, no_card_booking  # noqa: F401
 from test_guarantee import stored
-from test_reservations import body_of
+from test_reservations import TENANT_A, body_of
+from tenant_support import TENANT_TABLE
 
 
 @pytest.mark.parametrize("mode, rewritten", [("function_error", True), ("timeout", False)])
@@ -41,3 +43,19 @@ def test_with_an_email_the_first_notice_stands(cl):
     rid, body = grown(cl)
     assert stored(cl, rid)["notice"]["smsBy"] == "card_link"  # no second notice, no second e-mail
     assert body["partyChange"]["notified"] is True
+
+
+@pytest.mark.parametrize("sms, told", [(False, False), (True, True)])
+def test_outside_dev_the_guest_is_told_only_when_sms_is_on(cl, monkeypatch, sms, told):
+    monkeypatch.setenv("ENVIRONMENT", "prod")
+    cl["res"].Table(TENANT_TABLE).update_item(
+        Key={"PK": f"TENANT#{TENANT_A}", "SK": "PROFILE"}, UpdateExpression="SET notifications = :n",
+        ExpressionAttributeValues={":n": {"sms": sms}})
+    shared_tenant.reset_caches()
+    cl["lambda"].mode = "function_error"
+    rid = no_card_booking(cl, party=3, minPartySize=4)
+    cl["res"].Table("test-reservation").update_item(
+        Key={k: stored(cl, rid)[k] for k in ("PK", "SK")}, UpdateExpression="REMOVE customerEmail")
+    body = body_of(edit(cl, rid, {"partySize": 4}))
+    assert body["partyChange"]["notified"] is told
+    assert ("smsBy" not in stored(cl, rid)["notice"]) is told

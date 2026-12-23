@@ -74,6 +74,17 @@ def test_a_card_link_text_tells_the_guest_with_sms_off(cl, monkeypatch):
     assert body["partyChange"]["cardLinkSent"] is True and body["partyChange"]["notified"] is True
 
 
+def test_a_card_link_text_sent_again_tells_the_guest_with_sms_off(cl, monkeypatch):
+    monkeypatch.setenv("ENVIRONMENT", "prod")
+    set_sms(cl, False)
+    rid = no_card_booking(cl, party=2, minPartySize=3)
+    cl["res"].Table("test-reservation").update_item(
+        Key={k: stored(cl, rid)[k] for k in ("PK", "SK")}, UpdateExpression="REMOVE customerEmail")
+    edit(cl, rid, {"partySize": 3})
+    body = body_of(edit(cl, rid, {"partySize": 4, "sendCardLink": True}))
+    assert body["partyChange"]["cardLinkSent"] is True and body["partyChange"]["notified"] is True
+
+
 @pytest.mark.parametrize("sms, told", [(False, False), (True, True)])
 def test_outside_dev_the_guest_is_told_only_when_sms_is_on(cl, monkeypatch, sms, told):
     monkeypatch.setenv("ENVIRONMENT", "prod")

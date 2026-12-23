@@ -784,6 +784,8 @@ def _edit(event, ctx, item, lambda_context=None):
     view = r.staff_view(stored)
     if party_change:
         party_change["cardLinkSent"] = sent
+        if sent:  # also a link sent again on request: its text says the time and the party
+            party_change["notified"] = True
         if party_change["cardRequired"] and not sent and reason:
             party_change["cardLinkSkipped"] = reason
         view["partyChange"] = party_change

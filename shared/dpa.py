@@ -23,7 +23,7 @@ The text itself lives in admin (src/features/dpa/dpaText.ts) and as a draft
 in docs/dpa-draft.md. Bump CURRENT_VERSION together with both.
 """
 
-CURRENT_VERSION = "2026-10-v1"
+CURRENT_VERSION = "2026-12-v1"
 
 
 def summary(row):

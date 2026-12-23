@@ -1,7 +1,7 @@
 # Personuppgiftsbiträdesavtal (DPA) - UTKAST
 
 > **UTKAST - MÅSTE GRANSKAS AV JURIST INNAN DET ANVÄNDS.** Texten är inte juridiskt granskad.
-> Version `2026-10-v1`. Samma text visas i Booqy Admin (`admin-front-end/src/features/dpa/dpaText.ts`);
+> Version `2026-12-v1`. Samma text visas i Booqy Admin (`admin-front-end/src/features/dpa/dpaText.ts`);
 > ändra båda och höj versionen i `application/shared/dpa.py` (`CURRENT_VERSION`) tillsammans.
 
 Det här avtalet gäller mellan restaurangen som använder Booqy (den personuppgiftsansvarige, "Restaurangen") och IT Hjälparna Nordic AB, som levererar Booqy (personuppgiftsbiträdet, "Biträdet"). Det är en del av avtalet om Booqy och gäller så länge Biträdet behandlar personuppgifter för Restaurangens räkning.

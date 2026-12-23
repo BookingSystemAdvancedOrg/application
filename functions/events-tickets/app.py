@@ -92,6 +92,7 @@ from botocore.exceptions import BotoCoreError, ClientError
 
 from shared import bot_check, console_invoke, dynamo, events, http, orders, request_guard, site, tenant
 from shared import payment_methods as pm
+from shared import reservations
 from shared import stripe_client as stripe
 from shared.features import events_tickets as et
 from shared.features.events_tickets import media, passes, qr, series
@@ -2333,16 +2334,26 @@ def _strip_ticket(tenant_id, t):
     _strip(tenant_id, t, TICKET_CONTACT, {"GSI1SK": f"#{t['ticketId']}"} if t.get("GSI1PK") else None)
 
 
+def _phone(raw):
+    """E.164, or None: stored buyer phones are as typed and may be invalid."""
+    try:
+        return reservations.normalize_phone(raw)
+    except ValueError:
+        return None
+
+
 def privacy_hook(event, erase):
     tenant_id = event["tenantId"]
-    email = event.get("email")
-    if not isinstance(email, str) or not email.strip():
+    email, phone = event.get("email"), _phone(event.get("phone"))
+    wanted = et.email_hash(tenant_id, email) if isinstance(email, str) and email.strip() else None
+    if not wanted and not phone:
         return {"items": []} if not erase else {"erased": {}, "kept": {}}
-    wanted = et.email_hash(tenant_id, email)
-    orders_ = [o for o in et.partition(tenant_id, "ORDER#") if o.get("buyerEmailHash") == wanted]
+    orders_ = [o for o in et.partition(tenant_id, "ORDER#")
+               if (wanted and o.get("buyerEmailHash") == wanted) or (phone and _phone(o.get("buyerPhone")) == phone)]
     order_ids = {o["orderId"] for o in orders_}
-    tickets = [t for t in et.partition(tenant_id, "TICKET#") if t.get("holderEmailHash") == wanted]
-    transfers = [t for t in et.partition(tenant_id, "TRANSFER#") if t.get("toEmailHash") == wanted]
+    # Tickets and transfers store no phone: matched by e-mail only.
+    tickets = [t for t in et.partition(tenant_id, "TICKET#") if wanted and t.get("holderEmailHash") == wanted]
+    transfers = [t for t in et.partition(tenant_id, "TRANSFER#") if wanted and t.get("toEmailHash") == wanted]
     if not erase:
         return {"items": [
             *[{"kind": "ticket_order", "orderId": o["orderId"], "occurrenceId": o["occurrenceId"],

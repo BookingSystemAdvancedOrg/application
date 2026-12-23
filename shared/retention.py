@@ -65,7 +65,11 @@ ORDER_GUEST_FIELDS = ("customerEmail", "customerPhone", "notes", "marketingOptIn
 CARD_GUEST_FIELDS = ("receiptEmail", "notice")
 CARD_RECEIPT_STATUSES = ("succeeded", "refunded")
 CATERING_GUEST_FIELDS = ("customerEmail", "customerPhone", "notes", "marketingOptIn", "language", "attribution",
-                         "signatory", "staleSigningOrder")
+                         "signatory", "staleSigningOrder", "changeMessage", "rejectReason")
+# History entries where the guest wrote free text (audit fields message, reason).
+CATERING_GUEST_TEXT_ACTIONS = ("change_requested", "rejected")
+# On the request once its history is stripped; also drops its own copy of the text.
+CATERING_HISTORY_DONE = "SET #oa = :oa, #gt = :oa REMOVE changeMessage, rejectReason"
 # The guest's identity on the row's copies of a signature (the request head's
 # `signature` and signing.signatures.customer): removed, while method, time,
 # hashes and the evidence key stay. The signature evidence itself (name and
@@ -398,6 +402,24 @@ def offer_row_anonymise_update(row, request, now_iso):
     if removes:
         expr += " REMOVE " + ", ".join(removes)
     return expr, names, values
+
+
+def history_row_anonymise_update(row, request, now_iso):
+    """Any catering history row of an anonymised request: an OFFER# document
+    (offer_row_anonymise_update) or a guest's own message or reason on an
+    AUDIT# entry. Signing entries, IP and hashes stay. -> as
+    offer_row_anonymise_update."""
+    sk = str(row.get("SK", ""))
+    if sk.startswith("OFFER#"):
+        return offer_row_anonymise_update(row, request, now_iso)
+    if not sk.startswith("AUDIT#") or row.get("by") != "guest" or row.get("action") not in CATERING_GUEST_TEXT_ACTIONS:
+        return None
+    present = [f for f in ("message", "reason") if f in row]
+    if not present:
+        return None
+    names = {"#ta": "textAnonymisedAt", **{f"#r{i}": f for i, f in enumerate(present)}}
+    expr = "SET #ta = :ta REMOVE " + ", ".join(f"#r{i}" for i in range(len(present)))
+    return expr, names, {":ta": now_iso}
 
 
 def _catering_signer(item, names, values, sets, removes):

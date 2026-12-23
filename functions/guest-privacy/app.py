@@ -362,13 +362,14 @@ def _delete_offer_files(tenant_id, item):
 
 
 def _anonymise_offers(table_name, item, now):
-    """The request's offer documents in the history (OFFER#vNNNN) lose the
-    guest's name, e-mail and (private guest) delivery address, as data-retention
-    does (retention.offer_row_anonymise_update); then the request records it
-    (offersAnonymisedAt). Needs UpdateItem on the history table: without it
-    (AccessDenied) the rows stay as they are and data-retention's next run
-    strips them (it picks up every anonymised request without offersAnonymisedAt).
-    -> rows changed."""
+    """The request's history loses the guest's name, e-mail, (private guest)
+    delivery address and own messages, as data-retention does
+    (retention.history_row_anonymise_update); then the request records it
+    (offersAnonymisedAt, guestTextAnonymisedAt). Needs UpdateItem on the history table. Today
+    the table's resource policy (DenyHistoryMutation) denies it to every
+    principal, data-retention too, so the rows stay as they are until the
+    policy exempts both roles (docs/privacy.md section 7).
+    -> offer rows changed."""
     history = os.environ.get("CATERING_REQUEST_HISTORY_TABLE_NAME")
     request_id = item.get("requestId")
     if not history or not request_id:
@@ -376,17 +377,17 @@ def _anonymise_offers(table_name, item, now):
     table = dynamo.table(history)
     changed = 0
     try:
-        request = {"KeyConditionExpression": Key("PK").eq(f"REQUEST#{request_id}") & Key("SK").begins_with("OFFER#")}
+        request = {"KeyConditionExpression": Key("PK").eq(f"REQUEST#{request_id}")}
         while True:
             page = table.query(**request)
             for row in page.get("Items") or []:
-                update = retention.offer_row_anonymise_update(row, item, now)
+                update = retention.history_row_anonymise_update(row, item, now)
                 if not update:
                     continue
                 expr, names, values = update
                 table.update_item(Key={"PK": row["PK"], "SK": row["SK"]}, UpdateExpression=expr,
                                   ExpressionAttributeNames=names, ExpressionAttributeValues=values)
-                changed += 1
+                changed += row["SK"].startswith("OFFER#")
             if "LastEvaluatedKey" not in page:
                 break
             request["ExclusiveStartKey"] = page["LastEvaluatedKey"]
@@ -397,9 +398,10 @@ def _anonymise_offers(table_name, item, now):
         return changed
     try:
         dynamo.table(table_name).update_item(
-            Key={"PK": item["PK"], "SK": item["SK"]}, UpdateExpression="SET #oa = :oa",
+            Key={"PK": item["PK"], "SK": item["SK"]}, UpdateExpression=retention.CATERING_HISTORY_DONE,
             ConditionExpression="attribute_exists(#pk)",
-            ExpressionAttributeNames={"#oa": "offersAnonymisedAt", "#pk": "PK"}, ExpressionAttributeValues={":oa": now})
+            ExpressionAttributeNames={"#oa": "offersAnonymisedAt", "#gt": "guestTextAnonymisedAt", "#pk": "PK"},
+            ExpressionAttributeValues={":oa": now})
     except ClientError as exc:
         if not consent.conditional_failed(exc):
             raise
@@ -413,13 +415,29 @@ def _matches(item, email, phone):
     return bool(phone and item.get("customerPhone") == phone)
 
 
+def _location_ids(tenant_id):
+    """The restaurant's locations, deleted ones too (DELETEDLOCATION# markers):
+    their guest data is still stored."""
+    for location in tenant.list_locations(tenant_id):
+        yield location.get("locationId") or str(location.get("SK", "")).removeprefix("LOCATION#")
+    table = dynamo.table(os.environ["LOCATION_TABLE_NAME"])
+    request = {"KeyConditionExpression": Key("PK").eq(tenant.tenant_pk(tenant_id))
+               & Key("SK").begins_with("DELETEDLOCATION#"), "ConsistentRead": True}
+    while True:
+        page = table.query(**request)
+        for row in page.get("Items") or []:
+            yield str(row["SK"]).removeprefix("DELETEDLOCATION#")
+        if "LastEvaluatedKey" not in page:
+            return
+        request["ExclusiveStartKey"] = page["LastEvaluatedKey"]
+
+
 def _guest_rows(ctx, email, phone):
     """(kind, table name, item) of every booking, order and catering request
     of the guest in the restaurant's locations."""
     # shortcut: reads each location's whole partition (no index by contact), fine for rare owner requests;
     # add a GSI on a hashed contact if a location's history grows past what 28 s can read.
-    for location in tenant.list_locations(ctx.tenant_id):
-        location_id = location.get("locationId") or str(location.get("SK", "")).removeprefix("LOCATION#")
+    for location_id in _location_ids(ctx.tenant_id):
         for kind, env, prefix, _ in _GUEST_ROWS:
             name = os.environ.get(env)
             if not name:
@@ -637,7 +655,7 @@ def _erase(ctx, email, phone):
                         raise
         if not item.get("anonymisedAt"):
             result["anonymised"] += int(_anonymise(table_name, kind, item, now, note))
-        if kind == "catering" and not item.get("offersAnonymisedAt"):
+        if kind == "catering" and not item.get("guestTextAnonymisedAt"):
             result["offerRecordsAnonymised"] += _anonymise_offers(table_name, item, now)
     result["features"] = {f: {"erased": a.get("erased") or {}, "kept": a.get("kept") or {}}
                           for f, a in _hook(ctx, "privacy.erase", email, phone).items()}

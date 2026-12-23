@@ -350,7 +350,7 @@ def _audience_count(ctx, audience):
         return _segment(ctx, audience)[1]
     table = _table()
     rows = _query_all(table, KeyConditionExpression=Key("PK").eq(m.sub_pk(ctx.tenant_id)),
-                      ProjectionExpression="#st, lastVisit, locations",
+                      ProjectionExpression="#st, lastVisit, upcomingVisits, locations",
                       ExpressionAttributeNames={"#st": "status"})
     today = datetime.now(timezone.utc).date()
     return sum(1 for r in rows if m.in_audience(r, audience, today))
@@ -657,7 +657,7 @@ def _offer(ctx, method, event):
 def _sub_view(item):
     return {"subscriberId": item["SK"].split("#", 1)[1], "email": item.get("email"), "name": item.get("name"),
             "status": item.get("status"), "consentAt": item.get("consentAt"),
-            "consentSource": item.get("consentSource"), "lastVisit": item.get("lastVisit"),
+            "consentSource": item.get("consentSource"), "lastVisit": m.last_visit(item, m.now_iso()[:10]),
             "locations": sorted(item.get("locations") or []), "unsubscribedAt": item.get("unsubscribedAt"),
             "suppressedAt": item.get("suppressedAt")}
 
@@ -712,7 +712,7 @@ def _subscribers(ctx, method, rest, event):
         writer.writerow(["email", "namn", "status", "samtycke", "samtycke_via", "senaste_besok", "avregistrerad"])
         for r in rows:
             writer.writerow([_csv_cell(v) for v in (r.get("email"), r.get("name"), r.get("status"), r.get("consentAt"),
-                                                     r.get("consentSource"), r.get("lastVisit"),
+                                                     r.get("consentSource"), m.last_visit(r, m.now_iso()[:10]),
                                                      r.get("unsubscribedAt") or "")])
         return {"statusCode": 200, "headers": {"Content-Type": "text/csv; charset=utf-8", "Cache-Control": "no-store",
                                                "Content-Disposition": 'attachment; filename="mottagare.csv"'},

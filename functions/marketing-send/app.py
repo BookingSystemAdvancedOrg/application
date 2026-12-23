@@ -151,6 +151,12 @@ def _claim(table, campaign, sid):
         raise
 
 
+# SES refuses every email, not this address: keep the campaign and retry it.
+_ACCOUNT_ERRORS = ("AccountSendingPausedException", "ConfigurationSetSendingPausedException",
+                   "ConfigurationSetDoesNotExist", "ConfigurationSetDoesNotExistException",
+                   "MailFromDomainNotVerifiedException", "AccessDenied", "AccessDeniedException")
+
+
 class NotSent(Exception):
     """Nothing reached SES: the recipient and the month's usage are released."""
 
@@ -215,6 +221,9 @@ def _deliver(table, campaign, subscriber):
     except ClientError as exc:
         code = exc.response.get("Error", {}).get("Code")
         if code in ("Throttling", "ThrottlingException", "ServiceUnavailable", "TooManyRequestsException"):
+            raise NotSent(code) from exc
+        if code in _ACCOUNT_ERRORS:
+            logger.error(json.dumps({"marketing": "send_blocked", "code": code, "campaignId": campaign_id}))
             raise NotSent(code) from exc
         logger.warning(json.dumps({"marketing": "send_failed", "code": code, "campaignId": campaign_id}))
         table.update_item(Key={"PK": m.recipients_pk(tenant_id, campaign_id), "SK": f"TO#{sid}"},

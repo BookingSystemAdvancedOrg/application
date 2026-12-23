@@ -84,6 +84,7 @@ import hashlib
 import json
 import logging
 import os
+import time
 from datetime import timedelta
 
 import boto3
@@ -1195,6 +1196,9 @@ def _by_name(sub, tenant_id):
     return name.split()[0][:40] if name else None
 
 
+CHECK_IN_ATTEMPTS = 4  # scans at several doors write the same occurrence counter
+
+
 def check_ins(event, ctx):
     body = http.body(event, allowed=("checkIns",))
     ev = _event_or_404(ctx, event)
@@ -1211,10 +1215,22 @@ def check_ins(event, ctx):
                 or not 1 <= len(item["clientId"]) <= 80:
             raise et.EventsError(400, "clientId is required", "checkIns")
         results.append(_check_in(ctx, occ, item, by))
+    if any(r["status"] == "busy" for r in results):
+        # The door app drops every entry of an answered batch from its queue: a failed
+        # batch stays queued, and sending it again answers "ok" for the ones saved now.
+        raise et.EventsError(503, "check_in_busy")
     return http.respond(200, {"results": results})
 
 
+def _checked_in(ticket, client_id):
+    """The answer for a ticket that is already in: "ok" to the same scan sent again."""
+    return {"clientId": client_id, "status": "ok" if ticket.get("checkedInClientId") == client_id else "already",
+            "at": ticket.get("checkedInAt"), **({"by": ticket["checkedInBy"]} if ticket.get("checkedInBy") else {})}
+
+
 def _check_in(ctx, occ, item, by):
+    """One scan's answer. "busy": the write kept colliding with other scans, the ticket is still
+    valid and nothing is saved ("void" would have staff stop the guest)."""
     client_id, ticket_id = item["clientId"], item.get("ticketId")
     if not qr.verify(ctx.tenant_id, occ["occurrenceId"], ticket_id, item.get("sig")):
         return {"clientId": client_id, "status": "invalid"}
@@ -1222,8 +1238,7 @@ def _check_in(ctx, occ, item, by):
     if not ticket or ticket.get("occurrenceId") != occ["occurrenceId"]:
         return {"clientId": client_id, "status": "invalid"}
     if ticket["status"] == "checked_in":
-        return {"clientId": client_id, "status": "already", "at": ticket.get("checkedInAt"),
-                **({"by": ticket["checkedInBy"]} if ticket.get("checkedInBy") else {})}
+        return _checked_in(ticket, client_id)
     if ticket["status"] != "valid":
         return {"clientId": client_id, "status": "void"}
     at = et.parse_iso(item.get("at")) or et.now()
@@ -1234,17 +1249,24 @@ def _check_in(ctx, occ, item, by):
     if by:
         sets += ", checkedInBy = :by"
         values[":by"] = by
-    try:
-        _txn([_update(et.ticket_key(ctx.tenant_id, ticket_id), sets, values, "#s = :valid", {"#s": "status"}),
-              _update({"PK": occ["PK"], "SK": occ["SK"]}, "SET checkedIn = checkedIn + :one", {":one": 1})])
-    except ClientError as exc:
-        if not et.cancelled_txn(exc):
-            raise
+    for attempt in range(CHECK_IN_ATTEMPTS):
+        try:
+            _txn([_update(et.ticket_key(ctx.tenant_id, ticket_id), sets, values, "#s = :valid", {"#s": "status"}),
+                  _update({"PK": occ["PK"], "SK": occ["SK"]}, "SET checkedIn = checkedIn + :one", {":one": 1})])
+            break
+        except ClientError as exc:
+            if not et.cancelled_txn(exc):
+                raise
         again = et.get(et.ticket_key(ctx.tenant_id, ticket_id)) or {}
         if again.get("status") == "checked_in":
-            return {"clientId": client_id, "status": "already", "at": again.get("checkedInAt"),
-                    **({"by": again["checkedInBy"]} if again.get("checkedInBy") else {})}
-        return {"clientId": client_id, "status": "void"}
+            return _checked_in(again, client_id)
+        if again.get("status") != "valid":
+            return {"clientId": client_id, "status": "void"}
+        if attempt < CHECK_IN_ATTEMPTS - 1:
+            time.sleep(0.05 * 2 ** attempt)
+    else:
+        logger.warning(json.dumps({"checkIn": "busy", "ticketId": ticket_id}))
+        return {"clientId": client_id, "status": "busy"}
     _publish("Ticket.CheckedIn", {"tenantId": ctx.tenant_id, "locationId": occ["locationId"],
                                   "occurrenceId": occ["occurrenceId"], "ticketId": ticket_id})
     return {"clientId": client_id, "status": "ok", "at": et.iso(at), **({"by": by} if by else {})}

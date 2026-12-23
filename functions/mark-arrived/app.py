@@ -524,14 +524,17 @@ def _card_link(ctx, after, now, lambda_context, *, force=False, notify=True):
     return card_link.send(ctx, after, now, ctx.sub, lambda_context=lambda_context)
 
 
+def _change_texted(ctx):
+    """notification only texts a `changed` notice with the SMS setting on (every time in dev)."""
+    return (os.environ.get("ENVIRONMENT") == "dev"
+            or (ctx.tenant.get("notifications") or {}).get("sms") is True)
+
+
 def _text_change(ctx, stored, reason, now):
     """A new `changed` notice that notification texts itself, for a guest
     without e-mail. Not after sms_unconfirmed: the card link may have arrived.
     Best effort; returns (booking, whether the guest is being told)."""
-    # notification only texts it with the SMS setting on (every time in dev).
-    texts = (os.environ.get("ENVIRONMENT") == "dev"
-             or (ctx.tenant.get("notifications") or {}).get("sms") is True)
-    if reason == "sms_unconfirmed" or not texts:
+    if reason == "sms_unconfirmed" or not _change_texted(ctx):
         return stored, False
     notice = r.notice(r.NOTICE_CHANGED, now)
     try:
@@ -722,7 +725,9 @@ def _edit(event, ctx, item, lambda_context=None):
         if _link_will_text(ctx, new_item, now, notify):
             new_item["notice"]["smsBy"] = "card_link"
         if party_change:
-            party_change["notified"] = True
+            # By e-mail, by the card link text (corrected below when it fails) or by its own SMS.
+            party_change["notified"] = bool(new_item.get("customerEmail") or new_item["notice"].get("smsBy")
+                                            or _change_texted(ctx))
     for field in ("customerEmail", "customerPhone", "notes"):
         if new_item.get(field) is None:
             new_item.pop(field, None)

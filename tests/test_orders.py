@@ -1169,6 +1169,28 @@ def test_code_held_by_a_paid_or_open_order_is_refused(env):
     assert again["statusCode"] == 409
 
 
+@pytest.mark.parametrize("minutes, status", [(20, 409), (61, 201)])
+def test_an_order_that_never_got_a_checkout_frees_the_code_after_the_checkout_time(env, minutes, status):
+    from shared import marketing_offer as offer
+    table, code = _with_codes(env)
+    code()
+    first = body_of(post_order(env, discountCode="ABCD-EFGH"))
+    item = stored(env, first["orderId"])
+    created = o.iso(datetime.fromisoformat(item["createdAt"].replace("Z", "+00:00")) - timedelta(minutes=minutes))
+    env["res"].Table(ORDER_TABLE).update_item(  # its request died before the session was saved
+        Key={"PK": item["PK"], "SK": item["SK"]}, UpdateExpression="SET createdAt = :c REMOVE checkoutSessionId",
+        ExpressionAttributeValues={":c": created})
+    other = post_order(env, discountCode="ABCD-EFGH", email="bertil@example.se", phone="070-765 43 21")
+    assert other["statusCode"] == status, other
+    held = table.get_item(Key=offer.code_key(TENANT_A, "ABCD-EFGH"))["Item"]
+    if status == 201:
+        assert held["orderId"] == body_of(other)["orderId"]
+        assert stored(env, first["orderId"])["status"] == "failed"
+    else:
+        assert held["orderId"] == first["orderId"]
+        assert stored(env, first["orderId"])["status"] == "pending_payment"
+
+
 def test_discount_never_goes_under_stripes_minimum(env):
     _, code = _with_codes(env)
     code(percent=50)

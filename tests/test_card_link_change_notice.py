@@ -11,6 +11,13 @@ from test_reservations import TENANT_A, body_of
 from tenant_support import TENANT_TABLE
 
 
+def set_sms(cl, on):
+    cl["res"].Table(TENANT_TABLE).update_item(
+        Key={"PK": f"TENANT#{TENANT_A}", "SK": "PROFILE"}, UpdateExpression="SET notifications = :n",
+        ExpressionAttributeValues={":n": {"sms": on}})
+    shared_tenant.reset_caches()
+
+
 @pytest.mark.parametrize("mode, rewritten", [("function_error", True), ("timeout", False)])
 def test_a_phone_only_guest_when_the_card_link_sms_fails(cl, mode, rewritten):
     cl["lambda"].mode = mode
@@ -45,13 +52,32 @@ def test_with_an_email_the_first_notice_stands(cl):
     assert body["partyChange"]["notified"] is True
 
 
+@pytest.mark.parametrize("sms, email, told", [(False, False, False), (True, False, True), (False, True, True)])
+def test_without_a_card_link_the_guest_is_told_only_by_email_or_sms(cl, monkeypatch, sms, email, told):
+    monkeypatch.setenv("ENVIRONMENT", "prod")
+    set_sms(cl, sms)
+    rid = no_card_booking(cl, party=2, minPartySize=9)
+    if not email:
+        cl["res"].Table("test-reservation").update_item(
+            Key={k: stored(cl, rid)[k] for k in ("PK", "SK")}, UpdateExpression="REMOVE customerEmail")
+    body = body_of(edit(cl, rid, {"partySize": 3, "startTime": "20:00"}))
+    assert body["partyChange"]["notified"] is told and cl["lambda"].calls == []
+
+
+def test_a_card_link_text_tells_the_guest_with_sms_off(cl, monkeypatch):
+    monkeypatch.setenv("ENVIRONMENT", "prod")
+    set_sms(cl, False)
+    rid = no_card_booking(cl, party=3, minPartySize=4)
+    cl["res"].Table("test-reservation").update_item(
+        Key={k: stored(cl, rid)[k] for k in ("PK", "SK")}, UpdateExpression="REMOVE customerEmail")
+    body = body_of(edit(cl, rid, {"partySize": 4}))
+    assert body["partyChange"]["cardLinkSent"] is True and body["partyChange"]["notified"] is True
+
+
 @pytest.mark.parametrize("sms, told", [(False, False), (True, True)])
 def test_outside_dev_the_guest_is_told_only_when_sms_is_on(cl, monkeypatch, sms, told):
     monkeypatch.setenv("ENVIRONMENT", "prod")
-    cl["res"].Table(TENANT_TABLE).update_item(
-        Key={"PK": f"TENANT#{TENANT_A}", "SK": "PROFILE"}, UpdateExpression="SET notifications = :n",
-        ExpressionAttributeValues={":n": {"sms": sms}})
-    shared_tenant.reset_caches()
+    set_sms(cl, sms)
     cl["lambda"].mode = "function_error"
     rid = no_card_booking(cl, party=3, minPartySize=4)
     cl["res"].Table("test-reservation").update_item(

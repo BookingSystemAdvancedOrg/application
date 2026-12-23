@@ -341,7 +341,8 @@ def _reverse_gift_card(tenant_id, location_id, order_id):
 
 def _hold_released(location_id, order_id, email, now):
     """Another order holds the code. It may be taken over only when that
-    order can never be paid: gone, failed or cancelled - or still waiting
+    order can never be paid: gone, failed or cancelled; never given a
+    checkout before its checkout time ran out (failed here); or still waiting
     for payment by the same guest (back from Stripe to change the cart),
     whose checkout is then expired first so it can't be paid as well."""
     try:
@@ -350,8 +351,15 @@ def _hold_released(location_id, order_id, email, now):
         previous = None
     if previous is None or previous.get("status") in (o.FAILED, o.CANCELLED):
         return True
-    if previous.get("status") != o.PENDING_PAYMENT or not previous.get("checkoutSessionId"):
+    if previous.get("status") != o.PENDING_PAYMENT:
         return False
+    if not previous.get("checkoutSessionId"):
+        if o.awaiting_payment(previous, now):
+            return False  # its request may still be on the way to Stripe
+        failed = order_payments.settle_failed(previous, now, "system", "checkout_rejected")
+        if failed:
+            order_payments.reverse_gift_card(failed, now)
+        return failed is not None
     if offer.canonical_email(previous.get("customerEmail")) != offer.canonical_email(email):
         return False
     return _expire_unpaid(previous, now) == "expired"

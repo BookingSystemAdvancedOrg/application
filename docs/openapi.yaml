@@ -10304,8 +10304,8 @@ components:
           type: boolean
           description: |
             The guest gets a `changed` notice (false with notifyGuest false or no contact details, and when
-            the card link SMS that was to say it did not go out, the guest has no e-mail and no other SMS
-            can be sent: the restaurant's guest SMS setting is off, or that SMS is unconfirmed).
+            the guest has no e-mail and no SMS is sent: the restaurant's guest SMS setting is off and no
+            card link SMS says it, or that card link SMS is unconfirmed).
 
     ReservationUpdateRequest:
       type: object

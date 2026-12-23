@@ -143,6 +143,28 @@ def test_a_second_callback_request_updates_the_open_row(live):
     assert row()["topic"] == "largeParty; other allergy"
 
 
+def test_a_new_callback_keeps_the_number_the_caller_said_not_the_caller_id(live):
+    phone = Phone(live)
+    add = live.live.add_callback_for(phone.row())
+
+    def close(suffix):
+        pa.table().update_item(Key=pa.callback_key(TENANT_A, phone.call_id + suffix), UpdateExpression="SET #s = :c",
+                               ExpressionAttributeNames={"#s": "status"}, ExpressionAttributeValues={":c": "closed"})
+
+    def number(suffix):
+        row = pa.table().get_item(Key=pa.callback_key(TENANT_A, phone.call_id + suffix))["Item"]
+        assert row["phoneHash"] == pa.phone_hash(TENANT_A, row["phone"])
+        return row["phone"]
+
+    add(name="Anna", phone="+46702222222", topic="largeParty")
+    close("-cb")
+    assert add(name="", phone=CALLER, topic="other", explicit=False) == phone.call_id + "-cb2"
+    assert number("-cb2") == "+46702222222"
+    close("-cb2")
+    assert add(name="", phone="+46703333333", topic="other") == phone.call_id + "-cb3"
+    assert number("-cb3") == "+46703333333"     # a number said now still wins
+
+
 # --- 119: a move or cancellation is read back first -------------------------------------------------
 
 def _found(env):

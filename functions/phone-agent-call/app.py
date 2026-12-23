@@ -162,8 +162,8 @@ def add_callback_for(call):
                                           ConsistentRead=True).get("Item") or {}
                 if _update_callback(row, item, explicit):
                     return callback_id
-                if not phone:   # closed: the new one keeps the number given earlier in this call
-                    phone = row.get("phone")
+                if not explicit:   # closed: the new one keeps the number given earlier in this call
+                    phone = row.get("phone") or phone
                 continue
             calls.publish("PhoneCallback.Requested", {"tenantId": call["tenantId"], "locationId": call["locationId"],
                                                       "callbackId": callback_id, "callId": call["callId"]})

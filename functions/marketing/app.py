@@ -383,7 +383,7 @@ def _cmp_key(tenant_id, campaign_id):
 
 def _cmp_view(item, *, full=False):
     keys = ("campaignId", "name", "templateId", "subject", "audience", "discount", "status", "scheduledAt", "startedAt",
-            "sentAt", "finishedAt", "createdAt", "updatedAt", "stats")
+            "sentAt", "finishedAt", "pausedReason", "createdAt", "updatedAt", "stats")
     view = {k: item.get(k) for k in keys}
     if full and item.get("content"):
         view["frozen"] = True
@@ -534,11 +534,11 @@ def _campaign_action(ctx, campaign, action, event):
     if action == "cancel":
         try:
             table.update_item(
-                Key=key, ConditionExpression="#st IN (:scheduled, :sending, :paused)",
+                Key=key, ConditionExpression="#st IN (:scheduled, :sending, :limit, :paused)",
                 UpdateExpression="SET #st = :cancelled, updatedAt = :now",
                 ExpressionAttributeNames={"#st": "status"},
                 ExpressionAttributeValues={":scheduled": "scheduled", ":sending": "sending",
-                                           ":paused": "paused_limit", ":cancelled": "cancelled",
+                                           ":limit": "paused_limit", ":paused": "paused", ":cancelled": "cancelled",
                                            ":now": m.now_iso()})
         except ClientError as exc:
             if dynamo.conditional_failed(exc):
@@ -554,7 +554,7 @@ def _campaigns(ctx, method, rest, event):
         if method == "GET":
             items = _query_all(table, KeyConditionExpression=Key("PK").eq(m.cmp_pk(ctx.tenant_id)),
                                ProjectionExpression="campaignId, #n, templateId, subject, audience, discount, #st, scheduledAt, "
-                                                    "startedAt, sentAt, finishedAt, createdAt, updatedAt, stats",
+                                                    "startedAt, sentAt, finishedAt, pausedReason, createdAt, updatedAt, stats",
                                ExpressionAttributeNames={"#n": "name", "#st": "status"})
             items.sort(key=lambda i: i.get("createdAt") or "", reverse=True)
             return _ok(200, {"campaigns": [_cmp_view(i) for i in items]})

@@ -239,6 +239,34 @@ def void_invoice(account, invoice_id):
                           idempotency_key=f"cat-void-{invoice_id}")
 
 
+def open_invoices(account, item):
+    """Ids of the request's still payable invoices, found by the metadata of
+    its Stripe customer (reads only: for a request that stored no id)."""
+    rid = item["requestId"]
+    customers = stripe.request("GET", "/v1/customers", {"email": item.get("customerEmail"), "limit": 100},
+                               account=account) if item.get("customerEmail") else {}
+    found = []
+    for customer in (customers or {}).get("data") or []:
+        if (customer.get("metadata") or {}).get("requestId") != rid:
+            continue
+        invoices = stripe.request("GET", "/v1/invoices", {"customer": customer["id"], "limit": 100},
+                                  account=account)
+        found += [i["id"] for i in (invoices or {}).get("data") or []
+                  if (i.get("metadata") or {}).get("requestId") == rid and i.get("status") in ("open", "uncollectible")]
+    return found
+
+
+def invoice_of_payment(account, payment_intent):
+    """The invoice a PaymentIntent paid, or None (a Checkout payment)."""
+    found = stripe.request("GET", "/v1/invoice_payments",
+                           {"payment": {"type": "payment_intent", "payment_intent": payment_intent},
+                            "expand": ["data.invoice"]}, account=account)
+    for row in (found or {}).get("data") or []:
+        if isinstance(row.get("invoice"), dict):
+            return row["invoice"]
+    return None
+
+
 def get_invoice(account, invoice_id):
     return stripe.request("GET", f"/v1/invoices/{invoice_id}", account=account)
 

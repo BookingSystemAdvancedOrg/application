@@ -147,8 +147,10 @@ def test_dedupe_expires_after_ten_minutes(env, monkeypatch):
     assert len(stored(app)) == 2
 
 
-def test_rate_limit_ten_an_hour_per_user(env):
+def test_rate_limit_ten_an_hour_per_user(env, monkeypatch):
     app, _, _ = env
+    frozen = app._now()
+    monkeypatch.setattr(app, "_now", lambda: frozen)  # fixed windows: no boundary mid-test
     for n in range(10):
         assert report(app, {**BASE, "path": f"/sida{n}"})[0] == 201
     status, body = report(app, {**BASE, "path": "/sida10"})

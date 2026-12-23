@@ -68,7 +68,7 @@ from shared import super_context
 ROLES = ("restaurant", "customer")
 _OLD_COLLECT_TIMEOUT = 4  # seconds: start() = collect old + cancel + sign, under the Lambda's 28 s
 _ROLE_TEXT = {"restaurant": "Restaurangen godkänner offerten och signerar via Booqy.",
-              "customer": "Jag godkänner offerten och villkoren och signerar via Booqy."}
+              "customer": "Jag godkänner offerten med villkoren och signerar via Booqy."}
 
 
 def provider():

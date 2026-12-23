@@ -3864,6 +3864,13 @@ paths:
         HMAC of the booking with a platform key - never stored, rebuilt for
         the confirmation and reminder messages). Tenants without the `reservations` feature or
         inactive tenants answer 404.
+
+        With `holdId`, the same post again (same hold token, date, time,
+        tables, party size and e-mail) answers 201 with the booking it already
+        made, so a lost response can be retried: for a `pending` booking with
+        `setup` again, or 503 `payment_unavailable` while the card step cannot
+        be read. Nothing is booked or sent twice. 409 `hold_expired` stays for
+        holds that ran out, were released or were cancelled.
       security: []
       x-required-groups: []
       requestBody:

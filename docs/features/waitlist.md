@@ -26,9 +26,12 @@ ADR: `infrastructure/docs/adr/ADR-F-waitlist.md`. Contract: CONTRACTS.md 6.F, 4,
   mirrored onto the location row as `waitlist = {publicJoin}` for
   `/site-config`.
 - **SMS** (`waitlist.joined`, `waitlist.offered`, `waitlist.expired`) go
-  through `notification:live` (InvocationType Event). `notice{kind, at}` is
-  written first, `notice.sentAt` after a successful invoke; a failed invoke
-  leaves no `sentAt` ("Sms ej skickat" in admin).
+  through `notification:live` (InvocationType RequestResponse,
+  `shared/link_sms.py`). `notice{kind, at}` is written first, `notice.sentAt`
+  only when notification answers `sent` (by SMS or e-mail); an error or a
+  dropped SMS (allowance used up) leaves no `sentAt` ("Sms ej skickat" in
+  admin). No answer at all sets `notice.unconfirmed`: a repeated offer then
+  does not text again.
 - **Expiry**: schedule `waitlist-offer-<entryId>` (ActionAfterCompletion
   DELETE) releases the hold and marks the entry `expired` (idempotent);
   every read already treats a passed `offer.expiresAt` as expired.

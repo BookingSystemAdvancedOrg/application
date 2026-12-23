@@ -4,6 +4,7 @@ real availability engine and the real hold/keep/release transactions, so an
 offer blocks the table exactly like a guest's table hold."""
 
 import importlib.util
+import io
 import json
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -14,6 +15,7 @@ import pytest
 from moto import mock_aws
 
 from hooks_fake import entitle
+from shared import link_sms
 from shared import availability as shared_availability
 from shared import dynamo as shared_dynamo
 from shared import events, manage_link
@@ -51,13 +53,21 @@ class FakeLambda:
     def __init__(self):
         self.calls = []
         self.fail = False
+        self.answer = {"status": "sent"}  # what notification says
+        self.error = None  # an exception raised after the invoke reached notification
+        self.function_error = False
 
     def invoke(self, **kwargs):
         if self.fail:
             from botocore.exceptions import ClientError
             raise ClientError({"Error": {"Code": "ServiceException"}}, "Invoke")
         self.calls.append(json.loads(kwargs["Payload"]))
-        return {"StatusCode": 202}
+        if self.error:
+            raise self.error
+        out = {"StatusCode": 200, "Payload": io.BytesIO(json.dumps(self.answer).encode())}
+        if self.function_error:
+            out["FunctionError"] = "Unhandled"
+        return out
 
 
 @pytest.fixture
@@ -106,7 +116,7 @@ def env(monkeypatch):
         monkeypatch.setattr(events, "publish", lambda f, t, d: published.append((t, d)) or "id")
         api, create = load("waitlist"), load("create-pending-reservation")
         fake = FakeLambda()
-        api._clients["lambda"] = fake
+        monkeypatch.setattr(link_sms, "_client", lambda read_timeout=8: fake)
         yield SimpleNamespace(api=api, create=create, res=resource, clock=clock, published=published, sms=fake)
         shared_dynamo._resource = None
         shared_dynamo._client = None

@@ -325,7 +325,9 @@ def test_console_answers_in_english_from_the_console_corpus(app):
 
 # --- limits ---------------------------------------------------------------------------------
 
-def test_rate_limit_per_user(app):
+def test_rate_limit_per_user(app, monkeypatch):
+    frozen = app._now()
+    monkeypatch.setattr(app, "_now", lambda: frozen)  # the limit counts per clock minute
     for _ in range(app.PER_MINUTE):
         assert ask(app, "Hur lägger jag till en rätt?")[0] == 200
     code, body = ask(app, "Hur lägger jag till en rätt?")
@@ -334,6 +336,8 @@ def test_rate_limit_per_user(app):
 
 
 def test_monthly_cap_falls_back_to_the_corpus(app, monkeypatch):
+    frozen = app._now()
+    monkeypatch.setattr(app, "_now", lambda: frozen)  # fixed windows: no boundary mid-test
     monkeypatch.setenv("HELP_ASSISTANT_TENANT_MONTHLY", "1")
     model = use_model(monkeypatch, app, json.dumps({"known": True, "text": "Så här.", "steps": ["Ett."],
                                                     "actionIds": [], "sourceIds": []}))
@@ -734,6 +738,8 @@ def _call(app, event):
 
 
 def test_errors_carry_the_request_id(app, monkeypatch):
+    frozen = app._now()
+    monkeypatch.setattr(app, "_now", lambda: frozen)  # fixed windows: no boundary mid-test
     post = lambda body: with_tenant_claims({"routeKey": "POST /tenant/help-assistant/answers",  # noqa: E731
                                             "body": json.dumps(body)}, TENANT_A, "owner_user")
     code, body = _call(app, post({"question": ""}))

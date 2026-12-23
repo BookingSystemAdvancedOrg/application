@@ -1335,3 +1335,45 @@ def test_a_stale_catering_notice_logs_the_same_keys_as_the_other_paths(env, noti
         module.handler({"Records": [stream_record(item, old={})]}, None)
     assert ses.calls == []
     assert '"skip": "stale_notice"' in caplog.text and '"id": "' in caplog.text and '"tenantId"' in caplog.text
+
+
+# --- the same request sent again (requestId) ---------------------------------------------------
+
+def _all_requests():
+    return c.list_requests(LOC_A)
+
+
+def test_repeated_request_returns_the_first_answer(env):
+    first = create(env, requestId="a1" * 16)
+    assert first["statusCode"] == 201
+    env.monkeypatch.setattr(c, "now_utc", lambda: NOW + timedelta(days=60))  # past the lead time by now
+    again = create(env, requestId="a1" * 16)
+    assert again["statusCode"] == 201 and body_of(again) == body_of(first) and len(_all_requests()) == 1
+    assert "requestHash" not in c.staff_view(_all_requests()[0])
+
+
+@pytest.mark.parametrize("change", [{"guests": 36}, {"notes": "Nötallergi"}, {"email": "ny@example.se"}])
+def test_other_content_under_the_same_request_id_is_changed_retry(env, change):
+    create(env, requestId="a1" * 16)
+    response = create(env, requestId="a1" * 16, **change)
+    assert response["statusCode"] == 409 and body_of(response) == {"error": "changed_retry"}
+    assert create(env, requestId="b2" * 16, **change)["statusCode"] == 201 and len(_all_requests()) == 2
+
+
+def test_two_posts_at_once_make_one_request(env):
+    real, inner = c.transact, []
+
+    def racing(items):
+        if not inner:
+            inner.append(None)
+            inner[0] = create(env, requestId="a1" * 16)
+        return real(items)
+    env.monkeypatch.setattr(c, "transact", racing)
+    outer = create(env, requestId="a1" * 16)
+    assert outer["statusCode"] == inner[0]["statusCode"] == 201 and body_of(outer) == body_of(inner[0])
+    assert len(_all_requests()) == 1
+
+
+@pytest.mark.parametrize("bad", ["", "A1" * 16, "a1", 7])
+def test_request_id_must_be_32_hex(env, bad):
+    assert create(env, requestId=bad)["statusCode"] == 400

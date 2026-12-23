@@ -44,6 +44,18 @@ PURPOSE:
     order is confirmed at once. A refused card is 409 with the feature's
     code; a failure after the reserve gives the amount back (op reverse).
 
+    Repeated POSTs (`requestId`, optional, made by the site): the order id
+    is derived from it, so the same order posted again (the answer was
+    lost) gets the first answer instead of a second order. Other content
+    under the same id, or an order that failed, is 409 changed_retry (the
+    site then makes a new id). A lease row (REQ#<orderId>) lets one POST at
+    a time place that order: a repeat meanwhile is 503 order_in_progress.
+
+    A guest who goes back from the payment step to change the cart sends
+    `replacesOrderId` + `replacesOrderToken` (its statusToken): that
+    checkout is expired first and its gift card part given back. If it is
+    already paid: 409 previous_order_paid and nothing is released.
+
     QR ordering at the table is off (owner decision 2026-11-17: ordering
     and paying at the table needs a certified register). mode "table" or
     any tableCode (sites built before that) answers 410 table_ordering_off
@@ -86,11 +98,12 @@ logger.setLevel(logging.INFO)
 _PATH = "/order"
 _FIELDS = {"locationId", "mode", "tableCode", "items", "name", "phone", "email", "notes",
            "language", "acceptTerms", "turnstileToken", "attribution", "discountCode", "marketingOptIn",
-           "embedded", "marketingConsent", "giftCardCode"}
+           "embedded", "marketingConsent", "giftCardCode", "requestId", "replacesOrderId", "replacesOrderToken"}
 MIN_CHARGE_ORE = 300        # Stripe's smallest card charge in SEK
 IP_LIMIT = (10, 10 * 60)
 CONTACT_LIMIT = (10, 60 * 60)
 _NOTES_MAX = 300
+_LEASE_SECONDS = 60         # longer than the function can run (28 s)
 
 
 def marketing_table():
@@ -109,6 +122,10 @@ def _guard(event, guest, now):
 
 class TableOrderingOff(Exception):
     """mode "table" or a tableCode: QR ordering at the table is off."""
+
+
+class InProgress(Exception):
+    """The same requestId is being placed by another POST right now."""
 
 
 def _guest(data):
@@ -159,11 +176,21 @@ def _create(event):
             raise ValueError("giftCardCode must be text")
         if not ((ctx.tenant.get("entitlements") or {}).get("features") or {}).get("giftCards"):
             raise ValueError("gift_cards_off")
+    if data.get("requestId") is not None and not o.valid_order_id(data["requestId"]):
+        raise ValueError("requestId must be 32 lowercase hex characters")
+    if data.get("replacesOrderId") is not None or data.get("replacesOrderToken") is not None:
+        if not o.valid_order_id(data.get("replacesOrderId")) or not isinstance(data.get("replacesOrderToken"), str):
+            raise ValueError("replacesOrderId needs the order's id and its replacesOrderToken")
     now = o.now_utc()
 
     counted = _guard(event, guest, now)
     try:
-        response = _place(ctx, location_id, mode, data, wanted, guest, now)
+        if data.get("requestId"):
+            response, repeated = _place_once(ctx, location_id, mode, data, wanted, guest, now)
+            if repeated:
+                return response
+        else:
+            response = _place(ctx, location_id, mode, data, wanted, guest, now, o.new_id())
     except Exception:
         request_guard.refund(counted)
         raise
@@ -173,7 +200,60 @@ def _create(event):
     return response
 
 
-def _place(ctx, location_id, mode, data, wanted, guest, now):
+def _place_once(ctx, location_id, mode, data, wanted, guest, now):
+    """(response, repeated): the order of this requestId, placed now or by an earlier POST."""
+    order_id = o.request_order_id(ctx.tenant_id, location_id, data["requestId"])
+    digest = o.request_hash([mode, wanted, {k: v for k, v in guest.items()
+                                            if k not in ("attribution", "orderMarketingOptIn")},
+                             data.get("discountCode") or None, data.get("giftCardCode") or None,
+                             data.get("embedded") is True])
+    lease = o.request_key(location_id, order_id)
+    seconds = int(now.timestamp())
+    table = dynamo.table(o.order_table())
+    try:
+        table.update_item(Key=lease, UpdateExpression="SET leasedUntil = :until, #ttl = :ttl",
+                          ConditionExpression="attribute_not_exists(leasedUntil) OR leasedUntil < :now",
+                          ExpressionAttributeNames={"#ttl": "ttl"},
+                          ExpressionAttributeValues={":until": seconds + _LEASE_SECONDS, ":now": seconds,
+                                                     ":ttl": seconds + 86400})
+    except ClientError as exc:
+        if dynamo.conditional_failed(exc):
+            raise InProgress from None
+        raise
+    try:
+        try:
+            stored = o.load(location_id, order_id)
+        except o.NotFound:
+            return _place(ctx, location_id, mode, data, wanted, guest, now, order_id, digest), False
+        return _repeat(stored, digest, now, embedded=data.get("embedded") is True), True
+    finally:
+        try:
+            table.update_item(Key=lease, UpdateExpression="SET leasedUntil = :zero",
+                              ExpressionAttributeValues={":zero": 0})
+        except (BotoCoreError, ClientError):
+            logger.warning(json.dumps({"order": "lease_not_released", "orderId": order_id}))
+
+
+def _repeat(item, digest, now, *, embedded):
+    """The answer the first POST of this order got (or would have got)."""
+    if item.get("requestHash") != digest or item.get("status") in (o.FAILED, o.CANCELLED):
+        raise o.Closed("changed_retry")
+    if item.get("status") != o.PENDING_PAYMENT:
+        return _created(item, charged=0)
+    if not item.get("checkoutSessionId"):
+        # Only the lease holder gets here, so the POST that wrote it died before the guest had a checkout.
+        failed = order_payments.settle_failed(item, now, "system", "checkout_rejected")
+        order_payments.reverse_gift_card(failed or item, now)
+        raise o.Closed("changed_retry")
+    session = order_payments.retrieve_session(item) or {}
+    if session.get("status") == "complete":
+        return _created(item, charged=0)  # paid, or Swish/Klarna still deciding: the status page follows it
+    if session.get("status") != "open":
+        raise o.Closed("changed_retry")
+    return _created(item, session, embedded=embedded)
+
+
+def _place(ctx, location_id, mode, data, wanted, guest, now, order_id, digest=None):
     policy = o.require_open(ctx.location, ctx.tenant, mode, now)
     account = o.stripe_account(ctx.tenant, ctx.location)
     local_date = o.local_now(ctx.location, now).date()
@@ -184,7 +264,8 @@ def _place(ctx, location_id, mode, data, wanted, guest, now):
     if not base:
         raise o.Closed("ordering_no_site")
 
-    order_id = o.new_id()
+    if data.get("replacesOrderId"):
+        _release_replaced(ctx.tenant_id, location_id, data["replacesOrderId"], data["replacesOrderToken"], now)
     discount = None
     raw_code = data.get("discountCode")
     if raw_code:
@@ -216,7 +297,7 @@ def _place(ctx, location_id, mode, data, wanted, guest, now):
             gift = _reserve_gift_card(ctx, location_id, order_id, data["giftCardCode"], total)
         return _write_and_checkout(ctx, location_id, mode, guest, policy, account, local_date, lines, total,
                                    discount, base, slug, order_id, now,
-                                   embedded=data.get("embedded") is True, gift=gift)
+                                   embedded=data.get("embedded") is True, gift=gift, digest=digest)
     except Exception:
         if discount:
             offer.release_code(dynamo.table(marketing_table()), ctx.tenant_id, discount["code"], order_id)
@@ -273,19 +354,50 @@ def _hold_released(location_id, order_id, email, now):
         return False
     if offer.canonical_email(previous.get("customerEmail")) != offer.canonical_email(email):
         return False
+    return _expire_unpaid(previous, now) == "expired"
+
+
+def _expire_unpaid(previous, now):
+    """Ends an unpaid order's checkout so it can never be paid, fails the order and gives its gift card part
+    back. Returns the Checkout Session's status; anything but "expired" released nothing."""
     try:
         session = stripe.request("POST", f"/v1/checkout/sessions/{previous['checkoutSessionId']}/expire",
                                  account=previous["stripeAccountId"])
     except stripe.StripeError:
         session = order_payments.retrieve_session(previous)  # already completed or expired
-    if (session or {}).get("status") != "expired":
-        return False
-    order_payments.settle_failed(previous, now, "guest", "replaced_by_new_order")
-    return True
+    status = (session or {}).get("status")
+    if status == "expired":
+        failed = order_payments.settle_failed(previous, now, "guest", "replaced_by_new_order")
+        order_payments.reverse_gift_card(failed or o.load(previous["locationId"], previous["orderId"]), now)
+    return status
+
+
+def _release_replaced(tenant_id, location_id, order_id, token, now):
+    """The guest went back from the payment step: the abandoned order must not keep the gift card (or be paid
+    as well). Its own status token proves it is this guest's order."""
+    try:
+        previous = o.load(location_id, order_id)
+    except o.NotFound:
+        return
+    if previous.get("tenantId") != tenant_id or not o.token_matches(previous, token):
+        logger.warning(json.dumps({"order": "replaces_ignored", "orderId": order_id}))
+        return
+    if previous.get("status") in (o.CONFIRMED, o.PREPARING, o.READY, o.COMPLETED):
+        raise o.Closed("previous_order_paid")
+    if previous.get("status") == o.FAILED:
+        order_payments.reverse_gift_card(previous, now)  # a no-op once it was given back
+        return
+    if previous.get("status") != o.PENDING_PAYMENT or not previous.get("checkoutSessionId"):
+        return
+    status = _expire_unpaid(previous, now)
+    if status == "complete":
+        raise o.Closed("previous_order_paid")
+    if status != "expired":
+        raise stripe.StripeUnavailable("the previous checkout could not be ended")
 
 
 def _write_and_checkout(ctx, location_id, mode, guest, policy, account, local_date, lines, total, discount,
-                        base, slug, order_id, now, *, embedded=False, gift=None):
+                        base, slug, order_id, now, *, embedded=False, gift=None, digest=None):
     date_str = local_date.isoformat()
     item = {
         **o.order_key(location_id, date_str, order_id),
@@ -313,12 +425,13 @@ def _write_and_checkout(ctx, location_id, mode, guest, policy, account, local_da
         "createdAt": o.iso(now),
         "updatedAt": o.iso(now),
         "version": 1,
+        **({"requestHash": digest} if digest else {}),
         "history": [o.history_entry("created", "guest", now, status=o.PENDING_PAYMENT, mode=mode)],
         "ttl": int((now + timedelta(minutes=o.PENDING_TTL_MINUTES)).timestamp()),
     }
     # Signed before anything is written: a missing key fails the request
     # instead of leaving an order the guest can't follow.
-    token = o.status_token(item)
+    o.status_token(item)
     pointer = {**o.pointer_key(location_id, order_id), "orderId": order_id, "date": date_str,
                "tenantId": ctx.tenant_id}
     dynamo.client().transact_write_items(TransactItems=[
@@ -333,9 +446,7 @@ def _write_and_checkout(ctx, location_id, mode, guest, policy, account, local_da
         order_payments.settle_paid(item, {}, now, "guest", method="giftcard")
         logger.info(json.dumps({"order": "created", "orderId": order_id, "tenantId": ctx.tenant_id,
                                 "mode": mode, "total": total, "giftCard": True}))
-        return http.respond(201, {"orderId": order_id, "locationId": location_id, "statusToken": token,
-                                  "totalAmount": total, "giftCard": {"last4": gift["last4"], "debitedOre": total},
-                                  "chargedAmount": 0})
+        return _created(item, charged=0)
     if embedded:
         payment_domains.ensure(account, lambda: site.hosts(ctx.tenant_id, ctx.tenant))
     status_page = site.page(base, slug, f"/bestallning/{location_id}/{order_id}")
@@ -346,28 +457,40 @@ def _write_and_checkout(ctx, location_id, mode, guest, policy, account, local_da
     try:
         session = order_payments.create_checkout(checkout_item, account, status_page, cancel_page, now,
                                                  embedded=embedded)
-    except stripe.StripeError as exc:
-        logger.error(json.dumps({"checkout": "rejected", "orderId": order_id, "code": exc.code,
+        dynamo.table(o.order_table()).update_item(
+            Key=o.order_key(location_id, date_str, order_id),
+            UpdateExpression="SET checkoutSessionId = :id",
+            ConditionExpression="attribute_exists(PK)",
+            ExpressionAttributeValues={":id": session["id"]},
+        )
+    except (stripe.StripeError, stripe.StripeUnavailable, BotoCoreError, ClientError) as exc:
+        # The guest never got this checkout, so the order can't be paid: failed now, not left pending.
+        logger.error(json.dumps({"checkout": "rejected", "orderId": order_id, "code": getattr(exc, "code", None),
                                  "message": str(exc)}))
         order_payments.settle_failed(item, now, "system", "checkout_rejected")
         raise
-    dynamo.table(o.order_table()).update_item(
-        Key=o.order_key(location_id, date_str, order_id),
-        UpdateExpression="SET checkoutSessionId = :id",
-        ConditionExpression="attribute_exists(PK)",
-        ExpressionAttributeValues={":id": session["id"]},
-    )
     logger.info(json.dumps({"order": "created", "orderId": order_id, "tenantId": ctx.tenant_id,
                             "mode": mode, "total": total}))
-    payment = ({"clientSecret": session["client_secret"], "stripeAccount": account}
-               if embedded else {"checkoutUrl": session["url"]})
-    methods = payment_methods.offered(session)
-    if methods is not None:
-        payment["methods"] = methods  # the allowed methods this session offers (shared/payment_methods.py)
+    return _created(item, session, embedded=embedded)
+
+
+def _created(item, session=None, *, embedded=False, charged=None):
+    """201 for an order: how to pay for it (session), or charged=0 when there is nothing left to pay."""
+    gift = item.get("giftCard")
+    out = {"orderId": item["orderId"], "locationId": item["locationId"]}
+    if session:
+        charged = order_payments.charged_amount(item) if gift else None
+        out.update({"clientSecret": session["client_secret"], "stripeAccount": item["stripeAccountId"]}
+                   if embedded else {"checkoutUrl": session["url"]})
+        methods = payment_methods.offered(session)
+        if methods is not None:
+            out["methods"] = methods  # the allowed methods this session offers (shared/payment_methods.py)
+    out.update(statusToken=o.status_token(item), totalAmount=item["totalAmount"])
     if gift:
-        payment.update(giftCard={"last4": gift["last4"], "debitedOre": gift["debitedOre"]}, chargedAmount=charge)
-    return http.respond(201, {"orderId": order_id, "locationId": location_id, **payment,
-                              "statusToken": token, "totalAmount": total})
+        out["giftCard"] = {"last4": gift["last4"], "debitedOre": gift["debitedOre"]}
+    if charged is not None:
+        out["chargedAmount"] = charged
+    return http.respond(201, out)
 
 
 def _refused(status, error):
@@ -396,6 +519,9 @@ def handler(event, context):
     except bot_check.Unavailable:
         _refused(503, "verification_unavailable")
         return http.error(503, "verification_unavailable")
+    except InProgress:
+        _refused(503, "order_in_progress")
+        return http.respond(503, {"error": "order_in_progress"}, {"Retry-After": "2"})
     except o.Closed as exc:
         _refused(409, exc.code)
         return http.error(409, exc.code)

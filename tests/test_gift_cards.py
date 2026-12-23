@@ -494,7 +494,7 @@ def test_refund_stripe_down_finishes_on_retry_with_the_same_tx(env):
     status, card = http_call(env, "POST", path, params={"cardId": card_id}, claims=OWNER_A, body=body)
     assert status == 200 and card["status"] == "void"
     http_call(env, "POST", path, params={"cardId": card_id}, claims=OWNER_A, body=body)
-    refunds = [c for c in env.stripe.calls if c["path"] == "/v1/refunds"]
+    refunds = [c for c in env.stripe.calls if c["path"] == "/v1/refunds" and c["method"] == "POST"]
     assert len(refunds) == 2 and {c["key"] for c in refunds} == {"giftcard-refund-01REFUNDAAAAAAAAAAAAAAAAAA"}
     assert all(c["params"]["amount"] == 50000 for c in refunds)
     tx = gc.get_tx(TENANT_A, card_id, body["txId"])
@@ -779,3 +779,152 @@ def test_gift_card_checkout_offers_only_card_swish_and_klarna(env, monkeypatch):
     assert params["allowed_payment_method_types"] == ["card", "swish", "klarna"]
     assert "automatic_payment_methods" not in params
     assert buy(env)[1]["methods"] == ["card", "klarna"]
+
+
+# --- a refund that Stripe did not take, and Dashboard refunds ---------------------------------------
+
+REFUND = "/tenant/gift-cards/{cardId}/refund"
+R1, R2, R3 = "01REFUNDAAAAAAAAAAAAAAAAAA", "01REFUNDBBBBBBBBBBBBBBBBBB", "01REFUNDCCCCCCCCCCCCCCCCCC"
+
+
+def refund_card(e, card_id, tx=R1):
+    return http_call(e, "POST", REFUND, params={"cardId": card_id}, claims=OWNER_A,
+                     body={"txId": tx, "reason": "Ångerrätt"})
+
+
+def detail(e, card_id):
+    return http_call(e, "GET", "/tenant/gift-cards/{cardId}", params={"cardId": card_id}, claims=OWNER_A)[1]
+
+
+def money(e):
+    return [(c["params"]["amount"], c["key"]) for c in e.stripe.calls
+            if c["path"] == "/v1/refunds" and c["method"] == "POST"]
+
+
+def stripe_refunds(e, monkeypatch, rows=(), error=None):
+    """Stripe lists `rows` for the payment; a new refund raises `error`."""
+    def request(method, path, params=None, **kw):
+        if path == "/v1/refunds" and method == "GET":
+            e.stripe(method, path, params, **kw)
+            return {"data": list(rows)}
+        answer = e.stripe(method, path, params, **kw)
+        if path == "/v1/refunds" and error:
+            raise error
+        return answer
+    monkeypatch.setattr(stripe, "request", request)
+
+
+def test_failed_refund_is_finished_by_any_later_attempt_even_after_the_window(env):
+    _, card_id = issue(env)
+    assert detail(env, card_id)["refundPending"] is False and detail(env, card_id)["refundAmountOre"] == 50000
+    env.stripe.fail = True
+    assert refund_card(env, card_id)[0] == 502
+    card = detail(env, card_id)
+    assert card["status"] == "void" and card["refundPending"] is True and card["refundAmountOre"] == 50000
+    env.stripe.fail = False
+    env.clock.value = NOW + timedelta(days=20)
+    status, card = refund_card(env, card_id, R2)  # the admin makes a new txId per click
+    assert status == 200 and card["refundPending"] is False and card["refundAmountOre"] == 0
+    assert money(env) == [(50000, f"giftcard-refund-{R1}")] * 2  # the first never reached Stripe: same key
+    assert [t["kind"] for t in gc.transactions(TENANT_A, card_id)].count("refund") == 1
+    assert refund_card(env, card_id, R3)[1]["code"] == "card_void" and len(money(env)) == 2
+
+
+def test_retry_finds_the_refund_whose_answer_was_lost(env, monkeypatch):
+    _, card_id = issue(env)
+    env.stripe.fail = True
+    refund_card(env, card_id)
+    env.stripe.fail = False
+    stripe_refunds(env, monkeypatch, [{"id": "re_lost", "amount": 50000, "status": "succeeded",
+                                       "metadata": {"kind": "giftcard", "cardId": card_id}}])
+    assert refund_card(env, card_id, R2)[0] == 200
+    assert len(money(env)) == 1 and gc.get_tx(TENANT_A, card_id, R1)["stripeRefundId"] == "re_lost"
+
+
+def test_a_refused_refund_is_tried_again_with_a_new_key(env, monkeypatch):
+    _, card_id = issue(env)
+    stripe_refunds(env, monkeypatch, error=stripe.StripeError(400, {"code": "balance_insufficient"}))
+    assert refund_card(env, card_id)[1]["code"] == "stripe_unavailable"
+    failed = {"id": "re_f", "amount": 50000, "status": "failed", "metadata": {"kind": "giftcard", "cardId": card_id}}
+    stripe_refunds(env, monkeypatch, [failed])
+    assert refund_card(env, card_id, R2)[0] == 200
+    assert money(env) == [(50000, f"giftcard-refund-{R1}"), (50000, f"giftcard-refund-{R1}-r1")]
+
+
+def test_refund_sends_the_balance_less_what_the_dashboard_refunded(env):
+    _, card_id = issue(env)
+    refunded(env, 20000)
+    card = detail(env, card_id)
+    assert card["partialRefundOre"] == 20000 and card["refundAmountOre"] == 30000 and card["balanceOre"] == 50000
+    status, card = refund_card(env, card_id)
+    assert status == 200 and card["balanceOre"] == 0 and card["status"] == "void"
+    assert [amount for amount, _ in money(env)] == [30000]
+    assert int(gc.get_tx(TENANT_A, card_id, R1)["amountOre"]) == -50000  # the whole balance leaves the card
+
+
+def test_refund_already_made_in_the_dashboard_needs_no_stripe_refund(env):
+    code, card_id = issue(env)
+    hook(env, "checkout.giftcard", tenantId=TENANT_A, op="reserve", locationId=LOC_A, orderId="o1", code=code,
+         totalOre=30000)
+    refunded(env, 20000)
+    assert detail(env, card_id)["refundAmountOre"] == 0
+    status, card = refund_card(env, card_id)
+    assert status == 200 and card["status"] == "void" and card["refundPending"] is False and money(env) == []
+
+
+def test_dashboard_refund_after_the_failure_is_not_paid_twice(env, monkeypatch):
+    _, card_id = issue(env)
+    env.stripe.fail = True
+    refund_card(env, card_id)
+    env.stripe.fail = False
+    assert refunded(env, 20000)["result"] == "flagged:partial_refund"
+    assert detail(env, card_id)["refundAmountOre"] == 30000
+    stripe_refunds(env, monkeypatch, [{"id": "re_d", "amount": 20000, "status": "succeeded", "metadata": {}}])
+    assert refund_card(env, card_id, R2)[0] == 200
+    assert money(env)[-1] == (30000, f"giftcard-refund-{R1}-30000")
+
+
+def test_full_dashboard_refund_finishes_a_pending_refund(env):
+    _, card_id = issue(env)
+    env.stripe.fail = True
+    refund_card(env, card_id)
+    env.stripe.fail = False
+    assert refunded(env, 50000)["result"] == "refund_finished"
+    assert detail(env, card_id)["refundPending"] is False
+    assert refunded(env, 50000)["result"] == "already_void"
+
+
+# --- the same purchaseId with other content ---------------------------------------------------------
+
+@pytest.mark.parametrize("change", [{"buyerEmail": "annan@example.se"}, {"recipientName": "Sanna"},
+                                    {"recipientEmail": "ny@example.se"}, {"message": "Hej"}, {"recipientEmail": ""}])
+def test_edited_purchase_is_changed_retry_never_the_old_recipient(env, change):
+    enable(env)
+    assert buy(env)[0] == 200
+    status, err = buy(env, **change)
+    assert status == 409 and err["error"] == "changed_retry"
+    assert buy(env, buyerEmail=" kopare@example.se ", recipientName="Sara ")[0] == 200  # the same once normalised
+    assert buy(env, P2, **change)[0] == 200
+
+
+def test_parallel_post_with_another_recipient_is_changed_retry(env, monkeypatch):
+    enable(env)
+    real, posts = env.stripe, []
+
+    def request(method, path, params=None, **kw):
+        if path == "/v1/payment_intents" and not posts:
+            posts.append(None)
+            posts[0] = buy(env, recipientEmail="ny@example.se")
+        return real(method, path, params, **kw)
+    monkeypatch.setattr(stripe, "request", request)
+    assert buy(env)[1]["error"] == "changed_retry" and posts[0][0] == 200
+
+
+def test_reserve_after_the_debit_was_given_back_is_refused(env):
+    """A repeated order (same id) must not be paid with money that is already back on the card."""
+    code, _ = issue(env)
+    order = {"tenantId": TENANT_A, "locationId": LOC_A, "orderId": "ord1"}
+    assert hook(env, "checkout.giftcard", op="reserve", code=code, totalOre=10000, **order)["ok"]
+    hook(env, "checkout.giftcard", op="reverse", **order)
+    assert hook(env, "checkout.giftcard", op="reserve", code=code, totalOre=10000, **order) == {
+        "ok": False, "status": 409, "code": "changed_retry"}

@@ -40,6 +40,11 @@ PURPOSE:
     given back once (checkout.giftcard hook, op reverse), recorded as
     giftCard.reversedAt; a failing feature answers 500 so Stripe retries.
 
+    A paid session whose order is gone is logged as PAID_ORDER_MISSING, a
+    payment that arrives after the order's day as PAID_ORDER_LATE (recorded,
+    not sent to the kitchen, shared/order_payments.py). Both are alarmed on;
+    nothing is refunded by itself.
+
     Every event is matched to its order by metadata (locationId, orderId)
     AND the event's connected account must be the order's stripeAccountId,
     and the session must be the order's own (id and amount) - one
@@ -66,7 +71,7 @@ import time
 import boto3
 from botocore.exceptions import BotoCoreError, ClientError
 
-from shared import dynamo, feature_hooks, order_payments, refunds
+from shared import feature_hooks, order_payments, refunds
 from shared import orders as o
 from shared import stripe_client as stripe
 
@@ -129,32 +134,26 @@ def _order(meta, account):
     return item
 
 
-def _reverse_gift_card(item, now):
-    """Gives a failed order's gift card amount back, once."""
-    gift = item.get("giftCard")
-    if not gift or gift.get("reversedAt") or item.get("status") != o.FAILED:
-        return
-    # Regardless of the flag (CONTRACTS.md 9.2): the order carries the card.
-    answer = feature_hooks.call("checkout.giftcard", {
-        "tenantId": item["tenantId"], "op": "reverse", "locationId": item["locationId"],
-        "orderId": item["orderId"]}, targets=["gift-cards"]).get("gift-cards")
-    if answer is None or not answer["ok"]:
-        raise feature_hooks.HookFailed("gift-cards")
+def _paid_without_order(session):
+    """A guest paid for an order that is not in the table: nobody else would ever notice, so the line is
+    alarmed on (infrastructure: PAID_ORDER_MISSING) and someone refunds it in the restaurant's Stripe account."""
+    meta = session.get("metadata") or {}
+    if session.get("payment_status") != "paid" or not meta.get("locationId") or not meta.get("orderId"):
+        return False
     try:
-        dynamo.table(o.order_table()).update_item(
-            Key=o.order_key(item["locationId"], item["date"], item["orderId"]),
-            UpdateExpression="SET giftCard.reversedAt = :now, giftCard.reversedOre = :ore",
-            ConditionExpression="attribute_exists(giftCard) AND attribute_not_exists(giftCard.reversedAt)",
-            ExpressionAttributeValues={":now": o.iso(now), ":ore": int(answer.get("reversedOre") or 0)})
-    except ClientError as exc:
-        if not dynamo.conditional_failed(exc):
-            raise
+        o.load(meta["locationId"], meta["orderId"])
+        return False  # there, but another account's (logged by _order)
+    except o.NotFound:
+        logger.error("PAID_ORDER_MISSING %s", json.dumps({
+            "orderId": meta["orderId"], "locationId": meta["locationId"], "session": session.get("id"),
+            "paymentIntent": session.get("payment_intent"), "amount": session.get("amount_total")}))
+        return True
 
 
 def _session_event(kind, session, account, now):
     item = _order(session.get("metadata"), account)
     if not item:
-        return "ignored"
+        return "paid_without_order" if _paid_without_order(session) else "ignored"
     if not order_payments.session_matches(session, item):
         logger.warning(json.dumps({"ignored": "session_mismatch", "orderId": item["orderId"]}))
         return "ignored:mismatch"
@@ -165,7 +164,7 @@ def _session_event(kind, session, account, now):
     reason = "checkout_expired" if kind == "checkout.session.expired" else "payment_failed"
     failed = order_payments.settle_failed(item, now, "stripe", reason)
     if item.get("giftCard"):
-        _reverse_gift_card(failed or item, now)
+        order_payments.reverse_gift_card(failed or item, now)
     return "failed" if failed else "already_settled"
 
 

@@ -388,7 +388,7 @@ def test_pickup_order_is_priced_from_the_menu_and_sent_to_checkout(env):
     assert item["customerPhone"] == "+46701234567" and item["mode"] == "pickup"
     assert [(line["name"], line["quantity"], line["unitPrice"], line["vatRate"]) for line in item["lines"]] == [
         ("Margherita", 2, 12500, 6), ("Cola", 1, 3550, 6)]
-    assert item["ttl"] == int((NOW + timedelta(minutes=60)).timestamp())
+    assert item["ttl"] == int((NOW + timedelta(days=4)).timestamp())  # past Stripe's webhook retries
     assert item["checkoutSessionId"] == "cs_test_1"
     assert o.token_matches(item, body["statusToken"])
 

@@ -354,8 +354,27 @@ def card_summary(card) -> dict:
             **({"recipientName": card["recipientName"]} if card.get("recipientName") else {})}
 
 
-def card_detail(card) -> dict:
-    out = card_summary(card)
+def pending_refund(card, txs) -> Optional[dict]:
+    """The refund TX of a void card whose Stripe refund never went through."""
+    if card.get("status") != "void":
+        return None
+    return next((t for t in txs if t.get("kind") == "refund" and int(t["amountOre"]) and not t.get("stripeRefundId")),
+                None)
+
+
+def refund_amount(card, pending=None) -> int:
+    """What a refund sends to Stripe: the balance (or what a pending refund took off the card) less
+    what was already refunded in the Stripe Dashboard."""
+    held = -int(pending["amountOre"]) if pending else int(card["balanceOre"])
+    return max(0, held - int(card.get("partialRefundOre") or 0))
+
+
+def card_detail(card, txs) -> dict:
+    """`txs`: the card's transactions."""
+    pending = pending_refund(card, txs)
+    out = {**card_summary(card), "refundPending": pending is not None,
+           "partialRefundOre": int(card.get("partialRefundOre") or 0),
+           "refundAmountOre": refund_amount(card, pending)}
     for field in ("recipientName", "message", "buyerEmail", "recipientEmail"):
         if card.get(field):
             out[field] = card[field]

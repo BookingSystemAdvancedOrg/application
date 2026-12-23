@@ -61,7 +61,8 @@ def _cancel(event):
     if not manage_link.matches(item, http.header(event, "x-manage-token")):
         raise r.NotFound
     now = r.now_utc()
-    if item["status"] in (r.CANCELLED_BY_GUEST, r.CANCELLED_BY_RESTAURANT):
+    if item["status"] in (r.CANCELLED_BY_GUEST, r.CANCELLED_BY_RESTAURANT,
+                          r.CANCELLED_CHARGED, r.CANCELLED_CHARGE_FAILED):
         return http.respond(200, r.guest_view(item, ctx.location, now=now))
     if item["status"] not in r.ACTIVE:
         raise r.InvalidState("not_cancellable")

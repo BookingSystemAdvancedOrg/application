@@ -752,6 +752,9 @@ def cancel_event(event, ctx):
     version = _version(body)
     if ev["status"] not in ("published", "cancelled"):
         raise et.EventsError(409, "invalid_state")
+    # Before anything is cancelled or refunded; the conditional write below still covers races.
+    if ev["status"] == "published" and version != int(ev["version"]):
+        raise et.EventsError(409, "changed_retry")
     occs, _ = et.event_parts(ctx.tenant_id, ev["eventId"])
     at = et.iso(et.now())
     job_ids, to_refund = [], 0

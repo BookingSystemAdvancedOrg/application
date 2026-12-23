@@ -179,7 +179,7 @@ map counts down to it. Every 15 minutes reservation-reminders runs
 
 * an arrived booking past its end without an open order is marked as left;
 * an open order past its booking's end (or, without a booking, opened before
-  today) with nothing to pay is closed exactly as Stäng closes it;
+  today; yesterday's orders stay until 06:00 local) with nothing to pay is closed exactly as Stäng closes it;
 * one with something to pay is never closed or voided: it is parked
   (`parkedAt`, a `PARKED#<tabId>` row, no table lock). The table is free, the
   order stays in the list with the marker "Bordet frigjort" until staff close

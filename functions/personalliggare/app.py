@@ -234,10 +234,17 @@ def correct(event, ctx):
         presence, close_seq = _presence_after_fix(ctx, target, person["personId"], kind)
     else:
         # A late registration (the app was down, someone forgot): it moves the
-        # presence like the registration it stands in for would have.
+        # presence like the registration it stands in for would have, unless
+        # it is older than the shift that is open now.
         if not pl.works_at(person, ctx.location_id):
             raise pl.LedgerError(404, "not found")
-        presence = "open" if kind == "check_in" else "close"
+        row = pl.get_present(ctx.location_id, person["personId"])
+        if row and row.get("tenantId") != ctx.tenant_id:
+            row = None
+        if not row or event_time >= pl.parse_iso(row["since"]):
+            presence = "open" if kind == "check_in" else "close"
+            if row and presence == "close":
+                close_seq = int(row["checkInSeq"])  # a shift opened after this read stays open
     extra = {"reason": reason, "corrected": {"kind": kind, "eventTime": pl.iso(event_time)}}
     if corrects is not None:
         extra["correctsSeq"] = corrects

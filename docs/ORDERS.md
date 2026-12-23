@@ -225,7 +225,8 @@ goes back before the new order reserves anything. Already paid: 409
 
 **Paid too late:** a payment reported after the order's day is recorded
 (`paidLate`, status `confirmed`, so the owner can refund it) but sends no
-receipt and no kitchen ticket, and logs `PAID_ORDER_LATE`. A paid session
+receipt and no kitchen ticket, has no `readyEstimate`, and logs
+`PAID_ORDER_LATE`. Guest and staff views return `paidLate: true`. A paid session
 whose order is gone logs `PAID_ORDER_MISSING`. Both are for an alarm; nothing
 is refunded by itself.
 

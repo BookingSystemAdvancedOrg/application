@@ -119,16 +119,18 @@ def settle_paid(item, session, now, actor, *, method="online"):
                             **({"late": True} if late else {}))
     values = {
         ":confirmed": o.CONFIRMED, ":paid": o.PAY_PAID, ":number": number,
-        ":now": o.iso(now), ":ready": o.iso(now + timedelta(minutes=prep)),
+        ":now": o.iso(now),
         ":pi": session.get("payment_intent") or "-",
         ":entry": [entry], ":empty": [], ":zero": 0, ":one": 1,
         ":pending": o.PENDING_PAYMENT, ":method": method,
     }
     if late:
+        # No ready time: nothing is cooked, so no page may promise food.
         extra = "paidLate = :late, "
         values[":late"] = True
     else:
-        extra = "notice = :notice, "
+        extra = "readyEstimate = :ready, notice = :notice, "
+        values[":ready"] = o.iso(now + timedelta(minutes=prep))
         values[":notice"] = o.notice(o.NOTICE_CONFIRMED, now)
     if paid_with:
         extra += "paidWith = :with, "
@@ -138,7 +140,7 @@ def settle_paid(item, session, now, actor, *, method="online"):
             Key=o.order_key(item["locationId"], item["date"], item["orderId"]),
             UpdateExpression=(
                 "SET #s = :confirmed, paymentStatus = :paid, #n = :number, confirmedAt = :now, "
-                "readyEstimate = :ready, paymentIntentId = :pi, paymentMethod = :method, updatedAt = :now, "
+                "paymentIntentId = :pi, paymentMethod = :method, updatedAt = :now, "
                 + extra +
                 "history = list_append(if_not_exists(history, :empty), :entry), "
                 "version = if_not_exists(version, :zero) + :one REMOVE #ttl"),

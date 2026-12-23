@@ -676,6 +676,8 @@ def guest_view(item, location=None):
         # A refund came back to the restaurant (refund.failed): the site then
         # says the restaurant pays back another way, never a method promise.
         "refundIssue": True if item.get("refundFailed") else None,
+        # Paid after the order's day: never cooked, the restaurant refunds it.
+        "paidLate": True if item.get("paidLate") else None,
     }
     if location:
         view["location"] = {k: location.get(k) for k in ("name", "address", "phoneNumber")}

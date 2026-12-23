@@ -262,6 +262,8 @@ def test_a_payment_days_late_is_recorded_but_not_sent_to_the_kitchen(env, monkey
     item = stored(env, created["orderId"])
     assert item["status"] == "confirmed" and item["paymentStatus"] == "paid" and item["paidLate"] is True
     assert "notice" not in item and "PAID_ORDER_LATE" in caplog.text
+    for view in (o.guest_view(item), o.staff_view(item)):
+        assert view["paidLate"] is True and "readyEstimate" not in view  # no food is promised
     assert o.refundable_amount(item) == TOTAL  # the owner gives it back from the order
     assert not any(c["path"] == "/v1/refunds" for c in env["stripe"].calls)
     printer, sent = load("print-jobs", "late_print"), []
@@ -284,3 +286,5 @@ def test_paid_just_after_midnight_is_an_ordinary_order(env, monkeypatch):
     webhook(env, stripe_event("checkout.session.completed", paid_session(env, created["orderId"])))
     item = stored(env, created["orderId"])
     assert item["notice"]["type"] == "order_confirmed" and "paidLate" not in item
+    for view in (o.guest_view(item), o.staff_view(item)):
+        assert view["readyEstimate"] == item["readyEstimate"] and "paidLate" not in view

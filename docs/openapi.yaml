@@ -11732,6 +11732,12 @@ components:
           description: >-
             A refund came back to the restaurant (refund.failed); the
             restaurant pays the guest back another way. No amounts.
+        paidLate:
+          type: boolean
+          description: >-
+            The payment came in after the order's day. The order is recorded
+            as confirmed so the restaurant can refund it, but it is not sent
+            to the kitchen and has no readyEstimate. Absent otherwise.
         location:
           type: object
           properties:

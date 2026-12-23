@@ -656,7 +656,8 @@ def privacy_erase(tenant_id, phone):
         if recording.get("key") and os.environ.get("RECORDINGS_BUCKET"):
             client("s3").delete_object(Bucket=os.environ["RECORDINGS_BUCKET"], Key=recording["key"])
         pa.table().update_item(Key={"PK": c["PK"], "SK": c["SK"]},
-                               UpdateExpression="REMOVE #f, fromHash, summary, recording, agentMessages, toolState",
+                               UpdateExpression="REMOVE #f, fromHash, summary, recording, agentMessages, toolState, "
+                                                "heldFragment, lastTurn",
                                ExpressionAttributeNames={"#f": "from"})
         for t in pa.query_all(pa.tenant_pk(tenant_id), c["SK"] + "#T#"):
             pa.table().update_item(Key={"PK": t["PK"], "SK": t["SK"]},

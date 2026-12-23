@@ -175,6 +175,15 @@ def offer(event):
     return http.respond(200, {k: view[k] for k in ("amountsSek", "customMinSek", "customMaxSek", "validityMonths")})
 
 
+def _stored_purchase(tenant_id, purchase_id, wanted):
+    """The purchase already stored under this id, or None. Another amount, buyer, recipient or message is
+    409 changed_retry: the card is issued from the stored purchase, so its code would go to the old address."""
+    stored = gc.table().get_item(Key=gc.purchase_key(tenant_id, purchase_id), ConsistentRead=True).get("Item")
+    if stored and any((stored.get(k) or "") != v for k, v in wanted.items()):
+        raise gc.GiftCardError(409, "changed_retry")
+    return stored
+
+
 def checkout(event):
     location_id = http.path_id(event, "locationId")
     ctx = tenant.for_public(location_id, feature=gc.FEATURE_KEY)
@@ -207,11 +216,11 @@ def checkout(event):
     account = orders.stripe_account(ctx.tenant, ctx.location)
     if not account:
         raise gc.GiftCardError(409, "no_stripe_account")
-    existing = gc.table().get_item(Key=gc.purchase_key(ctx.tenant_id, purchase_id), ConsistentRead=True).get("Item")
-    if existing and (existing.get("locationId") != location_id or int(existing["amountOre"]) != amount * 100
-                     or existing.get("stripeAccountId") != account):
-        raise gc.GiftCardError(409, "changed_retry")
     buyer = body["buyerEmail"].strip().lower()
+    wanted = {"locationId": location_id, "amountOre": amount * 100, "stripeAccountId": account, "buyerEmail": buyer,
+              "recipientName": (recipient_name or "").strip(), "message": (message or "").strip(),
+              "recipientEmail": (body.get("recipientEmail") or "").strip().lower()}
+    existing = _stored_purchase(ctx.tenant_id, purchase_id, wanted)
     try:
         if existing:
             # A retry: the stored PaymentIntent, not a new one (Stripe idempotency keys expire after 24 h).
@@ -231,19 +240,15 @@ def checkout(event):
     expires = gc.add_months(at, int(settings["validityMonths"]))
     if not existing:
         item = {**gc.purchase_key(ctx.tenant_id, purchase_id), "tenantId": ctx.tenant_id, "purchaseId": purchase_id,
-                "locationId": location_id, "amountOre": amount * 100, "paymentIntentId": intent["id"],
-                "stripeAccountId": account, "buyerEmail": buyer,
+                **{k: v for k, v in wanted.items() if v}, "paymentIntentId": intent["id"],
                 "validityMonths": int(settings["validityMonths"]), "status": "pending", "createdAt": gc.iso(at),
                 "ttl": int((at + timedelta(days=gc.PURCHASE_TTL_DAYS)).timestamp())}
-        for field, value in (("recipientName", recipient_name), ("message", message),
-                             ("recipientEmail", (body.get("recipientEmail") or "").strip().lower() or None)):
-            if value:
-                item[field] = value.strip() if field != "recipientEmail" else value
         try:
             gc.table().put_item(Item=item, ConditionExpression="attribute_not_exists(PK)")
         except ClientError as exc:
             if not dynamo.conditional_failed(exc):
                 raise
+            _stored_purchase(ctx.tenant_id, purchase_id, wanted)  # a parallel post was first: the same purchase?
     out = {"clientSecret": intent["client_secret"], "amountSek": amount, "expiresAt": gc.iso(expires),
            "stripeAccount": account}
     methods = pm.offered(intent)
@@ -347,8 +352,14 @@ def _card_or_404(ctx, event):
 def get_card(event, ctx):
     _staff_ok(ctx)
     card = _card_or_404(ctx, event)
-    return http.respond(200, {**gc.card_detail(card),
-                              "transactions": [gc.tx_view(t) for t in gc.transactions(ctx.tenant_id, card["cardId"])]})
+    txs = gc.transactions(ctx.tenant_id, card["cardId"])
+    return http.respond(200, {**gc.card_detail(card, txs), "transactions": [gc.tx_view(t) for t in txs]})
+
+
+def _detail(ctx, card_id):
+    """200 with the card as it is now (after a change)."""
+    return http.respond(200, gc.card_detail(gc.get_card(ctx.tenant_id, card_id),
+                                            gc.transactions(ctx.tenant_id, card_id)))
 
 
 def _tx_id(body):
@@ -371,7 +382,7 @@ def adjust(event, ctx):
     card = _card_or_404(ctx, event)
     tx_id, reason = _tx_id(body), _reason(body)
     if gc.get_tx(ctx.tenant_id, card["cardId"], tx_id):
-        return http.respond(200, gc.card_detail(card))
+        return _detail(ctx, card["cardId"])
     new_expiry = gc.parse_iso(body.get("expiresAt"))
     if not new_expiry or gc.iso(new_expiry) <= card["expiresAt"]:
         raise gc.GiftCardError(400, "expiry_not_later", "expiresAt")
@@ -398,23 +409,26 @@ def adjust(event, ctx):
         if exc.response.get("Error", {}).get("Code") != "TransactionCanceledException":
             raise
         raise gc.GiftCardError(409, "changed_retry")
-    return http.respond(200, gc.card_detail(gc.get_card(ctx.tenant_id, card["cardId"])))
+    return _detail(ctx, card["cardId"])
 
 
 def refund(event, ctx):
     """The card first (refund TX for the balance read, version condition, so a
-    redemption in between makes it 409 changed_retry), then Stripe for exactly
-    that amount (key giftcard-refund-<txId>). A Stripe failure leaves the TX
-    without stripeRefundId; a retry with the same txId finishes the refund."""
+    redemption in between makes it 409 changed_retry), then Stripe for that
+    amount less what was already refunded in the Stripe Dashboard
+    (partialRefundOre). A Stripe failure leaves the TX without stripeRefundId
+    (refundPending): the next refund call finishes it, whatever txId it
+    sends and also after the refund window."""
     _owner(ctx)
     body = http.body(event, allowed=("txId", "reason"))
     card = _card_or_404(ctx, event)
     tx_id, reason = _tx_id(body), _reason(body)
-    done = gc.get_tx(ctx.tenant_id, card["cardId"], tx_id)
-    if done:
-        if done.get("kind") == "refund":
-            _stripe_refund(ctx.tenant_id, card, done)
-        return http.respond(200, gc.card_detail(gc.get_card(ctx.tenant_id, card["cardId"])))
+    pending = gc.pending_refund(card, gc.transactions(ctx.tenant_id, card["cardId"]))
+    if pending:
+        _stripe_refund(ctx.tenant_id, card, pending, retry=True)
+        return _detail(ctx, card["cardId"])
+    if gc.get_tx(ctx.tenant_id, card["cardId"], tx_id):
+        return _detail(ctx, card["cardId"])
     if card["status"] == "void":
         raise gc.GiftCardError(409, "card_void")
     purchased = gc.parse_iso(card.get("purchasedAt"))
@@ -426,31 +440,65 @@ def refund(event, ctx):
                                           expect_version=int(card["version"]))
     if created:
         _publish("GiftCard.Refunded", {"tenantId": ctx.tenant_id, "cardId": card["cardId"], "amountOre": amount})
-    _stripe_refund(ctx.tenant_id, card, tx)
-    return http.respond(200, gc.card_detail(card))
+    _stripe_refund(ctx.tenant_id, card, tx, retry=not created)
+    return _detail(ctx, card["cardId"])
 
 
-def _stripe_refund(tenant_id, card, tx):
-    amount = -int(tx["amountOre"])
-    if amount <= 0 or tx.get("stripeRefundId"):
+def _refund_done(tenant_id, card_id, tx_id, refund_id, amount):
+    """stripeRefundId marks the refund TX as finished (stripeAmountOre: what Stripe was asked to refund)."""
+    gc.table().update_item(Key=gc.tx_key(tenant_id, card_id, tx_id),
+                           UpdateExpression="SET stripeRefundId = :r, stripeAmountOre = :a",
+                           ConditionExpression="attribute_exists(PK)",
+                           ExpressionAttributeValues={":r": refund_id, ":a": amount})
+
+
+def _stripe_refund(tenant_id, card, tx, *, retry=False):
+    """The Stripe refund behind a refund TX. A retry first reads the payment's refunds: ours may exist although
+    the answer was lost (matched on the card: it is refunded at most once), and any other refund on the payment
+    is money the buyer already has."""
+    if not int(tx["amountOre"]) or tx.get("stripeRefundId"):
         return
+    card_id, tx_id = card["cardId"], tx["txId"]
+    amount = gc.refund_amount(card, tx)
     try:
+        if retry:
+            found = stripe.request("GET", "/v1/refunds", {"payment_intent": card["paymentIntentId"], "limit": 100},
+                                   account=card["stripeAccountId"])
+            live = [r for r in (found or {}).get("data") or [] if r.get("status") not in ("failed", "canceled")]
+            ours = next((r for r in live if (r.get("metadata") or {}).get("kind") == "giftcard"
+                         and r["metadata"].get("cardId") == card_id), None)
+            if ours:
+                _refund_done(tenant_id, card_id, tx_id, ours["id"], int(ours.get("amount") or 0))
+                return
+            amount = max(0, -int(tx["amountOre"]) - sum(int(r.get("amount") or 0) for r in live))
+        if not amount:
+            _refund_done(tenant_id, card_id, tx_id, "not_needed", 0)
+            return
+        # One key per amount and per refused attempt: Stripe repeats the stored answer (also an error) for a
+        # used key, and refuses the key with another amount.
+        refused = int(tx.get("stripeRefused") or 0)
+        key = f"giftcard-refund-{tx_id}" + (f"-{amount}" if amount != -int(tx["amountOre"]) else "") \
+            + (f"-r{refused}" if refused else "")
         result = stripe.request("POST", "/v1/refunds", {"payment_intent": card["paymentIntentId"], "amount": amount,
                                                         "metadata": {"kind": "giftcard", "tenantId": tenant_id,
-                                                                     "cardId": card["cardId"]}},
-                                account=card["stripeAccountId"], idempotency_key=f"giftcard-refund-{tx['txId']}")
-    except (stripe.StripeError, stripe.StripeUnavailable):
-        logger.warning(json.dumps({"event": "giftcard.refund", "stripe": "failed", "cardId": card["cardId"],
-                                   "txId": tx["txId"]}))
+                                                                     "cardId": card_id, "txId": tx_id}},
+                                account=card["stripeAccountId"], idempotency_key=key) or {}
+        if result.get("status") in ("failed", "canceled"):
+            raise stripe.StripeError(400, {"message": "refund failed", "code": "refund_failed"})
+    except (stripe.StripeError, stripe.StripeUnavailable) as exc:
+        logger.warning(json.dumps({"event": "giftcard.refund", "stripe": "failed", "cardId": card_id, "txId": tx_id,
+                                   "code": getattr(exc, "code", None)}))
+        if isinstance(exc, stripe.StripeError) and exc.status != 409:  # 409: the same key is running right now
+            gc.table().update_item(Key=gc.tx_key(tenant_id, card_id, tx_id),
+                                   UpdateExpression="ADD stripeRefused :one",
+                                   ConditionExpression="attribute_exists(PK)", ExpressionAttributeValues={":one": 1})
         raise gc.GiftCardError(502, "stripe_unavailable")
-    refund_id = (result or {}).get("id")
+    refund_id = result.get("id")
     if not refund_id:
-        logger.error(json.dumps({"event": "giftcard.refund", "stripe": "no_refund_id", "cardId": card["cardId"],
-                                 "txId": tx["txId"]}))
+        logger.error(json.dumps({"event": "giftcard.refund", "stripe": "no_refund_id", "cardId": card_id,
+                                 "txId": tx_id}))
         refund_id = "missing"     # still the done marker: a retry must never refund twice
-    gc.table().update_item(Key=gc.tx_key(tenant_id, card["cardId"], tx["txId"]),
-                           UpdateExpression="SET stripeRefundId = :r", ConditionExpression="attribute_exists(PK)",
-                           ExpressionAttributeValues={":r": refund_id})
+    _refund_done(tenant_id, card_id, tx_id, refund_id, amount)
 
 
 def resend(event, ctx):
@@ -604,9 +652,16 @@ def stripe_event(event):
         if kind == "charge.dispute.closed" and obj.get("status") != "lost":
             return "ignored:dispute_won"
         card = gc.get_card(tenant_id, gc.card_id_for(purchase_id))
-        if not card or card["status"] == "void":
+        if not card:
             return "already_void"
         refunded, charged = int(obj.get("amount_refunded") or 0), int(obj.get("amount") or 0)
+        if card["status"] == "void":
+            pending = gc.pending_refund(card, gc.transactions(tenant_id, card["cardId"]))
+            if not pending or kind != "charge.refunded":
+                return "already_void"
+            if refunded == charged:  # all of it is back with the buyer: nothing left to refund
+                _refund_done(tenant_id, card["cardId"], pending["txId"], str(obj.get("id")), 0)
+                return "refund_finished"
         if kind == "charge.refunded" and refunded != charged:
             # A partial refund made in Stripe: the guest still holds the card, so it is flagged on the card
             # for the owner to settle by hand (E8 adjust or E9 refund), never voided (ADR-E 9).
@@ -636,6 +691,10 @@ def checkout_hook(event):
         if not card:
             return {"ok": False, "status": 404, "code": "gift_card_not_found"}
         done = gc.get_tx(tenant_id, card["cardId"], f"order-{order_id}")
+        if done and any(gc.get_tx(tenant_id, card["cardId"], f"{credit}-order-{order_id}")
+                        for credit in ("reverse", "refund")):
+            # The debit was given back: this order id can never be paid with it again.
+            return {"ok": False, "status": 409, "code": "changed_retry"}
         if done:  # a retry of the same order: the stored debit
             return {"ok": True, "debitedOre": -int(done["amountOre"]), "cardId": card["cardId"],
                     "cardLast4": card["last4"]}
@@ -700,7 +759,6 @@ def accounting_hook(event):
             if not start:
                 break
         sold = online = expired = refunded = order_refund = 0
-        by_order = {}
         for tx in rows:
             amount, kind, channel = int(tx["amountOre"]), tx["kind"], tx.get("channel")
             if kind == "issue":
@@ -710,12 +768,10 @@ def accounting_hook(event):
             elif kind in ("refund", "void"):
                 refunded += -amount
             elif channel == "online" and kind in ("redeem", "reverse"):
-                order_id = (tx.get("ref") or {}).get("orderId")
                 if str(tx["txId"]).startswith("refund-order-"):
                     order_refund += amount
                 else:
-                    by_order[order_id] = by_order.get(order_id, 0) - amount
-        online = sum(v for v in by_order.values() if v > 0)
+                    online -= amount  # negative when an earlier day's redemption is reversed
         postings, warnings = [], []
         if sold:
             postings += [{"role": "stripe", "amount": sold, "text": T_SOLD},

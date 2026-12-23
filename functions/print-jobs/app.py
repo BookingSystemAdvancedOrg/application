@@ -86,6 +86,8 @@ def _record(record, now):
     if not str(new.get("SK", "")).startswith("ORDER#") or not new.get("orderId") or not new.get("locationId"):
         return
     if old.get("status") == o.PENDING_PAYMENT and new.get("status") == o.CONFIRMED:
+        if new.get("paidLate"):
+            return  # paid after its day (shared/order_payments.py): never cooked
         created = p.on_order_paid(new, now)
         logger.info(json.dumps({"print": "auto_job", "orderId": new["orderId"], "created": created}))
     elif new.get("status") == o.CANCELLED and old.get("status") != o.CANCELLED:

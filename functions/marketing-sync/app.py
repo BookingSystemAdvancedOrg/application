@@ -15,7 +15,10 @@ PURPOSE:
              campaign it came from (its `attribution`)
           -> guest ticked "offers": subscribed (consent time + source kept)
       reservation arrives, or is reserved for a date
-          -> the subscriber's last visit (for "visited within / not since")
+          -> the subscriber's last visit (for "visited within / not since");
+             a date still ahead is held apart and counts once it is here
+      reservation cancelled, missed or moved
+          -> its held date is taken back
       order payment turns paid
           -> +1 order and its total for its channel and campaign
           -> its welcome-offer code is used up (offer results); a pending
@@ -58,6 +61,7 @@ logger.setLevel(logging.INFO)
 _deserializer = TypeDeserializer()
 _COUNTED = ("reserved", "arrived")
 _SUPPRESSED = ("bounced", "complained")
+_NO_VISIT = ("cancelled", "no_show")  # status prefixes (shared/reservations.py)
 
 
 def _image(raw):
@@ -95,22 +99,34 @@ def _reservation(new, old):
         return
     table = _table()
     status, was = new.get("status"), (old or {}).get("status")
-    if status == "reserved" and was not in _COUNTED and new.get("source") == "online" \
+    # A moved booking arrives as an INSERT (delete + put on the new date) with
+    # a bumped version, and an undone no-show comes back to reserved/arrived:
+    # neither is a new booking, so neither counts again nor re-subscribes.
+    is_new = was in ("pending", "held") if old else int(new.get("version") or 1) == 1
+    if status == "reserved" and is_new and new.get("source") == "online" \
             and m.first_time(table, tenant_id, "BOOKING", new.get("reservationId")):
         channel, campaign, campaign_id = _attr(new)
         day = m.local_day(new.get("createdAt"), new.get("timezone"))
         guests = int(new.get("partySize") or 0)
         m.bump_stats(table, tenant_id, day, new.get("locationId"), channel, campaign, bookings=1, guests=guests)
         m.bump_campaign(table, tenant_id, campaign_id, bookings=1, guests=guests)
+    # The old row's date is not on a move's INSERT, so every date held for the
+    # booking goes; the one it has now is put back below.
+    email, was_email = new.get("customerEmail"), (old or new).get("customerEmail")
+    moved = new.get("date") != old.get("date") if old else not is_new
+    if m.valid_email(was_email) and (str(status).startswith(_NO_VISIT) or moved
+                                     or (m.valid_email(email) and email != was_email)):
+        m.forget_visit(table, tenant_id, was_email, new.get("reservationId"))
     if status in _COUNTED and m.valid_email(new.get("customerEmail")):
-        _subscriber(table, tenant_row, new, opted_in=bool(new.get("marketingOptIn")) and was not in _COUNTED)
+        _subscriber(table, tenant_row, new, opted_in=bool(new.get("marketingOptIn")) and is_new)
 
 
 def _subscriber(table, tenant_row, item, *, opted_in, source="booking"):
     m.upsert_subscriber(table, tenant_id=item["tenantId"], restaurant=tenant_row.get("name"),
                         email=item["customerEmail"], name=item.get("customerName"), source=source,
                         ref_id=item.get("reservationId") or item.get("orderId") or "",
-                        location_id=item.get("locationId"), visit=item.get("date"), opted_in=opted_in)
+                        location_id=item.get("locationId"), visit=item.get("date"), opted_in=opted_in,
+                        expected=item.get("status") == "reserved" and source == "booking")
 
 
 # --- orders ---------------------------------------------------------------------------

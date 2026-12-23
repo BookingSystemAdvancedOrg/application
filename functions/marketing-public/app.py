@@ -215,8 +215,8 @@ def _code_template(ctx, terms, code, expires, *, confirm_url):
     if confirm_url:
         blocks += [
             {"type": "divider"},
-            {"type": "text", "text": f"Vill du också få våra erbjudanden och nyheter? Bekräfta din prenumeration, "
-                                     f"så hör {restaurant} av sig ibland. Avsluta när du vill."},
+            {"type": "text", "text": f"Du har anmält dig till erbjudanden och nyheter från {restaurant}. Bekräfta "
+                                     "här, eller använd koden så bekräftas anmälan. Avsluta när du vill."},
             {"type": "button", "label": "Ja, bekräfta prenumerationen", "destination": "custom", "url": confirm_url},
             {"type": "text", "text": "Har du inte bett om det här? Då kan du strunta i mejlet."},
         ]
@@ -340,18 +340,31 @@ def _confirm(token, method):
     if row.get("status") == "subscribed":
         return _html(200, "Bekräftad", f"<h1>Du är redan med</h1>"
                                         f"<p>Du får erbjudanden från {restaurant}.</p>")
+    if row.get("status") != "pending":
+        return _stale_signup(restaurant)
     if method == "GET":
         return _html(200, "Bekräfta prenumerationen",
                      f"<h1>Vill du få erbjudanden från {restaurant}?</h1>"
                      "<p class='mb'>Nyheter och erbjudanden via e-post. Avsluta när du vill.</p>"
                      "<form method='post'><button type='submit' class='btn'>"
                      "Ja, bekräfta</button></form>")
-    if m.confirm_subscriber(table, tenant_id, sid, via="email_link") and row.get("email"):
-        _log_consent_grant(tenant_id, row["email"], restaurant=row.get("restaurantName"),
-                           location_id=next(iter(row.get("locations") or []), None))
+    if m.confirm_subscriber(table, tenant_id, sid, via="email_link"):
+        if row.get("email"):
+            _log_consent_grant(tenant_id, row["email"], restaurant=row.get("restaurantName"),
+                               location_id=next(iter(row.get("locations") or []), None))
+    else:
+        now_row = table.get_item(Key=m.sub_key(tenant_id, sid), ConsistentRead=True).get("Item") or {}
+        if now_row.get("status") != "subscribed":  # not just a parallel double submit
+            return _stale_signup(restaurant)
     return _html(200, "Bekräftad", f"<h1>Tack, nu är du med!</h1>"
                                     f"<p>Du får erbjudanden från {restaurant}. "
                                     "Varje mejl har en länk för att avsluta.</p>")
+
+
+def _stale_signup(restaurant):
+    return _html(200, "Länken fungerar inte",
+                 "<h1>Länken fungerar inte längre</h1>"
+                 f"<p>Vill du få erbjudanden från {restaurant}? Anmäl dig igen på restaurangens webbplats.</p>")
 
 
 def _check_code(event):
@@ -440,8 +453,9 @@ def _unsubscribe(event, token, method):
     table = _table()
     row = table.get_item(Key=m.sub_key(tenant_id, sid)).get("Item")
     restaurant = html.escape((row or {}).get("restaurantName") or "restaurangen")
+    active = ("subscribed", "pending")  # a pending sign-up can be turned down too
     if method == "GET":
-        if not row or row.get("status") != "subscribed":
+        if not row or row.get("status") not in active:
             return _html(200, "Avregistrerad",
                          f"<h1>Du får inga fler utskick</h1>"
                          f"<p>Du är inte längre med på utskicken från {restaurant}.</p>")
@@ -451,7 +465,7 @@ def _unsubscribe(event, token, method):
                      "Bokningsbekräftelser påverkas inte.</p>"
                      "<form method='post'><button type='submit' class='btn'>"
                      "Avsluta prenumerationen</button></form>")
-    if row and row.get("status") == "subscribed":
+    if row and row.get("status") in active:
         # The withdrawal goes first and may fail the request (the guest retries):
         # a row marked unsubscribed while the consent log still says granted would
         # keep review-request mail flowing. A double submit passes this read twice;
@@ -465,11 +479,12 @@ def _unsubscribe(event, token, method):
         try:
             table.update_item(
                 Key=m.sub_key(tenant_id, sid),
-                UpdateExpression="SET #st = :u, unsubscribedAt = :now, unsubscribedVia = :via",
-                ConditionExpression="#st = :s",
+                UpdateExpression=("SET #st = :u, unsubscribedAt = :now, unsubscribedVia = :via "
+                                  "REMOVE pendingConsent, pendingAt"),
+                ConditionExpression="#st IN (:s, :p)",
                 ExpressionAttributeNames={"#st": "status"},
-                ExpressionAttributeValues={":u": "unsubscribed", ":s": "subscribed", ":now": m.now_iso(),
-                                           ":via": "email_link"})
+                ExpressionAttributeValues={":u": "unsubscribed", ":s": "subscribed", ":p": "pending",
+                                           ":now": m.now_iso(), ":via": "email_link"})
             m.bump_campaign(table, tenant_id, campaign_id, unsubscribed=1)
             logger.info(json.dumps({"marketing": "unsubscribed", "tenantId": tenant_id}))
         except ClientError as exc:

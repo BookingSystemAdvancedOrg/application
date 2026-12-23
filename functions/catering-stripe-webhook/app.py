@@ -265,6 +265,23 @@ def _refund_failed(refund, account, stripe_event, now):
     raise RetryLater("the request kept changing under the update")
 
 
+def _invoiced_request(intent, account):
+    """The charge of a company invoice carries no metadata: the request is on
+    the invoice its PaymentIntent paid. Charges with metadata of their own
+    (food orders, gift cards, fees) are never looked up."""
+    if not isinstance(intent, str) or not intent.startswith("pi_"):
+        return None
+    try:
+        invoice = cs.invoice_of_payment(account, intent)
+    except stripe.StripeError as exc:
+        logger.warning(json.dumps({"ignored": "refund_invoice_unreadable", "code": exc.code}))
+        return None
+    if not invoice:
+        return None
+    item = _request(invoice.get("metadata"), account)
+    return item if item and item.get("stripeInvoiceId") == invoice.get("id") else None
+
+
 def _refund(kind, obj, account, stripe_event, now):
     """charge.refunded: refundedAmount brought up to Stripe's cumulative
     amount_refunded (shared/refunds.py: completes an owner refund whose
@@ -272,6 +289,8 @@ def _refund(kind, obj, account, stripe_event, now):
     note is only noted: when it refunds a card payment its charge.refunded
     carries the money, so counting it too would count it twice."""
     item = _request(obj.get("metadata"), account)
+    if not item and kind == "charge.refunded" and not obj.get("metadata"):
+        item = _invoiced_request(obj.get("payment_intent"), account)
     if not item:
         return "ignored"
     if kind == "credit_note.created":

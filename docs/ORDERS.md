@@ -208,7 +208,28 @@ webhook reads the PaymentIntent's.
    to Kök (shared/routing.py; each order line keeps its `categoryName`).
 
 Abandoned checkouts: `checkout.session.expired` (30 min) marks the order
-`failed`; the TTL (60 min) removes an order whose webhook never came.
+`failed`; the TTL (4 days, past Stripe's 3 days of webhook retries) removes
+an order whose webhook never came. A guest erasure treats an unpaid order as
+over after 60 minutes.
+
+**Sent again (`requestId`, optional):** the order id is derived from it, so
+a POST repeated after a lost answer returns the first answer and never makes
+(or debits a gift card for) a second order. Same id with other content, or an
+order that failed: 409 `changed_retry`, the site makes a new id (also when the
+gift card's answer was lost and its debit given back). While the
+first POST is still running (lease `REQ#<orderId>`): 503 `order_in_progress`.
+
+**Back from the payment step (`replacesOrderId`, `replacesOrderToken`):** the
+abandoned order's checkout is expired, the order fails and its gift card part
+goes back before the new order reserves anything. Already paid: 409
+`previous_order_paid`, nothing is released.
+
+**Paid too late:** a payment reported after the order's day is recorded
+(`paidLate`, status `confirmed`, so the owner can refund it) but sends no
+receipt and no kitchen ticket, has no `readyEstimate`, and logs
+`PAID_ORDER_LATE`. Guest and staff views return `paidLate: true`. A paid session
+whose order is gone logs `PAID_ORDER_MISSING`. Both are for an alarm; nothing
+is refunded by itself.
 
 ## Record
 
@@ -219,6 +240,7 @@ Abandoned checkouts: `checkout.session.expired` (30 min) marks the order
 | `ORDER#<date>#<orderId>` | the order |
 | `OID#<orderId>` | pointer to the date (status page, webhook) |
 | `COUNTER#<date>` | `lastNumber` - the day's order numbers |
+| `REQ#<orderId>` | the lease of a POST with `requestId` (TTL 1 day, no guest data) |
 
 Order attributes: `orderId, tenantId, locationId, date, timezone, mode,
 tableId, tableLabel, lines[{menuItemId, name, unitPrice, quantity, total,

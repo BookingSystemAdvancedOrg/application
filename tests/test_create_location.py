@@ -1222,7 +1222,15 @@ def test_delete_frees_the_plan_slot(app_and_table):
         make_event(method="DELETE", location_id=created["locationId"]), None)
 
     assert response["statusCode"] == 204
-    assert table_items(location_table) == [] and location_count() == 0
+    assert_only_deleted_marker(location_table, created["locationId"])
+    assert location_count() == 0
+
+
+def assert_only_deleted_marker(location_table, location_id):
+    """The row is gone; what is left lets privacy and retention jobs find its guest data."""
+    (marker,) = table_items(location_table)
+    assert marker["SK"] == f"DELETEDLOCATION#{location_id}" and marker["deletedAt"]
+    assert "locationId" not in marker  # or the byLocationId index would resolve it again
 
 
 @pytest.mark.parametrize("method", ["PUT", "DELETE"])
@@ -1271,6 +1279,40 @@ def test_transaction_tokens_fit_dynamodbs_36_characters(app_and_table, monkeypat
     assert len(tokens) == 2 and all(1 <= len(t) <= 36 for t in tokens)
 
 
+@pytest.mark.parametrize("count", [1, 0])
+def test_a_delete_sent_again_after_a_failure_uses_its_own_token(app_and_table, monkeypatch, count):
+    """DynamoDB refuses a known token with other content for 10 minutes (moto doesn't check), and
+    the marker's time differs between two requests; inside one request the token must stay the same."""
+    app, location_table = app_and_table
+    put_location(location_table)
+    _set_tenant(locationCount=count)
+    real = shared_dynamo.client()
+    seen, sent, failing = {}, [], [True]
+
+    class Dynamo:
+        def __getattr__(self, name):
+            return getattr(real, name)
+
+        def transact_write_items(self, **kwargs):
+            token, items = kwargs["ClientRequestToken"], kwargs["TransactItems"]
+            sent.append(token)
+            if seen.setdefault(token, json.dumps(items, sort_keys=True)) != json.dumps(items, sort_keys=True):
+                raise ClientError({"Error": {"Code": "IdempotentParameterMismatchException"}}, "TransactWriteItems")
+            if failing[0]:
+                raise EndpointConnectionError(endpoint_url="https://dynamodb.example")
+            return real.transact_write_items(**kwargs)
+
+    monkeypatch.setattr(shared_dynamo, "client", lambda: Dynamo())
+    clock = iter(f"2026-12-23T10:00:0{i}Z" for i in range(9))
+    monkeypatch.setattr(app, "_utc_now", lambda: next(clock))
+    delete = make_event(method="DELETE", location_id="location-id")
+    assert app.handler(delete, None)["statusCode"] == 503
+    assert len(sent) == 2 and sent[0] == sent[1]
+    failing[0] = False
+    assert app.handler(delete, None)["statusCode"] == 204
+    assert_only_deleted_marker(location_table, "location-id")
+
+
 @pytest.mark.parametrize("max_locations", [None, _UNSET])
 def test_plan_without_a_location_limit_is_unlimited(app_and_table, max_locations):
     app, location_table = app_and_table
@@ -1299,7 +1341,8 @@ def test_delete_never_drives_the_count_below_zero(app_and_table):
     response = app.handler(make_event(method="DELETE", location_id="location-id"), None)
 
     assert response["statusCode"] == 204
-    assert table_items(location_table) == [] and location_count() == 0
+    assert_only_deleted_marker(location_table, "location-id")
+    assert location_count() == 0
 
 
 def test_suspension_a_moment_ago_reads_as_inactive_not_quota(app_and_table):

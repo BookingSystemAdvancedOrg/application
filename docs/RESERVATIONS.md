@@ -525,7 +525,8 @@ start is 14:30. Exceptions, all staff-only:
   it may still change tables and party, keeping its own time even outside
   opening hours (`own_time_context`), or move to a half-hour start today
   from `?walkIn=running`, the older list (running and imminent slots) that
-  the waitlist table picker also uses. A walk-in is always booked for today
+  the waitlist table picker and offers also use. Seating a waiting party
+  (waitlist `seat`) books the walk-in slot above. A walk-in is always booked for today
   in the location's timezone and is never moved to another day;
 - editing a booking that keeps its own date and time (new tables, more
   guests) works right up to and during the visit, even when that time
@@ -559,8 +560,8 @@ the admin's Inställningar > Profil "Bokningstid"):
   rule of that time.
 - **Extension (staff only).** `PATCH .../reservations/{r}` `{endTime,
   overrideRule?}` for `reserved`/`arrived`: 15-minute steps, at least 15
-  minutes long, never past closing (`after_closing`; a walk-in may pass it, and its
-  quarters may also count from its own start), free on every table
+  minutes long, never past closing (`after_closing`; a walk-in or a party seated from
+  the waitlist may pass it, and its quarters may also count from its own start), free on every table
   of the booking (`table_taken`). Longer than the rule needs the rule to
   allow it (`not_extendable`), within its max (`extension_too_long`) and not
   into a window without extension (`window_not_extendable`); staff may

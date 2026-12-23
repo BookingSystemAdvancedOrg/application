@@ -233,7 +233,7 @@ def _purge_locations(tenant_id, budget, counts):
     tables = _env_list("LOCATION_TABLE_NAMES")
     rows = list(_query_keys(location_table, Key("PK").eq(f"TENANT#{tenant_id}"), projection="PK, SK, locationId"))
     for row in rows:
-        location_id = row.get("locationId") or str(row["SK"]).removeprefix("LOCATION#")
+        location_id = row.get("locationId") or str(row["SK"]).split("#", 1)[1]  # also DELETEDLOCATION#
         pk = f"LOCATION#{location_id}"
         # Catering history is keyed by request, so read the request ids
         # before their rows go.
@@ -519,7 +519,7 @@ def _location_ids(tenant_id, profile):
         return [str(i) for i in profile["purgeLocationIds"]]
     rows = _query_keys(os.environ["LOCATION_TABLE_NAME"], Key("PK").eq(f"TENANT#{tenant_id}"),
                        projection="PK, SK, locationId")
-    return sorted(r.get("locationId") or str(r["SK"]).removeprefix("LOCATION#") for r in rows)
+    return sorted(r.get("locationId") or str(r["SK"]).split("#", 1)[1] for r in rows)
 
 
 def _purge_features(tenant_id, location_ids, round_):

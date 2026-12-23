@@ -9,6 +9,8 @@ import pytest
 from boto3.dynamodb.conditions import Key
 from moto import mock_aws
 
+from shared import dpa
+
 from tenant_support import (LOC_A, LOC_A2, OWNER_A_SUB, REGION, STAFF_A_SUB, TENANT_A, TENANT_TABLE, load_fn,
                             seed_tenancy, tenant_row, with_tenant_claims)
 
@@ -81,7 +83,7 @@ def finish_everything():
     t = res().Table(TENANT_TABLE)
     t.update_item(Key={"PK": f"TENANT#{TENANT_A}", "SK": "PROFILE"},
                   UpdateExpression="SET dpa = :d, stripe = :s",
-                  ExpressionAttributeValues={":d": {"version": "2026-10-v1", "acceptedAt": "2026-11-01T10:00:00Z"},
+                  ExpressionAttributeValues={":d": {"version": dpa.CURRENT_VERSION, "acceptedAt": "2026-11-01T10:00:00Z"},
                                              ":s": {"accountId": "acct_1", "chargesEnabled": True}})
     for lid in (LOC_A, LOC_A2):
         res().Table("test-location").update_item(Key={"PK": f"TENANT#{TENANT_A}", "SK": f"LOCATION#{lid}"},

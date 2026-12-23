@@ -303,3 +303,33 @@ def test_campaign_codes_are_exported_and_erased_unless_in_use(env, guest):
     left = sorted(i["SK"] for i in mk.scan()["Items"])
     # The unused code and its pointer are gone; the redeemed one stays as evidence of a paid order; others untouched.
     assert left == sorted([f"CODE#CCCC-DDDD", f"CMP#c2#{sid}", "CODE#EEEE-FFFF"])
+
+
+def test_an_abandoned_checkout_does_not_block_the_erasure(env, guest):
+    """Unpaid orders are stored for days (late Stripe events); only one that can still be paid is kept."""
+    from datetime import datetime, timedelta, timezone
+
+    from shared import orders
+    now, pk = datetime.now(timezone.utc), f"LOCATION#{LOC_A}"
+    for oid, age in (("open", 5), ("gone", 180)):
+        guest["order"].put_item(Item={"PK": pk, "SK": f"ORDER#2999-01-01#{oid}", "orderId": oid, "locationId": LOC_A,
+                                      "date": "2999-01-01", "status": "pending_payment",
+                                      "createdAt": orders.iso(now - timedelta(minutes=age)), **ANNA})
+    kept = call(env, "POST", "/privacy/guests/erase", {"email": "anna@example.se"})[1]["kept"]
+    assert [k["id"] for k in kept if k["kind"] == "order"] == ["open"]
+    gone = guest["order"].get_item(Key={"PK": pk, "SK": "ORDER#2999-01-01#gone"})["Item"]
+    assert "customerEmail" not in gone and gone["status"] == "pending_payment"
+
+
+def test_export_carries_no_card_link_secrets(env, guest):
+    guest["reservation"].update_item(
+        Key={"PK": f"LOCATION#{LOC_A}", "SK": "RESERVATION#2999-01-10#next"}, UpdateExpression="SET cardLink = :l",
+        ExpressionAttributeValues={":l": {"code": "SecretCode1", "url": "https://x.se/k/SecretCode1",
+                                          "sessionId": "cs_live_secret", "sends": 1,
+                                          "textedAt": "2026-10-01T10:00:00Z",
+                                          "earlier": [{"code": "SecretCode0", "sessionId": "cs_old_secret"}]}})
+    body = call(env, "GET", "/privacy/guests", query={"email": "anna@example.se"})[1]
+    dumped = json.dumps(body)
+    assert "SecretCode" not in dumped and "_secret" not in dumped
+    (link,) = [b["cardLink"] for b in body["bookings"] if "cardLink" in b]
+    assert link == {"sends": 1, "textedAt": "2026-10-01T10:00:00Z"}

@@ -748,7 +748,7 @@ paths:
               $ref: '#/components/schemas/EventsTicketsCheckInBody'
       responses:
         '200':
-          description: OK.
+          description: OK. The same clientId sent again answers `ok`, like the first time.
           content:
             application/json:
               schema:
@@ -774,7 +774,7 @@ paths:
             application/json:
               schema: *id002
         '503':
-          description: AWS error.
+          description: AWS error, or `check_in_busy` (a ticket kept colliding with other scans; send the whole batch again).
           content:
             application/json:
               schema: *id002

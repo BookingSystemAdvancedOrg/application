@@ -252,10 +252,13 @@ def _billing(evt):
     if kind.startswith("invoice."):
         result = billing.record_invoice(tenant_id, obj, created)
         when = billing.now_iso()
-        # An event older than what the ledger has (e.g. payment_failed
-        # delivered after invoice.paid) or about an invoice already paid
-        # never marks past due or alerts the operators.
-        settled = result.startswith("stale") or obj.get("status") in ("paid", "void")
+        # An event about an invoice already settled (e.g. payment_failed
+        # delivered after invoice.paid) never marks past due or alerts the
+        # operators. Older than the ledger row is not enough: the console
+        # writes the row too, also for an invoice that is still open.
+        settled = obj.get("status") in ("paid", "void") or (
+            kind in ("invoice.payment_failed", "invoice.payment_action_required") and result.startswith("stale")
+            and billing.ledger_status(tenant_id, obj) in ("paid", "void", "uncollectible"))
         if kind == "invoice.paid":
             billing.mark_payment(tenant_id, customer_id, paid=True, when=when, invoice_id=obj.get("id"))
         elif kind in ("invoice.voided", "invoice.marked_uncollectible") and obj.get("id"):

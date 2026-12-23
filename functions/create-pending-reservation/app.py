@@ -356,6 +356,11 @@ def _create(event, *, staff, lambda_context=None):
         # _guard_online the IP address keeps its attempt; only the phone
         # and e-mail counters are given back when nothing is booked.
         request_guard.check([("ip", http.source_ip(event), *IP_LIMIT)], now)
+        # A retry after a lost answer: before the phone and e-mail limits,
+        # which the first post already used.
+        replay = _replayed_hold(event, ctx, location_id, now, data.get("holdId"), **booking)
+        if replay:
+            return replay
         counted = request_guard.check([
             ("phone", guest.get("customerPhone"), *CONTACT_LIMIT),
             ("email", guest.get("customerEmail"), *CONTACT_LIMIT),
@@ -1043,6 +1048,37 @@ def _release(event):
     return http.respond(200, {"released": released})
 
 
+def _replayed_hold(event, ctx, location_id, now, hold_id, *, date_str, start_time, table_ids,
+                   party_size, guest, **_):
+    """The answer of the post that already turned this hold into this guest's
+    booking (the response was lost), else None. Writes no history entry and
+    sends no notice."""
+    if not isinstance(hold_id, str) or not r.valid_reservation_id(hold_id):
+        return None
+    item = _held(event, location_id, hold_id)
+    live = item["status"] == r.RESERVED or (
+        item["status"] == r.PENDING and r.parse_iso(item["pendingExpiresAt"]) > now)
+    contact = "customerEmail" if guest.get("customerEmail") or item.get("customerEmail") else "customerPhone"
+    if not live or item.get("holdOnly") \
+            or (item["date"], item["startTime"], list(item["tableIds"]), int(item["partySize"])) \
+            != (date_str, start_time, table_ids, party_size) \
+            or str(item.get(contact) or "").lower() != str(guest.get(contact) or "").lower():
+        return None
+    setup = None
+    if item["status"] == r.PENDING:
+        setup = guarantee.card_step(item, now)
+        if not setup:  # the card is already saved, or Stripe cannot be asked
+            try:
+                item = guarantee.confirm_if_ready(item, now, "guest")
+            except r.InvalidState:
+                raise stripe.StripeUnavailable("card step unreadable") from None  # 503: try again
+    body = r.guest_view(item, ctx.location, now=now)
+    body["manageToken"] = manage_link.token_for(item)
+    if setup:
+        body["setup"] = setup
+    return http.respond(201, body)
+
+
 def _book_held(event, ctx, location_id, now, hold_id, *, date_str, start_time, table_ids,
                party_size, guest, source, notify):
     """POST .../reservations with holdId: the held tables become the booking."""
@@ -1097,6 +1133,11 @@ def _book_held(event, ctx, location_id, now, hold_id, *, date_str, start_time, t
                                                        ":v": int(item.get("version") or 1)}),
         }}] + extra)
     except r.Conflict:
+        # Two posts at once: the other one may have just made this booking.
+        replay = _replayed_hold(event, ctx, location_id, now, hold_id, date_str=date_str, start_time=start_time,
+                                table_ids=table_ids, party_size=party_size, guest=guest)
+        if replay:
+            return replay
         raise r.InvalidState("hold_expired") from None
     body = r.guest_view(booked, ctx.location, now=now)
     body["manageToken"] = manage_link.token_for(booked)

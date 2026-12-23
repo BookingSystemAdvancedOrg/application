@@ -9,6 +9,7 @@ from pathlib import Path
 
 import boto3
 import pytest
+from botocore.exceptions import ClientError
 from moto import mock_aws
 
 from shared import dynamo as shared_dynamo
@@ -128,6 +129,20 @@ def body(response):
 
 
 # --- insights-rollup ------------------------------------------------------------------
+
+def test_a_failed_location_fails_the_run_after_the_others(rollup, env):
+    real = rollup.roll_location
+
+    def broken(tenant_id, location, *args):
+        if location["locationId"] == LOC_A:
+            raise ClientError({"Error": {"Code": "AccessDeniedException"}}, "Query")
+        return real(tenant_id, location, *args)
+
+    rollup.roll_location = broken
+    with pytest.raises(RuntimeError, match="1 location"):
+        rollup.handler({}, None)
+    assert env.Table(TABLES["INSIGHTS_TABLE_NAME"]).get_item(
+        Key={"PK": f"LOCATION#{LOC_B}", "SK": "JOB#latest"}).get("Item")
 
 def test_first_run_backfills_from_the_location_creation(rollup, env):
     summary = rollup.handler({}, None)

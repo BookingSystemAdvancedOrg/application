@@ -517,7 +517,8 @@ def _accept_dpa(ctx, event):
     body = _body(event)
     if set(body) - {"version"}:
         raise ValueError("only version may be sent")
-    if body.get("version") != dpa.CURRENT_VERSION:
+    version = body.get("version")
+    if not dpa.acceptable(version, _fresh_profile(ctx.tenant_id)):
         return http.respond(
             HTTPStatus.CONFLICT.value,
             {"error": "dpa_version_outdated", "currentVersion": dpa.CURRENT_VERSION},
@@ -525,13 +526,13 @@ def _accept_dpa(ctx, event):
     accepted_at = _now()
     user = _accepting_user(ctx)
     record = {
-        **dpa.record_key(ctx.tenant_id, accepted_at),
+        **dpa.record_key(ctx.tenant_id, version, accepted_at),
         "tenantId": ctx.tenant_id,
-        "version": dpa.CURRENT_VERSION,
+        "version": version,  # the text the owner read
         "acceptedAt": accepted_at,
         "acceptedBy": user,
     }
-    summary = {"version": dpa.CURRENT_VERSION, "acceptedAt": accepted_at, "acceptedBySub": ctx.sub}
+    summary = {"version": version, "acceptedAt": accepted_at, "acceptedBySub": ctx.sub}
     # The resource's client takes plain Python values, like Table calls.
     table(TENANT_TABLE_NAME).meta.client.transact_write_items(
         TransactItems=[
@@ -614,10 +615,12 @@ def _open_invoices(ctx, row):
     customer = _billing_customer(row)
     if not customer:
         return http.respond(HTTPStatus.OK.value, {"billing": _billing_summary(row), "invoices": []})
-    page = _stripe_v1("GET", "/v1/invoices", {"customer": customer, "status": "open", "limit": 20})
+    # An uncollectible invoice (Stripe gave up on the card) is still owed.
+    unpaid = [inv for status in ("open", "uncollectible") for inv in _stripe_v1(
+        "GET", "/v1/invoices", {"customer": customer, "status": status, "limit": 20}).get("data") or []]
     now = datetime.now(timezone.utc).timestamp()
     invoices = []
-    for inv in page.get("data") or []:
+    for inv in unpaid:
         if not isinstance(inv, dict) or (inv.get("metadata") or {}).get("tenantId") not in (None, ctx.tenant_id):
             continue
         due = inv.get("due_date")

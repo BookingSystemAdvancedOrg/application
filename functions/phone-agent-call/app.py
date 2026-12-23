@@ -45,6 +45,7 @@ import json
 import logging
 import os
 import re
+import secrets
 from datetime import timedelta
 from xml.sax.saxutils import escape
 
@@ -139,24 +140,60 @@ def _call_of(data, call_ref=None, at=None):
 
 
 def add_callback_for(call):
-    def add(*, name, phone, topic, preferred=None):
+    def add(*, name, phone, topic, preferred=None, explicit=True):
+        """One open callback per call: a second request corrects or adds to it
+        (the number only when the caller said one, `explicit`). A closed one
+        is left alone and a new one is made. Returns the id, else None."""
         at = pa.now()
-        callback_id = call["callId"] + "-cb"
-        item = {**pa.callback_key(call["tenantId"], callback_id), "tenantId": call["tenantId"],
-                "callbackId": callback_id, "locationId": call["locationId"], "callId": call["callId"],
-                "name": name or None, "phone": phone or None, "phoneHash": pa.phone_hash(call["tenantId"], phone)
-                if phone else None, "topic": topic, "preferredTime": preferred, "status": "open",
-                "createdAt": pa.iso(at), "version": 1}
-        try:
-            pa.table().put_item(Item={k: v for k, v in item.items() if v is not None},
-                                ConditionExpression="attribute_not_exists(PK)")
+        for suffix in ("-cb", "-cb2", "-cb3"):
+            callback_id = call["callId"] + suffix
+            item = {**pa.callback_key(call["tenantId"], callback_id), "tenantId": call["tenantId"],
+                    "callbackId": callback_id, "locationId": call["locationId"], "callId": call["callId"],
+                    "name": name or None, "phone": phone or None,
+                    "phoneHash": pa.phone_hash(call["tenantId"], phone) if phone else None, "topic": topic,
+                    "preferredTime": preferred, "status": "open", "createdAt": pa.iso(at), "version": 1}
+            try:
+                pa.table().put_item(Item={k: v for k, v in item.items() if v is not None},
+                                    ConditionExpression="attribute_not_exists(PK)")
+            except ClientError as exc:
+                if not dynamo.conditional_failed(exc):
+                    raise
+                row = pa.table().get_item(Key=pa.callback_key(call["tenantId"], callback_id),
+                                          ConsistentRead=True).get("Item") or {}
+                if _update_callback(row, item, explicit):
+                    return callback_id
+                if not explicit:   # closed: the new one keeps the number given earlier in this call
+                    phone = row.get("phone") or phone
+                continue
             calls.publish("PhoneCallback.Requested", {"tenantId": call["tenantId"], "locationId": call["locationId"],
                                                       "callbackId": callback_id, "callId": call["callId"]})
-        except ClientError as exc:
-            if not dynamo.conditional_failed(exc):
-                raise
-        return callback_id
+            return callback_id
+        return None
     return add
+
+
+def _update_callback(row, item, explicit):
+    """The call's open callback row with what this request added; False when
+    it is no longer open."""
+    fields = {"name": item["name"], "preferredTime": item["preferredTime"]}
+    if explicit or not row.get("phone"):
+        fields.update({"phone": item["phone"], "phoneHash": item["phoneHash"]})
+    old = row.get("topic") or ""
+    if item["topic"] not in old:
+        fields["topic"] = f"{old}; {item['topic']}"[:200] if old else item["topic"]
+    fields = {k: v for k, v in fields.items() if v}
+    try:
+        pa.table().update_item(
+            Key={"PK": item["PK"], "SK": item["SK"]},
+            UpdateExpression="SET " + ", ".join([f"#{k} = :{k}" for k in fields] + ["#v = #v + :one"]),
+            ConditionExpression="#s = :open",
+            ExpressionAttributeNames={"#s": "status", "#v": "version", **{f"#{k}": k for k in fields}},
+            ExpressionAttributeValues={":open": "open", ":one": 1, **{f":{k}": v for k, v in fields.items()}})
+    except ClientError as exc:
+        if dynamo.conditional_failed(exc):
+            return False
+        raise
+    return True
 
 
 # --- call start and end ------------------------------------------------------------------
@@ -490,14 +527,68 @@ def turn_endpoint(event):
         # The provider sent the same turn again (a retry): the same answer, no tool runs twice.
         actions = list(last.get("actions") or [])
         return _sse(last.get("reply") or "", tool_calls=[a for a in actions if a["name"] in offered])
-    reply, actions = run_call_turn(call, text, at)
-    current = calls.get_call(call["tenantId"], call["callId"])
-    if key and current and current.get("status") in calls.OPEN:
-        calls.remember_turn(current, key, reply, actions, at)
-    return _sse(reply, tool_calls=[a for a in actions if a["name"] in offered])
+    owner = _lease_turn(call)
+    if not owner:   # another turn of this call still runs: no tools, nothing written
+        lang = call.get("language") or "sv"
+        return _sse(copy.text(copy.STILL_CHECKING, lang))
+    try:
+        # What the turn that held the lease stored: its state, and its reply when this is its retry.
+        call = calls.get_call(call["tenantId"], call["callId"]) or call
+        last = pa.plain(call.get("lastTurn") or {})
+        seen = pa.parse_iso(last.get("at"))
+        if key and last.get("key") == key and seen and (at - seen).total_seconds() <= REPEAT_WINDOW_S:
+            actions = list(last.get("actions") or [])
+            return _sse(last.get("reply") or "", tool_calls=[a for a in actions if a["name"] in offered])
+        if call.get("status") in ("ended", "processed"):
+            return _sse("", tool_calls=[{"name": "end_call", "arguments": {"reason": "call_ended"}}]
+                        if "end_call" in offered else [])
+        reply, actions = run_call_turn(call, text, at, offered=offered)
+        current = calls.get_call(call["tenantId"], call["callId"])
+        if key and current and current.get("status") in calls.OPEN:
+            calls.remember_turn(current, key, reply, actions, at)
+        return _sse(reply, tool_calls=[a for a in actions if a["name"] in offered])
+    finally:
+        _release_turn(call, owner)
 
 
 REPEAT_WINDOW_S = 30
+# One turn of a call at a time: the lease outlives the function's 30 s timeout.
+TURN_LEASE_S = 35
+TURN_WAIT_S = 6.0
+TURN_POLL_S = 0.25
+
+
+def _lease_turn(call):
+    """An owner token once no other turn of this call is running (waited for
+    briefly), else None."""
+    owner = secrets.token_hex(8)
+    give_up = time.monotonic() + TURN_WAIT_S
+    while True:
+        now = int(time.time())
+        try:
+            pa.table().update_item(
+                Key={"PK": call["PK"], "SK": call["SK"]},
+                UpdateExpression="SET turnLockedUntil = :until, turnOwner = :me",
+                ConditionExpression="attribute_exists(PK) AND (attribute_not_exists(turnLockedUntil) "
+                                    "OR turnLockedUntil < :now)",
+                ExpressionAttributeValues={":until": now + TURN_LEASE_S, ":me": owner, ":now": now})
+            return owner
+        except ClientError as exc:
+            if not dynamo.conditional_failed(exc):
+                raise
+        if time.monotonic() >= give_up:
+            return None
+        time.sleep(TURN_POLL_S)
+
+
+def _release_turn(call, owner):
+    try:
+        pa.table().update_item(Key={"PK": call["PK"], "SK": call["SK"]},
+                               UpdateExpression="REMOVE turnLockedUntil, turnOwner",
+                               ConditionExpression="turnOwner = :me", ExpressionAttributeValues={":me": owner})
+    except ClientError as exc:
+        if not dynamo.conditional_failed(exc):
+            raise
 
 
 def _turn_key(call, messages, text):
@@ -538,12 +629,45 @@ def _held(call, text, at):
     return None, (joined, count)
 
 
-def run_call_turn(call, text, at, asr_locale=None):
+def _set_transfer(call, at, *, pending, state):
+    """The transfer on the call row: `pending` while the provider still tries
+    it (status transferring; calls.process counts it as answered), else
+    unanswered and the call goes on."""
+    state["transfer"] = {"answered": False}
+    calls.set_status(call, "transferring" if pending else "talking", ["talking", "transferring"],
+                     transfer={"answered": False, "at": pa.iso(at), **({"pending": True} if pending else {})},
+                     toolState=json.dumps(state, default=str))
+
+
+def _transfer_unanswered(call, at, lang, caller_text=None):
+    """The fixed sentence with the callback offer, in the transcript and the
+    model's history (so the caller's yes is understood). `caller_text`: the
+    utterance that showed the transfer had failed."""
+    reply = copy.text(copy.TRANSFER_UNANSWERED, lang)
+    messages = agent.loads(call.get("agentMessages"))
+    if caller_text:
+        calls.append_turn(call, "caller", caller_text, at)
+        messages += [{"role": "user", "content": caller_text}, {"role": "assistant", "content": reply}]
+    else:
+        agent.replace_last_reply(messages, reply)
+    calls.append_turn(call, "agent", reply, at, lang=lang)
+    current = calls.get_call(call["tenantId"], call["callId"]) or call
+    calls.set_status(current, current["status"], [current["status"]], agentMessages=agent.dumps(messages))
+    return reply
+
+
+def run_call_turn(call, text, at, asr_locale=None, offered=None):
     """One caller utterance -> (reply, provider actions). `asr_locale`: the
     recognizer's locale (the Connect line), stored on the caller's turn. An
     utterance that ends unfinished ("för, ehm") gets only a backchannel and
-    is joined with the next one (_held)."""
+    is joined with the next one (_held). `offered`: the provider actions this
+    channel can carry out (None: not told)."""
     lang = call.get("language") or "sv"
+    if call.get("status") == "transferring" and client("voice").deferred_tools:
+        # The caller is still talking to us: the provider's transfer did not go through.
+        _set_transfer(call, at, pending=False, state=json.loads(call.get("toolState") or "{}"))
+        current = calls.get_call(call["tenantId"], call["callId"]) or call
+        return _transfer_unanswered(current, at, lang, caller_text=text), []
     if call.get("status") in ("answered", "disclosed", "talking"):
         backchannel, kept = _held(call, text, at)
         if backchannel:
@@ -571,9 +695,25 @@ def run_call_turn(call, text, at, asr_locale=None):
         send_sms=sms_sender(), asr_locale=asr_locale, held=held)
     if result.error:
         session.metric("ProviderErrors", 1)
+    reply = result.reply
     if (state.get("transfer") or {}).get("answered"):
-        finish(updated, at, "transferred")
-    return result.reply, actions
+        if not client("voice").deferred_tools:
+            finish(updated, at, "transferred")
+        else:
+            # Only asked for so far (transfer_to_number goes out with this reply): no outcome yet.
+            before = json.loads(call.get("toolState") or "{}").get("outcome")
+            state.pop("outcome", None)
+            if before:
+                state["outcome"] = before
+            current = calls.get_call(call["tenantId"], call["callId"]) or updated
+            if offered is None or "transfer_to_number" in offered:
+                _set_transfer(current, at, pending=True, state=state)
+            else:
+                _set_transfer(current, at, pending=False, state=state)
+                current = calls.get_call(call["tenantId"], call["callId"]) or current
+                actions = [a for a in actions if a["name"] != "transfer_to_number"]
+                reply = _transfer_unanswered(current, at, current.get("language") or lang)
+    return reply, actions
 
 
 class LinkNotSent(Exception):
@@ -810,7 +950,8 @@ def lex_turn(event):
         # No flow played the greeting (Lex recognize-text): the caller's "Hej" is answered with the
         # owner's greeting itself, word for word, never another greeting by the model.
         return _lex_answer(event, _greeted(call, text, greeting, at, locale), attributes={**ids, "lang": lang})
-    reply, actions = run_call_turn(call, text, at, asr_locale=locale)
+    # Connect has no transfer system tool.
+    reply, actions = run_call_turn(call, text, at, asr_locale=locale, offered={"end_call", "language_detection"})
     if fresh and reply:
         reply = agent.without_welcome(reply, lang) or copy.text(copy.DEFAULT_EXTRA, lang)   # never a second welcome
     names = {a["name"] for a in actions}

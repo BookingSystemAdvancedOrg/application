@@ -62,7 +62,7 @@ No route was found where staff can read another location's guest data. The one g
 
 ## DPA acceptance
 
-- Text: `docs/dpa-draft.md` (version `2026-10-v1`), shown in admin at `/avtal` (`admin-front-end/src/features/dpa/dpaText.ts`). `CURRENT_VERSION` in `shared/dpa.py` must match.
+- Text: `docs/dpa-draft.md` (version `2026-12-v1`), shown in admin at `/avtal` (`admin-front-end/src/features/dpa/dpaText.ts`). `CURRENT_VERSION` in `shared/dpa.py` must match; `PREVIOUS_VERSION` is accepted too until admin with the new text is live.
 - Accept: `POST /tenant/dpa/accept {version}` (owner only, tenant-account). One transaction writes an append-only row `PK DPA#<tenantId>, SK <version>#<acceptedAt>` with `acceptedBy {sub, email, name}` and sets `dpa {version, acceptedAt, acceptedBySub}` on the tenant PROFILE. `GET /tenant` returns `dpa` status (optional field: old frontends ignore it, the new admin shows nothing on an old backend).
 - Go-live gate: Booqy Console sets `dpaRequired: true` on tenants it creates from now on. For those, every public route (`tenant.for_public`, `shared/tenant.py:303`) answers 404 until any DPA version is accepted. Tenants without the flag (all existing ones) are never gated. A newer DPA version never takes a site offline; it only shows the reminder again.
 - Admin: a banner in the shell (blocking text for new restaurants, a "Senare" reminder for live ones; staff only see the blocking case), a "Kom igång" step, and the `/avtal` page with checkbox and accept button.

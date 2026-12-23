@@ -440,8 +440,12 @@ def in_audience(subscriber, audience, today):
     kind = audience.get("type", "all")
     if kind in ("all", "segment"):  # a segment's members come from guest-crm (marketing-send)
         return True
-    last = subscriber.get("lastVisit")
-    if not isinstance(last, str):
+    day = today.isoformat()
+    # A guest with a visit still ahead has not lapsed (lastVisit: rows from before upcomingVisits).
+    if kind == "lapsed" and any(str(v)[:10] > day for v in _visit_dates(subscriber)):
+        return False
+    last = last_visit(subscriber, day)
+    if last is None:
         return kind == "lapsed"
     try:
         age = (today - datetime.strptime(last[:10], "%Y-%m-%d").date()).days
@@ -449,6 +453,17 @@ def in_audience(subscriber, audience, today):
         return False
     days = int(audience.get("days") or 0)
     return age <= days if kind == "recent" else age > days
+
+
+def _visit_dates(subscriber):
+    booked = [str(v).split("#", 1)[0] for v in subscriber.get("upcomingVisits") or ()]
+    return booked + ([subscriber["lastVisit"]] if isinstance(subscriber.get("lastVisit"), str) else [])
+
+
+def last_visit(subscriber, today):
+    """The latest visit up to `today` (ISO date), or None. A booked date
+    (upcomingVisits, "date#id") counts once it is here."""
+    return max((v for v in _visit_dates(subscriber) if v[:10] <= today), default=None)
 
 
 # --- rendering -----------------------------------------------------------------------
@@ -681,18 +696,23 @@ def bump_stats(table, tenant_id, day, location_id, channel, campaign, **counts):
 
 
 def upsert_subscriber(table, *, tenant_id, restaurant, email, name, source, ref_id="", location_id=None,
-                      visit=None, opted_in=True):
+                      visit=None, opted_in=True, expected=False):
     """A guest who gave consent (ticked "offers" when booking, ordering or
     asking for catering, or signed up for the welcome offer) is subscribed,
     again if they had unsubscribed: a new ticked box is a new consent.
     Bounced and complained addresses stay suppressed. Without consent only
     an existing subscriber's last visit is updated; no row is ever created.
-    Returns the subscriber id."""
+    A future date (or today's, when the guest is only `expected`) is not a
+    visit yet: it is kept in upcomingVisits, where forget_visit can take it
+    back. Returns the subscriber id."""
     from botocore.exceptions import ClientError
     email = email.strip().lower()
     sid = subscriber_id(tenant_id, email)
     key = sub_key(tenant_id, sid)
     now = now_iso()
+    today, booked = now[:10], None
+    if visit and (visit > today or (expected and visit == today)):
+        booked, visit = f"{visit}#{ref_id}", None
     if opted_in:
         sets = ("SET email = :e, #n = :n, #st = :s, consentAt = :now, consentSource = :src, consentRef = :ref, "
                 "restaurantName = :r, updatedAt = :now, createdAt = if_not_exists(createdAt, :now) "
@@ -726,7 +746,34 @@ def upsert_subscriber(table, *, tenant_id, restaurant, email, name, source, ref_
         except ClientError as exc:
             if not dynamo.conditional_failed(exc):
                 raise
+    if booked:
+        expr, values = "ADD upcomingVisits :v", {":v": {booked}}
+        if location_id:
+            expr += ", locations :loc"
+            values[":loc"] = {location_id}
+        try:
+            table.update_item(Key=key, UpdateExpression=expr, ConditionExpression="attribute_exists(PK)",
+                              ExpressionAttributeValues=values)
+        except ClientError as exc:
+            if not dynamo.conditional_failed(exc):
+                raise
     return sid
+
+
+def forget_visit(table, tenant_id, email, ref_id):
+    """Takes back every date held for a booking that was cancelled, missed or moved."""
+    from botocore.exceptions import ClientError
+    key = sub_key(tenant_id, subscriber_id(tenant_id, email.strip().lower()))
+    row = table.get_item(Key=key, ConsistentRead=True).get("Item") or {}
+    held = {v for v in row.get("upcomingVisits") or () if str(v).partition("#")[2] == ref_id}
+    if not held:
+        return
+    try:
+        table.update_item(Key=key, UpdateExpression="DELETE upcomingVisits :v",
+                          ConditionExpression="attribute_exists(PK)", ExpressionAttributeValues={":v": held})
+    except ClientError as exc:
+        if not dynamo.conditional_failed(exc):
+            raise
 
 
 def first_time(table, tenant_id, kind, ref_id, days=3):

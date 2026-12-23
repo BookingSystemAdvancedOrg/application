@@ -183,11 +183,33 @@ def _context(item):
     return tenant_row or {}, location or {}
 
 
+def _no_longer_wanted(item, invoice_id=None):
+    """The request left SIGNED without this invoice (cancelled): it must not
+    stay payable. Still SIGNED with a newer version is not that: the later
+    stream record finishes with the same invoice."""
+    return item["status"] != c.SIGNED and (not invoice_id or item.get("stripeInvoiceId") != invoice_id)
+
+
+def _void(account, invoice_id, request_id):
+    """A failed void raises, so the stream record is retried."""
+    cs.void_invoice(account, invoice_id)
+    logger.warning(json.dumps({"invoice": "voided_superseded", "requestId": request_id, "invoiceId": invoice_id}))
+
+
 def _invoice_company(item):
+    item = c.load(item["locationId"], item["requestId"])  # the stream image can be old (retries)
+    if item.get("stripeInvoiceId"):
+        return item["stripeInvoiceId"]
     tenant_row, location = _context(item)
     account = o.stripe_account(tenant_row, location)
     if not account:
         raise RuntimeError("no Stripe account can take charges for this restaurant")
+    if _no_longer_wanted(item):
+        # Never create one now, but an earlier attempt may have died between
+        # Stripe and the database write.
+        for invoice_id in cs.open_invoices(account, item):
+            _void(account, invoice_id, item["requestId"])
+        return "none"
     settings = c.settings_of(location)
     offer = c.load_offer(item["requestId"], item["signedOfferVersion"])
     invoice = cs.invoice(item, offer, account, settings, location)
@@ -206,6 +228,9 @@ def _invoice_company(item):
         ])
     except c.InvalidState:
         logger.info(json.dumps({"invoice": "superseded", "requestId": item["requestId"]}))
+        fresh = c.load(item["locationId"], item["requestId"])
+        if _no_longer_wanted(fresh, invoice["id"]):
+            _void(account, invoice["id"], item["requestId"])
     return invoice["id"]
 
 
@@ -232,9 +257,11 @@ def _expire(payload):
         sets.append("staleSigningOrder = :so")  # the signing webhook cancels it (it has the secret)
         values[":so"] = order
     _, location = _context(item)
+    # A signed contract keeps its signing record (signers, locked evidence, PDF).
+    removes = [] if item["status"] == c.SIGNED else ["signing"]
     try:
         c.transact([
-            c.head_update(item, to_status=c.EXPIRED, sets=sets, values=values, removes=["signing"]),
+            c.head_update(item, to_status=c.EXPIRED, sets=sets, values=values, removes=removes),
             c.capacity_change(item["locationId"], c.settings_of(location), item["deliveryDate"],
                               -int(item.get("capacityHeld") or 0)),
             c.audit_put(item["requestId"], "expired", "system", now, kind=kind),

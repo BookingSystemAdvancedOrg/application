@@ -151,6 +151,12 @@ def _claim(table, campaign, sid):
         raise
 
 
+# SES refuses every email, not this address: keep the campaign and retry it.
+_ACCOUNT_ERRORS = ("AccountSendingPausedException", "ConfigurationSetSendingPausedException",
+                   "ConfigurationSetDoesNotExist", "ConfigurationSetDoesNotExistException",
+                   "MailFromDomainNotVerifiedException", "AccessDenied", "AccessDeniedException")
+
+
 class NotSent(Exception):
     """Nothing reached SES: the recipient and the month's usage are released."""
 
@@ -215,6 +221,9 @@ def _deliver(table, campaign, subscriber):
     except ClientError as exc:
         code = exc.response.get("Error", {}).get("Code")
         if code in ("Throttling", "ThrottlingException", "ServiceUnavailable", "TooManyRequestsException"):
+            raise NotSent(code) from exc
+        if code in _ACCOUNT_ERRORS:
+            logger.error(json.dumps({"marketing": "send_blocked", "code": code, "campaignId": campaign_id}))
             raise NotSent(code) from exc
         logger.warning(json.dumps({"marketing": "send_failed", "code": code, "campaignId": campaign_id}))
         table.update_item(Key={"PK": m.recipients_pk(tenant_id, campaign_id), "SK": f"TO#{sid}"},
@@ -387,7 +396,7 @@ def handler(event, context):
     deadline = time.monotonic() + max(10.0, remaining - 60)
     due = table.query(KeyConditionExpression=Key("PK").eq("SCHEDULE") & Key("SK").lte(now.isoformat() + "~"),
                       Limit=20).get("Items") or []
-    handled = 0
+    handled = failures = 0
     for entry in due:
         if time.monotonic() > deadline:
             break
@@ -402,6 +411,7 @@ def handler(event, context):
             sendable = _tenant_can_send(tenant_id)
         except (BotoCoreError, ClientError):
             logger.exception("tenant read failed; next run retries")
+            failures += 1
             table.update_item(Key={"PK": m.cmp_pk(tenant_id), "SK": f"CMP#{campaign_id}"},
                               UpdateExpression="REMOVE leaseUntil")
             continue
@@ -423,6 +433,7 @@ def handler(event, context):
             continue
         except (BotoCoreError, ClientError, feature_hooks.HookFailed):
             logger.exception("marketing campaign run failed; next run resumes")
+            failures += 1
             table.update_item(Key={"PK": m.cmp_pk(tenant_id), "SK": f"CMP#{campaign_id}"},
                               UpdateExpression="REMOVE leaseUntil")
             continue
@@ -445,4 +456,6 @@ def handler(event, context):
         handled += 1
         logger.info(json.dumps({"marketing": "campaign_run", "tenantId": tenant_id, "campaignId": campaign_id,
                                 "outcome": outcome}))
+    if failures:  # one line per failed run, counted by the metric filter alarm
+        logger.error(json.dumps({"marker": "MARKETING_SEND_RUN_FAILED", "failed": failures}))
     return {"campaigns": handled}

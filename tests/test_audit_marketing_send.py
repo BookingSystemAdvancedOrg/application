@@ -77,6 +77,23 @@ def test_inactive_tenant_or_plan_without_marketing_is_not_sent(env, path, value)
     assert sender.handler({"source": "schedule"}, CTX) == {"campaigns": 0}
 
 
+def test_a_paused_campaign_says_why_and_can_be_cancelled(env):
+    fn, sender = load("marketing"), load("marketing-send")
+    make_subscribers(env, 1)
+    _, cmp = draft(env, fn)
+    path = f"/marketing/campaigns/{cmp['campaignId']}"
+    admin(fn, "POST", f"{path}/send", {})
+    set_tenant("status", "suspended")
+    sender.handler({"source": "schedule"}, CTX)
+    set_tenant("status", "active")
+    assert body_of(admin(fn, "GET", path))["pausedReason"] == "tenant_inactive"
+    listed = body_of(admin(fn, "GET", "/marketing/campaigns"))["campaigns"]
+    assert [(c["status"], c["pausedReason"]) for c in listed] == [("paused", "tenant_inactive")]
+    assert admin(fn, "POST", f"{path}/cancel", {})["statusCode"] == 200
+    assert stored(env, cmp["campaignId"])["status"] == "cancelled"
+    assert admin(fn, "POST", f"{path}/cancel", {})["statusCode"] == 409
+
+
 def test_active_tenant_with_marketing_still_sends(env):
     fn, sender = load("marketing"), load("marketing-send")
     make_subscribers(env, 2)

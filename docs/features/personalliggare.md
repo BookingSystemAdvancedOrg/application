@@ -39,7 +39,8 @@ beside this repo). The admin page title is "Personalliggare (under granskning)".
 - **Server time.** `recordedAt` is always the server clock; check-in/out take no
   time from the client. A late or offline registration is a correction
   without `correctsSeq` (it moves the presence pointer like the registration it
-  stands in for); a wrong time is a correction with `correctsSeq`. Reason 5-300
+  stands in for, but one older than the shift that is open now only adds to
+  the ledger); a wrong time is a correction with `correctsSeq`. Reason 5-300
   characters; `eventTime` not in the future and not before 1 January of the
   second calendar year back.
 - **Corrected view.** H1 and H5 show each check-in/out with its latest

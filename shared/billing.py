@@ -309,6 +309,13 @@ def _upsert_invoice(row):
     return True
 
 
+def ledger_status(tenant_id, invoice):
+    """The invoice's status in the ledger (None without a row)."""
+    row = invoice_row(tenant_id, invoice, 0)
+    item = _finance_table().get_item(Key={"PK": row["PK"], "SK": row["SK"]}, ConsistentRead=True).get("Item")
+    return (item or {}).get("status")
+
+
 def _book(row_key, flag, tenant_id, day, field, amount):
     """One ADD on the day row, fenced by a flag on the ledger row: the same
     revenue is never booked twice."""

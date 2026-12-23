@@ -990,6 +990,54 @@ def test_guest_list_and_offline_check_ins(env):
     assert call(env, "GET", OCC + "/guest-list", params={**p, "locationId": LOC_A2}, claims=STAFF_A)[0] == 404
 
 
+def _colliding(env, monkeypatch, ticket_id, times):
+    """The check-in write of this ticket is cancelled `times` times by another scan."""
+    from botocore.exceptions import ClientError
+    real, left = env.api._txn, [times]
+
+    def txn(items):
+        if left[0] and items[0]["Update"]["Key"] == et.ser(et.ticket_key(TENANT_A, ticket_id)):
+            left[0] -= 1
+            raise ClientError({"Error": {"Code": "TransactionCanceledException"},
+                               "CancellationReasons": [{"Code": "None"}, {"Code": "TransactionConflict"}]},
+                              "TransactWriteItems")
+        return real(items)
+    monkeypatch.setattr(env.api, "_txn", txn)
+    monkeypatch.setattr(env.api.time, "sleep", lambda s: None)
+
+
+def _scans(env):
+    p = {"locationId": LOC_A, "eventId": E1, "occurrenceId": OCC1}
+    glist = call(env, "GET", OCC + "/guest-list", params=p, claims=STAFF_A)[1]
+    ids = [t["ticketId"] for t in glist["tickets"]]
+    batch = [{"ticketId": t, "sig": qr.sig(glist["scanKey"], t), "at": "2026-12-04T17:55:00.123Z", "clientId": f"c{i}"}
+             for i, t in enumerate(ids)]
+    return ids, lambda: call(env, "POST", OCC + "/check-ins", params=p, body={"checkIns": batch}, claims=STAFF_A)
+
+
+def test_a_check_in_that_collides_once_is_tried_again(env, monkeypatch):
+    sold(env)
+    env.clock.value = datetime(2026, 12, 4, 18, 10, tzinfo=timezone.utc)
+    ids, send = _scans(env)
+    _colliding(env, monkeypatch, ids[0], 1)
+    status, out = send()
+    assert status == 200 and [r["status"] for r in out["results"]] == ["ok", "ok"]
+    assert occ_row(env)["checkedIn"] == 2
+
+
+def test_a_check_in_that_keeps_colliding_fails_the_batch_and_never_says_void(env, monkeypatch):
+    sold(env)
+    env.clock.value = datetime(2026, 12, 4, 18, 10, tzinfo=timezone.utc)
+    ids, send = _scans(env)
+    _colliding(env, monkeypatch, ids[0], env.api.CHECK_IN_ATTEMPTS)
+    status, out = send()
+    assert (status, out["code"]) == (503, "check_in_busy")  # the door app keeps the whole batch queued
+    assert occ_row(env)["checkedIn"] == 1                   # the other guest's entry is saved
+    status, out = send()                                    # sent again: no "already in" for our own scan
+    assert status == 200 and [r["status"] for r in out["results"]] == ["ok", "ok"]
+    assert occ_row(env)["checkedIn"] == 2
+
+
 def test_scan_key_is_tenant_and_occurrence_bound(env):
     assert qr.scan_key(TENANT_A, OCC1) != qr.scan_key(TENANT_B, OCC1)
     assert qr.scan_key(TENANT_A, OCC1) != qr.scan_key(TENANT_A, f"{E1}-20261211T1800Z")

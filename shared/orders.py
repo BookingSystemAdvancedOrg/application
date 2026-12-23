@@ -45,10 +45,11 @@ location) when the kitchen is full.
 import base64
 import hashlib
 import hmac
+import json
 import os
 import re
 import uuid
-from datetime import date, datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal, ROUND_HALF_UP
 from zoneinfo import ZoneInfo
 
@@ -66,7 +67,9 @@ MAX_QUANTITY = 20
 MAX_LINES = 30
 MAX_ORDER_ORE = 5_000_000  # 50 000 kr - a typo guard, not a business rule
 CHECKOUT_MINUTES = 30
-PENDING_TTL_MINUTES = 2 * CHECKOUT_MINUTES
+# Past Stripe's webhook retries (3 days): a payment or an expiry reported late still finds its order,
+# so it is recorded and a reserved gift card part is given back.
+PENDING_TTL_MINUTES = 4 * 24 * 60
 MAX_PAUSE_MINUTES = 240
 
 PICKUP = "pickup"
@@ -174,12 +177,22 @@ def location_pk(location_id):
     return f"LOCATION#{location_id}"
 
 
+def request_order_id(tenant_id, location_id, request_id):
+    """The order id of a client's requestId: the same request always names the same order."""
+    return hashlib.sha256(f"order|{tenant_id}|{location_id}|{request_id}".encode("utf-8")).hexdigest()[:32]
+
+
 def order_key(location_id, date_str, order_id):
     return {"PK": location_pk(location_id), "SK": f"ORDER#{date_str}#{order_id}"}
 
 
 def pointer_key(location_id, order_id):
     return {"PK": location_pk(location_id), "SK": f"OID#{order_id}"}
+
+
+def request_key(location_id, order_id):
+    """The lease of the POST that is placing this order right now (requestId)."""
+    return {"PK": location_pk(location_id), "SK": f"REQ#{order_id}"}
 
 
 def counter_key(location_id, date_str):
@@ -272,6 +285,12 @@ def _timezone(location):
 
 def local_now(location, now):
     return now.astimezone(_timezone(location))
+
+
+def awaiting_payment(item, now):
+    """Unpaid with a checkout that can still be paid (the record itself is kept longer, PENDING_TTL_MINUTES)."""
+    return item.get("status") == PENDING_PAYMENT and \
+        str(item.get("createdAt") or "") >= iso(now - timedelta(minutes=2 * CHECKOUT_MINUTES))
 
 
 def paused_until(location, now):
@@ -553,6 +572,12 @@ def status_token(item):
     return _sign("order-status", "v1", item["tenantId"], item["locationId"], item["orderId"])
 
 
+def request_hash(content):
+    """Keyed hash of what a guest asked for: tells a repeated POST from a changed one. Keyed, so it
+    says nothing about the guest once the order is anonymised."""
+    return _sign("order-request", "v1", json.dumps(content, sort_keys=True, default=str))
+
+
 def token_matches(item, token):
     if not isinstance(token, str) or not token or len(token) > 256 or not item.get("tenantId"):
         return False
@@ -651,6 +676,8 @@ def guest_view(item, location=None):
         # A refund came back to the restaurant (refund.failed): the site then
         # says the restaurant pays back another way, never a method promise.
         "refundIssue": True if item.get("refundFailed") else None,
+        # Paid after the order's day: never cooked, the restaurant refunds it.
+        "paidLate": True if item.get("paidLate") else None,
     }
     if location:
         view["location"] = {k: location.get(k) for k in ("name", "address", "phoneNumber")}

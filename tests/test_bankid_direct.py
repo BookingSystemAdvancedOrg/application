@@ -305,7 +305,7 @@ def test_visible_text_is_simple_markdown_with_the_hash_and_the_role():
     assert paragraphs[:2] == ["# Cateringoffert via Booqy", "Från: Roma Södermalm"]
     assert "Gäster: 40" in paragraphs and "Totalt: 5 000 kr inkl. moms" in paragraphs
     assert paragraphs[-3:] == ["## Signering", f"Dokument-ID (SHA-256): {'ab' * 16}",
-                               "Jag godkänner offerten och villkoren och signerar via Booqy."]
+                               "Jag godkänner offerten med villkoren och signerar via Booqy."]
     assert signing._visible_text(ORDER, "restaurant").endswith("Restaurangen godkänner offerten och signerar via Booqy.")
     assert all(line.strip() == line for line in text.splitlines())
 
@@ -314,7 +314,7 @@ def test_visible_text_is_capped_on_a_paragraph_and_keeps_the_role():
     long = {**ORDER, "summary": "# Cateringoffert\n\n" + "\n\n".join(f"Rad {i}: " + "x" * 60 for i in range(60))}
     text = signing._visible_text(long, "customer")
     assert len(text) <= signing.VISIBLE_MAX
-    assert text.endswith("Jag godkänner offerten och villkoren och signerar via Booqy.") and "\n\nRad " in text
+    assert text.endswith("Jag godkänner offerten med villkoren och signerar via Booqy.") and "\n\nRad " in text
     assert "xxxxx\n\n## Signering" in text  # cut between paragraphs, never inside one
 
 

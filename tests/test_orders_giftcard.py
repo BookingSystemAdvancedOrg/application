@@ -126,6 +126,21 @@ def test_stripe_rejection_after_the_reserve_gives_it_back(env, monkeypatch):
     assert [c["op"] for c in calls] == ["reserve", "reverse"]
 
 
+def test_a_debit_whose_answer_was_lost_is_given_back(env, monkeypatch):
+    giftcards_on(env)
+
+    def lost(request):
+        if request["op"] == "reserve":
+            raise TimeoutError  # debited, but payment-intent never hears it
+        return {"ok": True, "reversedOre": 10000}
+
+    calls = install_hook(monkeypatch, "gift-cards", "checkout.giftcard", lost)
+    response = post_order(env, giftCardCode="ABCD")
+    assert response["statusCode"] == 503 and body_of(response) == {"error": "gift_card_unavailable"}
+    assert [c["op"] for c in calls] == ["reserve", "reverse"] and calls[0]["orderId"] == calls[1]["orderId"]
+    assert env["stripe"].calls == []
+
+
 def test_feature_failure_or_not_deployed_is_503(env, monkeypatch):
     giftcards_on(env)
     install_hook(monkeypatch, "gift-cards", "checkout.giftcard", lambda r: 1 / 0)

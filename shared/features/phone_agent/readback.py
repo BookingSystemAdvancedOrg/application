@@ -362,19 +362,26 @@ def dates(text, lang=None, near=None, today=None):
         except ValueError:
             out.append(date.min)
     if today is not None:
-        low = " " + " ".join(str(text or "").lower().split()) + " "
-        for code in dict.fromkeys(x for x in (lang, "en", "zh") if x in _RELATIVE):
-            words = _RELATIVE[code]
-            hits, spare = [], low
-            for word in sorted(words, key=len, reverse=True):
-                unspaced = not re.search(r"[a-zåäöæøüß]", word)
-                pattern = re.escape(word) if unspaced else rf"(?<![\w']){re.escape(word)}(?!\w)"
-                if code in ("de", "nl") and word == "morgen":
-                    pattern = r"(?<![\w'])(?<!am )(?<!den )(?<!'s )morgen(?!\w)"
-                if re.search(pattern, spare):
-                    hits.append(words[word])
-                    spare = re.sub(pattern, " ", spare)
-            out.extend(today + timedelta(days=n) for n in hits)
+        out.extend(relative_dates(text, lang, today))
+    return out
+
+
+def relative_dates(text, lang, today):
+    """The dates the text names relative to `today` ("today", "i morgon")."""
+    out = []
+    low = " " + " ".join(str(text or "").lower().split()) + " "
+    for code in dict.fromkeys(x for x in (lang, "en", "zh") if x in _RELATIVE):
+        words = _RELATIVE[code]
+        hits, spare = [], low
+        for word in sorted(words, key=len, reverse=True):
+            unspaced = not re.search(r"[a-zåäöæøüß]", word)
+            pattern = re.escape(word) if unspaced else rf"(?<![\w']){re.escape(word)}(?!\w)"
+            if code in ("de", "nl") and word == "morgen":
+                pattern = r"(?<![\w'])(?<!am )(?<!den )(?<!'s )morgen(?!\w)"
+            if re.search(pattern, spare):
+                hits.append(words[word])
+                spare = re.sub(pattern, " ", spare)
+        out.extend(today + timedelta(days=n) for n in hits)
     return out
 
 

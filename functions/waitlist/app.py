@@ -49,7 +49,7 @@ import boto3
 from botocore.exceptions import BotoCoreError, ClientError
 
 from shared import availability, booking_rules, dynamo, events, guarantee, http, manage_link, request_guard, site, tenant
-from shared import bot_check, console_invoke, table_names
+from shared import bot_check, console_invoke, link_sms, table_names
 from shared import reservations as r
 from shared.features import waitlist as wl
 from shared import super_access
@@ -106,8 +106,10 @@ def _text(kind, entry, location, link):
 
 def _notify(ctx_tenant, entry, location, kind):
     """Records notice{kind, at} on the entry first (conditional on the version
-    written by the caller), then invokes notification once; a failed invoke
-    leaves no sentAt so staff see "Sms ej skickat"."""
+    written by the caller), then invokes notification once and waits for its
+    answer. sentAt only when it says "sent"; anything else (invoke error, SMS
+    allowance used up with no e-mail) leaves staff "Sms ej skickat".
+    notice.unconfirmed: no answer came back, so the SMS may have gone out."""
     if not entry.get("phone"):
         return entry
     at = wl.now()
@@ -123,21 +125,19 @@ def _notify(ctx_tenant, entry, location, kind):
         raise
     link = _site_link(entry["tenantId"], ctx_tenant, wl.token_for(entry["locationId"], entry["date"],
                                                                   entry["entryId"]))
-    notice = {"version": 1, "kind": f"waitlist.{kind}", "tenantId": entry["tenantId"],
-              "locationId": entry["locationId"], "channel": "sms", "to": entry["phone"],
-              "text": _text(kind, updated, location, link), "replyTo": "location"}
-    if entry.get("email"):
-        notice["fallbackEmail"] = entry["email"]  # SMS allowance used up: the same text by e-mail
-    try:
-        _client("lambda").invoke(FunctionName=os.environ["NOTIFICATION_FUNCTION_NAME"], InvocationType="Event",
-                                 Payload=json.dumps({"notice": notice}).encode("utf-8"))
-    except (BotoCoreError, ClientError, KeyError) as exc:
-        logger.warning(json.dumps({"notice": kind, "invoke": "failed", "type": type(exc).__name__}))
+    result, _reason, maybe_sent = link_sms.send(
+        entry["tenantId"], entry["locationId"], entry["phone"], _text(kind, updated, location, link),
+        reservation_id=entry["entryId"], email=entry.get("email"), kind=f"waitlist.{kind}", reply_to="location")
+    if result == "sent":
+        field, value = "sentAt", wl.iso(wl.now())
+    elif maybe_sent:
+        field, value = "unconfirmed", True
+    else:
         return updated
     return wl.table().update_item(
         Key=wl.entry_key(entry["locationId"], entry["date"], entry["entryId"]),
-        UpdateExpression="SET notice.sentAt = :at", ConditionExpression="attribute_exists(notice)",
-        ExpressionAttributeValues={":at": wl.iso(wl.now())}, ReturnValues="ALL_NEW")["Attributes"]
+        UpdateExpression=f"SET notice.{field} = :v", ConditionExpression="attribute_exists(notice)",
+        ExpressionAttributeValues={":v": value}, ReturnValues="ALL_NEW")["Attributes"]
 
 
 # --- expiry timer ------------------------------------------------------------------------------
@@ -170,9 +170,12 @@ def _drop_schedule(entry_id):
 
 # --- availability --------------------------------------------------------------------------------
 
-def _day_free(ctx, location_id, day, now):
+def _day_free(ctx, location_id, day, now, drop_in=False):
     availability.set_tenant(ctx.tenant_id)
-    context = availability.day_context(location_id, day, now, include_started=True)
+    if drop_in:  # one slot starting now, like a staff walk-in
+        context = availability.walk_in_context(location_id, day, now)
+    else:
+        context = availability.day_context(location_id, day, now, include_started=True)
     if context is None:
         raise tenant.TenantError(404, "not found")
     occupancies = availability.query_occupancies(location_id, day) if context["slots"] else []
@@ -208,11 +211,16 @@ def suggestions(ctx, location_id, day, entries, now):
     return out
 
 
-def _checked(ctx, location_id, day, start_time, table_ids, party, now):
+def _checked(ctx, location_id, day, start_time, table_ids, party, now, drop_in=False):
     """Lock versions first (a write in between fails the transaction), then
-    the live check, exactly like a staff walk-in in create-pending-reservation."""
+    the live check. ``drop_in`` (a party seated now) uses the walk-in slot of
+    create-pending-reservation instead of ``start_time``."""
     versions = r.read_lock_versions(location_id, day, table_ids)
-    context, free = _day_free(ctx, location_id, day, now)
+    context, free = _day_free(ctx, location_id, day, now, drop_in)
+    if drop_in:
+        if not context["slots"]:
+            raise wl.WaitlistError(409, "table_taken", "tableIds")
+        start_time = context["slots"][0]["startTime"]
     try:
         slot, seats = r.check_tables(context, free, start_time, table_ids, party, None)
     except r.Conflict:
@@ -242,7 +250,8 @@ def _reservation(ctx, entry, context, slot, seats, table_ids, now, *, day, statu
         item.update({"holdOnly": True, "fromHold": True, "pendingExpiresAt": r.iso(hold_expires),
                      "ttl": int(hold_expires.timestamp()) + 2 * 86400})
     else:
-        item.update({"arrivedAt": r.iso(now), "ttl": r.retention_ttl(slot["endUtc"])})
+        # Seated on the spot: staff may end it like a walk-in, whatever source says.
+        item.update({"dropIn": True, "arrivedAt": r.iso(now), "ttl": r.retention_ttl(slot["endUtc"])})
     pointer = {**r.pointer_key(entry["locationId"], rid), "reservationId": rid, "date": day,
                "tenantId": ctx.tenant_id, "ttl": r.retention_ttl(slot["endUtc"])}
     puts = [{"Put": {"TableName": r.reservation_table(), "Item": r.serialize(item),
@@ -497,7 +506,7 @@ def offer(event, ctx):
         # Retry after success: one hold. The guest's SMS is sent now if the
         # first try never got that far (or the invoke failed).
         notice = entry.get("notice") or {}
-        if notice.get("kind") != "offered" or not notice.get("sentAt"):
+        if notice.get("kind") != "offered" or not (notice.get("sentAt") or notice.get("unconfirmed")):
             entry = _notify(ctx.tenant, entry, ctx.location, "offered")
         return http.respond(200, wl.staff_view(entry))
     if wl.offer_expired(entry, now):
@@ -552,12 +561,8 @@ def seat(event, ctx):
         raise wl.WaitlistError(409, "invalid_state")
     table_ids = r.validate_table_ids(body.get("tableIds"))
     day = _slot_day(ctx, entry)
-    context, _ = _day_free(ctx, ctx.location_id, day, now)
-    slot = _current_slot(context, now)
-    if not slot:
-        raise wl.WaitlistError(409, "table_taken", "tableIds")
-    versions, context, slot, seats = _checked(ctx, ctx.location_id, day, slot["startTime"], table_ids,
-                                              int(entry["partySize"]), now)
+    versions, context, slot, seats = _checked(ctx, ctx.location_id, day, None, table_ids,
+                                              int(entry["partySize"]), now, drop_in=True)
     booked, puts = _reservation(ctx, entry, context, slot, seats, table_ids, now, day=day, status=r.ARRIVED,
                                 by=ctx.sub)
     _transact(r.lock_updates(ctx.location_id, day, versions)

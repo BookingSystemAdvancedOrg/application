@@ -774,11 +774,6 @@ def _insert_location_within_plan(ctx, item):
         tenant.invalidate(ctx.tenant_id)
 
 
-def _token(*parts):
-    """A deterministic idempotency token within DynamoDB's 36 characters."""
-    return str(uuid.uuid5(uuid.NAMESPACE_URL, "location:" + ":".join(map(str, parts))))
-
-
 def _delete_location_and_count(ctx, expected):
     """Removes the location row (only if unchanged since it was read) and
     gives the slot back to the tenant's plan in the same transaction."""
@@ -799,12 +794,21 @@ def _delete_location_and_count(ctx, expected):
         "ConditionExpression": "locationCount > :zero",
         "ExpressionAttributeValues": {":one": {"N": "1"}, ":zero": {"N": "0"}},
     }}
-    version = expected.get("updatedAt") or expected.get("createdAt")
+    # Orders, catering and bookings stay under the id: tenant-purge,
+    # data-retention and guest-privacy find them through this marker (no
+    # locationId attribute, or byLocationId would resolve the location again).
+    marker = {"Put": {
+        "TableName": LOCATION_TABLE_NAME,
+        "Item": _ddb({"PK": expected["PK"], "SK": f"DELETEDLOCATION#{expected['locationId']}",
+                      "deletedAt": _utc_now()}),
+    }}
+    # A new token per request: the marker's time differs, and DynamoDB refuses a
+    # known token with other content. The row's condition stops a second delete.
     try:
         try:
             _transact(
-                [delete, decrement],
-                token=_token("delete", ctx.tenant_id, expected["locationId"], version),
+                [delete, decrement, marker],
+                token=str(uuid.uuid4()),
             )
         except ClientError as exc:
             codes = _cancellation_codes(exc)
@@ -814,8 +818,8 @@ def _delete_location_and_count(ctx, expected):
                 raise _LocationServiceFailure from None
             # The count is already 0 (drifted) - still delete the location.
             _transact(
-                [delete],
-                token=_token("delete-uncounted", ctx.tenant_id, expected["locationId"], version),
+                [delete, marker],
+                token=str(uuid.uuid4()),
             )
     except ClientError as exc:
         if _cancellation_codes(exc)[:1] == ["ConditionalCheckFailed"]:

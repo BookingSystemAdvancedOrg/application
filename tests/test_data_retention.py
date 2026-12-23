@@ -149,7 +149,14 @@ def test_dry_run_writes_nothing_and_counts(env, monkeypatch, caplog):
     with caplog.at_level(logging.INFO):
         summary = env["app"].handler({}, Context())
     after = {name: table.scan()["Items"] for name, table in env["t"].items()}
-    assert before == after
+    # The one write of a dry run: the charged booking's expiry is extended, so TTL cannot take the receipt.
+    fee_new = next(i for i in after["reservation"] if i.get("reservationId") == "fee-new" and "status" in i)
+    assert int(fee_new["ttl"]) > int(NOW.timestamp()) + 6 * 365 * 86400
+    pointer = next(i for i in after["reservation"] if i["SK"] == "RID#fee-new")
+    assert pointer.pop("ttl") == fee_new["ttl"]
+    fee_new["ttl"] = 1
+    by_key = lambda rows: sorted(rows, key=lambda i: (i["PK"], i["SK"]))  # noqa: E731
+    assert {n: by_key(v) for n, v in before.items()} == {n: by_key(v) for n, v in after.items()}
     assert summary["dryRun"] is True
     assert summary["counts"] == {
         "bookingsAnonymised": 1, "bookingsDeleted": 1, "bookingsProtected": 1,

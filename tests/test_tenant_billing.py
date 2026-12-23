@@ -21,7 +21,7 @@ def stripe_calls(app, monkeypatch):  # noqa: F811
         if path == "/v1/checkout/sessions":
             return {"id": "cs_1", "url": "https://checkout.stripe.com/c/cs_1"}
         if path == "/v1/invoices":
-            return {"data": answers["invoices"]}
+            return {"data": answers["invoices"] if params["status"] == "open" else answers.get(params["status"], [])}
         raise AssertionError(path)
 
     monkeypatch.setattr(module.stripe_client, "request", fake)
@@ -91,6 +91,27 @@ def test_open_invoices_with_their_payment_links(app, stripe_calls):  # noqa: F81
                             "metadata": {"tenantId": TENANT_A}}]
     (inv,) = body_of(module.handler(make_event("GET", "/tenant/billing"), None))["invoices"]
     assert inv["dueDate"] == "2023-11-14" and inv["overdue"] is True and inv["collection"] == "card"
+
+
+def test_an_uncollectible_invoice_is_still_listed_and_past_due(app, stripe_calls):  # noqa: F811
+    """Stripe gave up on the card: the webhook cleared pastDueSince, but the
+    invoice is still owed and still reminded about."""
+    module, tenants = app
+    calls, answers = stripe_calls
+    _billing(tenants, customerId="cus_A", defaultPaymentMethod="pm_1")
+    card = {"collection_method": "charge_automatically", "due_date": None, "metadata": {"tenantId": TENANT_A}}
+    answers["invoices"] = [{**card, "id": "in_5", "number": "F-0005", "amount_remaining": 45000,
+                            "collection_method": "send_invoice", "due_date": 4_000_000_000}]
+    answers["uncollectible"] = [
+        {**card, "id": "in_4", "number": "F-0004", "amount_remaining": 123750,
+         "hosted_invoice_url": "https://invoice.stripe.com/i/4",
+         "status_transitions": {"finalized_at": 1_700_000_000, "marked_uncollectible_at": 1_701_000_000}},
+        {**card, "id": "in_6", "number": "F-0006", "amount_remaining": 100, "metadata": {"tenantId": "someone-else"}}]
+    body = body_of(module.handler(make_event("GET", "/tenant/billing"), None))
+    assert [(i["number"], i["amountDueSek"], i["overdue"], i["url"]) for i in body["invoices"]] == [
+        ("F-0004", 1237.5, True, "https://invoice.stripe.com/i/4"), ("F-0005", 450.0, False, None)]
+    assert body["billing"]["pastDue"] is True
+    assert [c[2]["status"] for c in calls] == ["open", "uncollectible"]
 
 
 def test_the_days_to_pay_come_from_the_config(app, monkeypatch):  # noqa: F811

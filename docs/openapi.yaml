@@ -3732,12 +3732,13 @@ paths:
     get:
       tags:
         - Account
-      summary: Booqy's open invoices to the restaurant
+      summary: Booqy's unpaid invoices to the restaurant
       operationId: getTenantBilling
       description: |
         Owner only. The restaurant as Booqy's customer (the platform Stripe
         account, never the restaurant's own connected account): the billing
-        summary and the open invoices, oldest due first, each with its
+        summary and the unpaid invoices (open, or uncollectible after
+        Stripe's last card attempt), oldest due first, each with its
         Stripe payment page. 503 when Stripe cannot be reached.
       security:
         - bearerAuth: []
@@ -3745,7 +3746,7 @@ paths:
         - owner_user
       responses:
         '200':
-          description: The summary and the open invoices.
+          description: The summary and the unpaid invoices.
           headers:
             Cache-Control:
               $ref: '#/components/headers/CacheControlNoStore'

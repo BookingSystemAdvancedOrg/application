@@ -614,10 +614,12 @@ def _open_invoices(ctx, row):
     customer = _billing_customer(row)
     if not customer:
         return http.respond(HTTPStatus.OK.value, {"billing": _billing_summary(row), "invoices": []})
-    page = _stripe_v1("GET", "/v1/invoices", {"customer": customer, "status": "open", "limit": 20})
+    # An uncollectible invoice (Stripe gave up on the card) is still owed.
+    unpaid = [inv for status in ("open", "uncollectible") for inv in _stripe_v1(
+        "GET", "/v1/invoices", {"customer": customer, "status": status, "limit": 20}).get("data") or []]
     now = datetime.now(timezone.utc).timestamp()
     invoices = []
-    for inv in page.get("data") or []:
+    for inv in unpaid:
         if not isinstance(inv, dict) or (inv.get("metadata") or {}).get("tenantId") not in (None, ctx.tenant_id):
             continue
         due = inv.get("due_date")

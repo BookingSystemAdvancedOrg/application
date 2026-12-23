@@ -535,12 +535,20 @@ def offer_rows(offer):
     return [{"rate": int(totals.get("vatRate") or c.VAT_RATE), "gross": total, "net": total - vat, "vat": vat}]
 
 
-def _advance_to_sales(day, rows):
-    """On the delivery date: the advance's net moves to sales per rate."""
+def _net(row):
+    return int(row["net"]) if row.get("net") is not None else int(row["gross"]) - int(row["vat"])
+
+
+def _advance_to_sales(day, rows, refunded):
+    """On the delivery date: the advance's net moves to sales per rate, less
+    what refunds before it (`refunded`: their VAT rows, in the order of
+    `rows`) already took back from the advance."""
     postings = []
-    for row in rows:
+    for i, row in enumerate(rows):
         rate = int(row["rate"])
-        net = int(row["net"]) if row.get("net") is not None else int(row["gross"]) - int(row["vat"])
+        net = _net(row) - sum(_net(part[i]) for part in refunded)
+        if not net:
+            continue
         role = f"sales{rate}" if rate in VAT_RATES else "unclassified"
         postings.append(Posting("advances", net, f"{T_ADVANCE} levererad"))
         postings.append(Posting(role, -net, sales_text(rate, label=T_CATERING) if rate in VAT_RATES
@@ -562,6 +570,7 @@ def catering_events(requests, first, last, tz):
         cancels = [(local_day(a.get("at"), tz), a.get("refund")) for a in audits if a.get("action") == "cancelled"]
         cancel_day = min((d for d, _ in cancels if d), default=None)
         advance = bool(not company and paid_day and delivery and paid_day < delivery)
+        listed = "refundCount" in item  # refunds recorded one by one (shared/catering_refunds.py)
         if company:
             invoiced = local_day(item.get("signedAt"), tz)
             if _in(invoiced, first, last):
@@ -574,10 +583,15 @@ def catering_events(requests, first, last, tz):
             if _in(paid_day, first, last):
                 out.append(sale(paid_day, rows, "stripe", T_ONLINE, net_role="advances", label=T_ADVANCE))
             if _in(delivery, first, last) and not (cancel_day and cancel_day < delivery):
-                out.append(_advance_to_sales(delivery, rows))
+                # The refunds booked against the advance below, in this period or an earlier one.
+                refunded = [scaled_rows(rows, int(entry["amount"])) for entry in item.get("refunds") or []
+                            if listed and entry.get("amount") and not entry.get("manual")
+                            and (local_day(entry.get("at"), tz) or delivery) < delivery]
+                event = _advance_to_sales(delivery, rows, refunded)
+                if event.postings:
+                    out.append(event)
         elif _in(paid_day, first, last):
             out.append(sale(paid_day, rows, "stripe", T_ONLINE, label=T_CATERING))
-        listed = "refundCount" in item  # refunds recorded one by one (shared/catering_refunds.py)
         if listed and item.get("paid"):
             for entry in item.get("refunds") or []:
                 day, amount = local_day(entry.get("at"), tz), int(entry.get("amount") or 0)

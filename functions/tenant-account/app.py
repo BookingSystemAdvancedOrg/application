@@ -69,6 +69,7 @@ Full details: infrastructure docs/handoff/BACKEND.md section 6.2
 import base64
 import binascii
 import json
+import logging
 import math
 import os
 import re
@@ -86,6 +87,9 @@ from shared import console_invoke, dpa, http, sms_quota, staff_access, tenant, t
 from shared import stripe_client, stripe_mode
 from shared.dynamo import table
 from shared import super_access, super_context
+
+logger = logging.getLogger()
+logger.setLevel(logging.INFO)
 
 ENVIRONMENT = os.environ["ENVIRONMENT"]
 TENANT_TABLE_NAME = os.environ["TENANT_TABLE_NAME"]
@@ -674,13 +678,15 @@ def _stripe_api_key():
     return _stripe_key
 
 
-def _stripe_v2_post(path, body):
+def _stripe_v2_post(path, body, *, retry=True):
+    global _stripe_key
+    key = _stripe_api_key()
     request = urllib.request.Request(
         f"{_STRIPE_API}{path}",
         data=json.dumps(body).encode("utf-8"),
         method="POST",
         headers={
-            "Authorization": f"Bearer {_stripe_api_key()}",
+            "Authorization": f"Bearer {key}",
             "Content-Type": "application/json",
             "Stripe-Version": os.environ["STRIPE_API_VERSION"],
         },
@@ -688,6 +694,15 @@ def _stripe_v2_post(path, body):
     try:
         with urllib.request.urlopen(request, timeout=15) as response:
             return json.loads(response.read())
+    except urllib.error.HTTPError as exc:
+        if exc.code != 401:
+            raise _ServiceFailure from None
+        # The key was rotated while this container held the old one: read it again, once.
+        _stripe_key = None
+        if retry and _stripe_api_key() != key:
+            return _stripe_v2_post(path, body, retry=False)
+        logger.error("STRIPE_KEY_REFUSED")
+        raise _ServiceFailure from None
     except (urllib.error.URLError, TimeoutError, ValueError):
         raise _ServiceFailure from None
 

@@ -15,12 +15,16 @@ Errors:
     StripeUnavailable  -- network error, timeout, 429, 5xx or 409
                           idempotency_key_in_use (the same call is still
                           running): nothing is known about the outcome; retry
-                          with the SAME idempotency key.
+                          with the SAME idempotency key. Also a platform key
+                          Stripe refuses (401): the secret is read again and
+                          the call repeated once (the key was rotated); still
+                          refused logs STRIPE_KEY_REFUSED (alarm).
 """
 
 import hashlib
 import hmac
 import json
+import logging
 import os
 import time
 import urllib.error
@@ -31,6 +35,8 @@ import boto3
 from botocore.exceptions import BotoCoreError, ClientError
 
 from shared import stripe_mode, super_context
+
+logger = logging.getLogger(__name__)
 
 _API = "https://api.stripe.com"
 _TIMEOUT = 20
@@ -116,8 +122,27 @@ def request(method, path, params=None, *, account=None, idempotency_key=None, ti
     """One Stripe call. Returns the decoded JSON object. `timeout`: seconds
     (default 20) for a caller short of time."""
     super_context.refuse_money("Stripe")
+    key = _api_key()
+    try:
+        return _send(key, method, path, params, account, idempotency_key, timeout)
+    except StripeError as exc:
+        if exc.status != 401:
+            raise
+    reset_cache()
+    fresh = _api_key()
+    if fresh != key:
+        try:
+            return _send(fresh, method, path, params, account, idempotency_key, timeout)
+        except StripeError as exc:
+            if exc.status != 401:
+                raise
+    logger.error("STRIPE_KEY_REFUSED")
+    raise StripeUnavailable("platform key refused")
+
+
+def _send(key, method, path, params, account, idempotency_key, timeout):
     headers = {
-        "Authorization": f"Bearer {_api_key()}",
+        "Authorization": f"Bearer {key}",
         "Stripe-Version": os.environ.get("STRIPE_API_VERSION", ""),
     }
     if account:

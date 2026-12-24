@@ -41,7 +41,9 @@ PURPOSE:
       booking by staff or the AI agent) is always texted, because that SMS
       told the guest the confirmation comes by SMS; the Nordic rule still
       applies. The same for a cancellation by the restaurant
-      (cancelled_by_restaurant), and in dev (ENVIRONMENT=dev) for every
+      (cancelled_by_restaurant), for a booking the phone assistant made without
+      an e-mail address (confirmed, changed, cancelled_by_guest;
+      reservations.always_texted), and in dev (ENVIRONMENT=dev) for every
       notice but the reminder. Restaurant emails go to the location's email
       unless tenant.notifications.staffEmails is false.
 
@@ -201,7 +203,7 @@ from botocore.exceptions import BotoCoreError, ClientError
 
 from shared import catering, catering_messages, finance, manage_link, messages
 from shared import contracts, marketing, order_messages, orders, site, sms, sms_quota, tenant
-from shared import calendar_invite, dev_mail, dynamo
+from shared import calendar_invite, dev_mail, dynamo, reservations
 
 logger = logging.getLogger()
 logger.setLevel(logging.INFO)
@@ -550,6 +552,7 @@ def _reservation(record):
     dev_test = os.environ.get("ENVIRONMENT") == "dev" and kind != "reminder"
     # The card of a link Booqy texted (cardLink): the guest hears it the same way.
     sms_on = (settings["sms"] or kind == "cancelled_by_restaurant" or dev_test
+              or reservations.always_texted(new, kind)
               or (kind == "confirmed" and isinstance(new.get("guaranteeLink"), dict))
               or (kind == "card_added" and isinstance(new.get("cardLink"), dict)))
     if phone and new["notice"].get("smsBy") == "card_link":

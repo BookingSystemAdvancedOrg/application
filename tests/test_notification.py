@@ -944,3 +944,36 @@ def test_a_throttled_restaurant_email_after_the_guests_is_only_logged(env, caplo
     assert run(module, record(booking(), event_name="INSERT")) == {"batchItemFailures": []}
     assert [c["Destination"]["ToAddresses"] for c in ses.calls] == [["anna@example.se"]]
     assert '"failed": "staff_email"' in caplog.text
+
+
+# --- bookings by the phone assistant ---
+
+def _prod_sms_off(monkeypatch):
+    monkeypatch.setenv("ENVIRONMENT", "prod")
+    _sms_off()
+
+
+@pytest.mark.parametrize("kind", ["confirmed", "changed", "cancelled_by_guest"])
+def test_an_assistant_booking_without_email_is_texted_with_sms_off(env, monkeypatch, kind):
+    """The guest only has the call: without the SMS nothing in writing ever reaches them."""
+    module, _, sns = env
+    _prod_sms_off(monkeypatch)
+    item = booking(customerEmail=None, source="phone", createdBy=f"agent:{LOC_A}",
+                   notice={"id": "p" * 32, "type": kind, "at": NOW.isoformat()})
+    run(module, record(item, event_name="INSERT"))
+    assert len(sns.calls) == 1
+
+
+@pytest.mark.parametrize("extra", [
+    {"createdBy": "staff-sub", "customerEmail": None},                       # staff: the restaurant's setting
+    {"createdBy": f"agent:{LOC_A}"},                                         # has an e-mail
+    {"createdBy": f"agent:{LOC_A}", "customerEmail": None, "kind": "reminder"},
+])
+def test_other_phone_bookings_follow_the_sms_setting(env, monkeypatch, extra):
+    module, _, sns = env
+    _prod_sms_off(monkeypatch)
+    kind = extra.get("kind", "confirmed")
+    item = booking(source="phone", notice={"id": "p" * 32, "type": kind, "at": NOW.isoformat()},
+                   **{"customerEmail": "anna@example.se", **{k: v for k, v in extra.items() if k != "kind"}})
+    run(module, record(item, event_name="INSERT"))
+    assert sns.calls == []

@@ -32,7 +32,7 @@ from datetime import datetime, timedelta, timezone
 from boto3.dynamodb.types import TypeDeserializer, TypeSerializer
 from botocore.exceptions import ClientError
 
-from shared import dynamo, email_address, table_names
+from shared import dynamo, email_address, table_names, tenant
 
 # --- status ------------------------------------------------------------------
 
@@ -155,6 +155,17 @@ def notice(kind, at):
 
 def can_be_notified(item):
     return bool(item.get("customerEmail") or item.get("customerPhone"))
+
+
+_ASSISTANT_TEXTS = frozenset({NOTICE_CONFIRMED, NOTICE_CHANGED, NOTICE_CANCELLED_BY_GUEST})
+
+
+def always_texted(item, kind):
+    """The guest of a booking the phone assistant made hears about it by SMS
+    whatever the restaurant's SMS setting says: without an e-mail address it
+    is the only way."""
+    return (kind in _ASSISTANT_TEXTS and tenant.is_system_sub(item.get("createdBy"))
+            and not item.get("customerEmail"))
 
 
 def notify_flag(data):

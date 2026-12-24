@@ -80,3 +80,42 @@ def test_odd_payment_intent_ids_never_reach_stripe(g, hook, monkeypatch):
         assert body_of(hook(stripe_event("charge.dispute.closed", {**DISPUTE, "payment_intent": bad})))[
             "result"] == "ignored:type"
     assert calls == []
+
+
+# --- refund.failed: the refund names its kind, a Dashboard refund does not ----------------------
+
+REFUND = {"id": "re_1", "object": "refund", "status": "failed", "amount": 100000, "payment_intent": "pi_gc"}
+
+
+@pytest.mark.parametrize("meta, feature, target", [(GIFT_META, "giftCards", "gift-cards"),
+                                                   (TICKET_META, "events", "events-tickets")])
+def test_a_failed_refund_goes_to_the_feature_its_kind_names(g, hook, monkeypatch, meta, feature, target):
+    entitle(TENANT_A, feature)
+    stripe_calls = _stripe_with(monkeypatch, {})
+    calls = install_hook(monkeypatch, target, "stripe.event", lambda r: {"ok": True, "result": "refund_failed"})
+    response = hook(stripe_event("refund.failed", {**REFUND, "metadata": {**meta, "txId": "t1"}}))
+    assert response["statusCode"] == 200 and body_of(response)["result"] == "refund_failed"
+    (req,) = calls
+    assert req["type"] == "refund.failed" and req["account"] == ACCOUNT
+    assert req["object"]["id"] == "re_1" and req["object"]["metadata"]["txId"] == "t1"
+    assert stripe_calls == []
+
+
+@pytest.mark.parametrize("metadata", [None, {}, {"note": "x"}])
+def test_a_failed_dashboard_refund_is_routed_on_the_payment(g, hook, monkeypatch, metadata):
+    entitle(TENANT_A, "giftCards")
+    stripe_calls = _stripe_with(monkeypatch, GIFT_META)
+    calls = install_hook(monkeypatch, "gift-cards", "stripe.event", lambda r: {"ok": True, "result": "refund_failed"})
+    assert body_of(hook(stripe_event("refund.failed", {**REFUND, "metadata": metadata})))["result"] == "refund_failed"
+    assert len(stripe_calls) == 1 and calls[0]["object"]["metadata"]["purchaseId"] == "p1"
+
+
+@pytest.mark.parametrize("refund, intent, reads", [({"kind": "fee_refund"}, {}, 0), ({}, {"orderId": "o9"}, 1)])
+def test_a_failed_refund_of_another_kind_answers_200_and_is_logged(g, hook, monkeypatch, caplog, refund, intent, reads):
+    caplog.set_level("INFO")
+    stripe_calls = _stripe_with(monkeypatch, intent)
+    calls = install_hook(monkeypatch, "gift-cards", "stripe.event", lambda r: {"ok": True, "result": "x"})
+    response = hook(stripe_event("refund.failed", {**REFUND, "metadata": refund}))
+    assert response["statusCode"] == 200 and body_of(response)["result"] == "ignored:type"
+    assert calls == [] and len(stripe_calls) == reads
+    assert '"type": "refund.failed", "result": "ignored:type"' in caplog.text

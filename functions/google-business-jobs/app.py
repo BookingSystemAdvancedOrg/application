@@ -4,7 +4,8 @@ TRIGGER:
     EventBridge Scheduler (hourly)  {"job": "sync"}
         Push opening hours for every linked location whose mapped hours
         changed since the last push (hash), one tenant token at a time;
-        a failed location never stops the rest.
+        a failed location never stops the rest. A platform-wide fault emits
+        the EMF metric Booqy/GoogleBusiness SyncPlatformFailed (alarmed).
     EventBridge rule on <prefix>booqy-events
         source booqy.guest-crm, detail-type GuestVisit.Recorded
         -> one REVJOB row + one one-time schedule gbp-review-<kind>-<sourceId>
@@ -56,6 +57,9 @@ KIND_TABLE = {"booking": "reservation", "order": "order"}
 SMS_ALLOWED_PREFIXES = ("+46", "+45", "+47", "+358", "+354")
 MIN_LEAD_SECONDS = 60
 MSG_TTL_DAYS = 45  # as marketing-send: SES events arrive within days
+PLATFORM_CODES = ("misconfigured", "api_disabled")
+# One restaurant's own fault, unless a second one fails too and no link in the run is healthy.
+RESTAURANT_CODES = ("permission_denied", "not_found", "invalid_request", "not_connected")
 _clients = {}
 
 
@@ -79,9 +83,33 @@ def _on(tenant_row) -> bool:
 
 # --- hourly sync ------------------------------------------------------------------------
 
+def _platform_failures(failures, pushed, healthy) -> int:
+    """Failures no restaurant can fix: the OAuth client or API setup is wrong,
+    or nothing was pushed and the faults are not one restaurant's own."""
+    broken = sum(code in PLATFORM_CODES for _, code in failures)
+    if broken or pushed:
+        return broken
+    faults = [(t, code) for t, code in failures if code not in gbp.REAUTH_CODES]
+    own = all(code in RESTAURANT_CODES for _, code in faults)
+    if own and (healthy or len({t for t, _ in faults}) < 2):
+        return 0
+    return len(faults)
+
+
+def _metric(name, value):
+    """CloudWatch embedded metric format: a JSON log line, no API call."""
+    print(json.dumps({
+        "_aws": {"Timestamp": int(time.time() * 1000), "CloudWatchMetrics": [{
+            "Namespace": "Booqy/GoogleBusiness", "Dimensions": [[]],
+            "Metrics": [{"Name": name, "Unit": "Count"}]}]},
+        name: value,
+    }))
+
+
 def run_sync() -> dict:
     counts = {"checked": 0, "changed": 0, "failed": 0, "skipped": 0}
     tokens = {}
+    failures = []  # (tenant_id, code)
     for row in gbp.linked_locations():
         tenant_id, _, location_id = str(row.get("GSI1SK") or "").partition("#")
         counts["checked"] += 1
@@ -101,13 +129,19 @@ def run_sync() -> dict:
                 _publish("GoogleHours.Synced", {"tenantId": tenant_id, "locationId": location_id, "changed": True})
         except GoogleBusinessError as exc:
             counts["failed"] += 1
+            failures.append((tenant_id, exc.code))
             if exc.code in gbp.REAUTH_CODES:
                 gbp.mark_needs_reauth(tenant_id)
             _publish("GoogleHours.SyncFailed", {"tenantId": tenant_id, "locationId": location_id, "code": exc.code})
         except ClientError as exc:  # one bad location never stops the run
             counts["failed"] += 1
+            failures.append((tenant_id, "aws_error"))
             logger.warning(json.dumps({"sync": "failed", "aws": exc.response.get("Error", {}).get("Code")}))
     logger.info(json.dumps({"job": "sync", **counts}))
+    healthy = counts["checked"] - counts["skipped"] - counts["failed"]  # in sync counts, pushed or not
+    platform = _platform_failures(failures, counts["changed"], healthy)
+    if platform:
+        _metric("SyncPlatformFailed", platform)
     return counts
 
 
@@ -234,33 +268,35 @@ def send_review(job_ref: dict) -> str:
     channel, to, reason = _pick_channel(tenant_id, settings, row)
     if reason:
         return _skip(key, reason)
-    # Claim first: a re-fired schedule finds status != scheduled and sends nothing.
-    try:
-        gbp.table().update_item(Key=key, UpdateExpression="SET #s = :sent, channel = :c, sentAt = :at",
-                                ConditionExpression="#s = :sch", ExpressionAttributeNames={"#s": "status"},
-                                ExpressionAttributeValues={":sent": "sent", ":c": channel, ":sch": "scheduled",
-                                                           ":at": gbp.iso(gbp.now())})
-    except ClientError as exc:
-        if dynamo.conditional_failed(exc):
-            return "done"
-        raise
-    at = gbp.now()
-    days = int(settings["minDaysBetween"])
-    try:
-        gbp.table().put_item(
-            Item={**gbp.revsent_key(tenant_id, job["guestKey"]), "tenantId": tenant_id, "lastSentAt": gbp.iso(at),
-                  "channel": channel, "ttl": int((at + timedelta(days=days + 2)).timestamp())},
-            ConditionExpression="attribute_not_exists(PK) OR lastSentAt < :cutoff",
-            ExpressionAttributeValues={":cutoff": gbp.iso(at - timedelta(days=days))})
-    except ClientError as exc:
-        if not dynamo.conditional_failed(exc):
-            raise
-        return _skip(key, "recent", from_status="sent")
+    # Anything that can fail without sending comes before the claim.
     restaurant = (location.get("name") or tenant_row.get("name") or "restaurangen").strip()
     withdraw = consent.withdraw_link(os.environ.get("MARKETING_LINK_BASE", ""), tenant_id,
                                      **({"email": to} if channel == "email" else {"phone": to})) or ""
     subject, text, html_body, sms_text = _texts(restaurant, link["newReviewUri"], withdraw)
+    at = gbp.now()
+    days = int(settings["minDaysBetween"])
+    # Claim first: a re-fired schedule finds status != scheduled and sends nothing.
+    # Accepted gap: a crash or hard timeout between here and the send leaves the row "sent".
     try:
+        gbp.table().update_item(Key=key, UpdateExpression="SET #s = :sent, channel = :c, sentAt = :at",
+                                ConditionExpression="#s = :sch", ExpressionAttributeNames={"#s": "status"},
+                                ExpressionAttributeValues={":sent": "sent", ":c": channel, ":sch": "scheduled",
+                                                           ":at": gbp.iso(at)})
+    except ClientError as exc:
+        if dynamo.conditional_failed(exc):
+            return "done"
+        raise
+    try:
+        try:
+            gbp.table().put_item(
+                Item={**gbp.revsent_key(tenant_id, job["guestKey"]), "tenantId": tenant_id, "lastSentAt": gbp.iso(at),
+                      "channel": channel, "ttl": int((at + timedelta(days=days + 2)).timestamp())},
+                ConditionExpression="attribute_not_exists(PK) OR lastSentAt < :cutoff",
+                ExpressionAttributeValues={":cutoff": gbp.iso(at - timedelta(days=days))})
+        except ClientError as exc:
+            if not dynamo.conditional_failed(exc):
+                raise
+            return _skip(key, "recent", from_status="sent")
         _deliver(channel, to, tenant_id, location_id, tenant_row, restaurant, subject, text, html_body, sms_text,
                  withdraw)
     except NotSent as exc:

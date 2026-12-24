@@ -457,6 +457,64 @@ def test_hourly_job_skips_tenant_without_entitlement(env):
     assert env.jobs.run_sync() == {"checked": 1, "changed": 0, "failed": 0, "skipped": 1}
 
 
+def platform_metric(capsys):
+    rows = [json.loads(line) for line in capsys.readouterr().out.splitlines() if '"_aws"' in line]
+    assert all(r["_aws"]["CloudWatchMetrics"][0]["Namespace"] == "Booqy/GoogleBusiness" for r in rows)
+    return sum(r["SyncPlatformFailed"] for r in rows)
+
+
+def two_linked(env):
+    connect(env)
+    connect(env, tenant=TENANT_B)
+    link(env)
+    link(env, tenant=TENANT_B, loc=LOC_B, google="locations/sim-2")
+
+
+@pytest.mark.parametrize("code,expected", [("misconfigured", 1), ("api_disabled", 1), ("unavailable", 1),
+                                           ("quota_exceeded", 1), ("permission_denied", 0), ("needs_reauth", 0)])
+def test_hourly_sync_platform_metric_one_restaurant(env, monkeypatch, capsys, code, expected):
+    connect(env)
+    link(env)
+    capsys.readouterr()
+    monkeypatch.setattr(env.google, "patch_hours", _raise(code))
+    assert env.jobs.run_sync()["failed"] == 1
+    assert platform_metric(capsys) == expected
+
+
+def test_hourly_sync_platform_metric_two_restaurants(env, monkeypatch, capsys):
+    two_linked(env)
+    capsys.readouterr()
+    monkeypatch.setattr(env.google, "patch_hours", _raise("permission_denied"))
+    env.jobs.run_sync()
+    assert platform_metric(capsys) == 2
+
+
+def test_hourly_sync_one_failure_beside_a_push_is_no_platform_fault(env, capsys):
+    two_linked(env)
+    capsys.readouterr()
+    env.google._fail["patch_hours"] = 1
+    assert env.jobs.run_sync()["changed"] == 1
+    assert platform_metric(capsys) == 0
+
+
+def test_hourly_sync_two_own_faults_beside_a_link_in_sync_is_no_platform_fault(env, monkeypatch, capsys):
+    two_linked(env)
+    table = env.res.Table(GBP_TABLE)
+    row = table.get_item(Key={"PK": f"LOCATION#{LOC_A}", "SK": "LINK"})["Item"]
+    table.put_item(Item={**row, "PK": f"LOCATION#{LOC_A2}", "GSI1SK": f"{TENANT_A}#{LOC_A2}"})
+
+    def sync_link(tenant_id, location, link_row, token):
+        if location["locationId"] == LOC_A2:
+            return {"changed": False}  # unchanged and in sync
+        raise env.jobs.GoogleBusinessError("permission_denied", "x")
+
+    monkeypatch.setattr(env.jobs.gbp, "sync_link", sync_link)
+    capsys.readouterr()
+    counts = env.jobs.run_sync()
+    assert (counts["checked"], counts["failed"], counts["changed"]) == (3, 2, 0)
+    assert platform_metric(capsys) == 0
+
+
 # --- review flow -----------------------------------------------------------------------
 
 EMAIL = "gast@example.com"
@@ -801,3 +859,27 @@ def test_simulated_authorize_url_keeps_the_redirect_query():
     assert q == {"google": ["1"], "code": ["simulated"], "state": ["st4te"]}
     plain = SimulatedGoogleBusiness().authorize_url("s", "https://x.test/cb")
     assert parse_qs(urlsplit(plain).query) == {"code": ["simulated"], "state": ["s"]}
+
+
+@pytest.mark.parametrize("broken", ["withdraw_link", "revsent"])
+def test_review_failure_around_the_claim_is_retried_never_done(env, monkeypatch, broken):
+    enable(env)
+    grant()
+    env.jobs.handler(bus_event(visit()))
+    error = ClientError({"Error": {"Code": "ProvisionedThroughputExceededException", "Message": "x"}}, "X")
+
+    def boom(*a, **k):
+        raise error
+
+    with monkeypatch.context() as m:
+        if broken == "withdraw_link":
+            m.setattr(env.jobs.consent, "withdraw_link", boom)
+        else:
+            table = env.jobs.gbp.table()
+            m.setattr(table, "put_item", boom)
+            m.setattr(env.jobs.gbp, "table", lambda: table)
+        for _ in range(2):  # the retry fails again, it never reports "done"
+            with pytest.raises(ClientError):
+                fire(env)
+    assert outbox() == []
+    assert fire(env) == "sent" and len(outbox()) == 1

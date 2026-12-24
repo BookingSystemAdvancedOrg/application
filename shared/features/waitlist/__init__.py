@@ -33,7 +33,7 @@ from zoneinfo import ZoneInfo
 
 from boto3.dynamodb.conditions import Key
 
-from shared import dynamo, manage_link, safe_compare
+from shared import dynamo, email_address, manage_link, safe_compare
 
 FEATURE_ID = "waitlist"
 FEATURE_KEY = "waitlist"
@@ -50,7 +50,6 @@ HISTORY_MAX = 40
 _ENTRY_ID = re.compile(r"[0-9A-Za-z]{10,40}")
 _HHMM = re.compile(r"(?:[01]\d|2[0-3]):[0-5]\d")
 _DAY = re.compile(r"\d{4}-\d{2}-\d{2}")
-_EMAIL = re.compile(r"[^@\s]+@[^@\s]+\.[^@\s]+")
 
 
 class WaitlistError(Exception):
@@ -269,7 +268,7 @@ def validate_hhmm(value, field) -> Optional[str]:
 
 
 def valid_email(value) -> bool:
-    return isinstance(value, str) and len(value) <= 254 and bool(_EMAIL.fullmatch(value.strip()))
+    return email_address.is_valid(value)
 
 
 def valid_day(value) -> bool:

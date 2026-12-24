@@ -98,7 +98,8 @@ OFFLINE_SECONDS = 120        # no poll for this long: "Skrivaren svarar inte"
 SEEN_WRITE_SECONDS = 30      # lastSeenAt is written at most this often
 STUCK_SECONDS = 300          # a job waiting longer counts as stuck (sweep metric)
 TEST_SECONDS = 600           # an unprinted test print is dropped after this
-FAILED_SECONDS = 24 * 3600   # a FAILED job leaves the banner after this
+FAILED_SECONDS = 24 * 3600   # an open or FAILED job is closed after this
+DONE_GRACE_SECONDS = 3600    # unprinted auto job of a finished order is kept this long
 FAILED_DUE = "9999-12-31T00:00:00Z"
 PAPER_WIDTHS = (80, 58)
 MAX_DEVICES = 12
@@ -842,20 +843,27 @@ def _order_open(location_id, order_id):
 
 def _stale(job, settings, device_ids, now):
     """An open job that can never be useful: a test print that waited
-    TEST_SECONDS or lost its device; an order job with no order printer; a
-    FAILED job older than FAILED_SECONDS or whose order is no longer open
-    (a cancellation slip's order never is)."""
+    TEST_SECONDS or lost its device; an order job with no order printer; any
+    job older than FAILED_SECONDS; a FAILED job whose order is no longer open
+    (a cancellation slip's order never is); an unprinted automatic job whose
+    order is no longer open, after DONE_GRACE_SECONDS (so a dead printer is
+    still counted as stuck)."""
     age = (now - parse_iso(job["createdAt"])).total_seconds()
     if job.get("kind") == TEST:
         return age > TEST_SECONDS or job.get("deviceId") not in device_ids
     if (job.get("deviceId") or settings.get("printerId")) not in device_ids:
         return True
-    if job.get("status") == FAILED:
-        if not job.get("orderId"):
-            # A staff table order's ticket has no order to look at: it leaves by age.
-            return age > FAILED_SECONDS
-        return age > FAILED_SECONDS or not _order_open(job["locationId"], job.get("orderId"))
-    return False
+    if age > FAILED_SECONDS:
+        return True
+    # A staff table order's ticket has no order to look at: it leaves by age.
+    if not job.get("orderId"):
+        return False
+    if job.get("status") != FAILED:
+        # Slips and copies are wanted after the order is finished.
+        automatic = job.get("kind") in (AUTO, STATION, ALLERGY) and not job.get("copy")
+        if not automatic or age <= DONE_GRACE_SECONDS:
+            return False
+    return not _order_open(job["locationId"], job["orderId"])
 
 
 def tidy(location_id, jobs, settings, devices, now):

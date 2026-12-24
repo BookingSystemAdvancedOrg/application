@@ -4,7 +4,7 @@ Explorer, Logs Insights, SNS and Lambda are fakes."""
 
 import importlib.util
 import json
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 from pathlib import Path
 
@@ -355,9 +355,62 @@ def test_cost_explorer_failure_is_a_warning_and_uses_stored_cost(env):
                                              "Message": "User not enabled for cost explorer access"}}, "GetCostAndUsage")
     out = env["app"].handler({"from": "2026-10-19", "to": "2026-10-19"}, Context())
     assert any("Cost Explorer" in w for w in out["warnings"])
+    assert env["sns"].calls == []                  # a Rebuild's passing failure stays on the job row
     platform = _row(env, "PLATFORM", "DAY#2026-10-19")
     assert platform["costUsd"] == Decimal("2") and platform["usdSek"] == Decimal("9")  # as stored
-    assert env["sns"].calls and "warning" in env["sns"].calls[0]["Subject"]
+
+
+def _next_day(env, monkeypatch):
+    monkeypatch.setattr(env["app"], "now_utc", lambda: NOW + timedelta(days=1))
+
+
+def test_a_nightly_warning_is_mailed_only_when_it_was_there_yesterday(env, monkeypatch):
+    env["app"].handler({}, Context())
+    from urllib.error import URLError
+    env["fx"].update(error=URLError("down"), urls=[])
+    env["app"].handler({}, Context())
+    env["app"].handler({}, Context())                    # the same day again does not count
+    assert len(env["fx"]["urls"]) == 6 and env["sns"].calls == []      # three attempts each
+    _next_day(env, monkeypatch)
+    env["app"].handler({}, Context())
+    [mail] = env["sns"].calls
+    assert "1 warning(s)" in mail["Subject"] and "Riksbank" in mail["Message"]
+
+
+def test_a_day_stored_without_cost_by_a_rebuild_is_mailed_at_once(env):
+    from botocore.exceptions import ClientError
+    env["ce"].error = ClientError({"Error": {"Code": "AccessDeniedException", "Message": "no"}}, "GetCostAndUsage")
+    env["app"].handler({"from": "2026-10-17", "to": "2026-10-19"}, Context())
+    [mail] = env["sns"].calls
+    assert all(f"no cost known for 2026-10-{d}" in mail["Message"] for d in (17, 18, 19))
+    assert "Cost Explorer:" not in mail["Message"]
+    env["app"].handler({"from": "2026-09-10", "to": "2026-09-10"}, Context())      # a later Rebuild too
+    assert len(env["sns"].calls) == 2 and "2026-09-10" in env["sns"].calls[1]["Message"]
+
+
+def test_an_unreadable_invoice_is_mailed_once(env, invoicing, monkeypatch):
+    def broken(summary, month, pulled_at):
+        raise ValueError("no TotalAmount")
+    monkeypatch.setattr(env["app"], "invoice_row", broken)
+    env["app"].pull_invoices = lambda today, warnings, real=env["app"].pull_invoices: real(
+        __import__("datetime").date(2026, 12, 13), warnings)
+    env["app"].handler({}, Context())
+    [mail] = env["sns"].calls
+    assert "could not be read" in mail["Message"]
+    env["app"].handler({}, Context())
+    assert len(env["sns"].calls) == 1
+
+
+def test_a_continuation_carries_the_warnings_to_the_last_run(env):
+    env["ce"].error = None
+    from urllib.error import URLError
+    env["fx"]["error"] = URLError("down")
+    env["app"].handler({"from": "2026-10-17", "to": "2026-10-19", "scheduled": True}, Context([10_000]))
+    payload = json.loads(env["lambda"].calls[0]["Payload"])
+    assert payload["scheduled"] is True and payload["warnings"][0][0] == "fx"
+    env["fx"]["error"] = None
+    out = env["app"].handler(payload, Context())
+    assert any("Riksbank" in w for w in out["warnings"])
 
 
 def test_a_failed_log_query_on_a_new_day_stores_nothing(env, monkeypatch):
@@ -416,7 +469,7 @@ def test_range_is_capped_at_yesterday_and_continues_near_timeout(env):
     out = env["app"].handler({"from": "2026-10-17", "to": "2026-10-25"}, Context([10_000]))
     assert out["days"] == ["2026-10-17"] and out["handedOver"] == ["2026-10-18", "2026-10-19"]
     payload = json.loads(env["lambda"].calls[0]["Payload"])
-    assert payload == {"from": "2026-10-18", "to": "2026-10-19", "round": 1}
+    assert payload == {"from": "2026-10-18", "to": "2026-10-19", "round": 1, "scheduled": False, "warnings": []}
     assert env["lambda"].calls[0]["InvocationType"] == "Event"
     assert env["sns"].calls == []  # the continuation reports, not this run
 
@@ -754,14 +807,17 @@ def test_the_invoice_role_is_assumed_when_set(env, invoicing, monkeypatch):
                                    "aws_secret_access_key": "s", "aws_session_token": "t"})]
 
 
-def test_an_invoicing_failure_is_a_warning_and_the_rollup_goes_on(env, invoicing):
+def test_an_invoicing_failure_is_a_warning_and_the_rollup_goes_on(env, invoicing, monkeypatch):
     from botocore.exceptions import ClientError
     env["app"].pull_invoices(__import__("datetime").date(2026, 12, 13), [])
     invoicing.error = ClientError({"Error": {"Code": "AccessDeniedException", "Message": "no"}}, "ListInvoiceSummaries")
     out = env["app"].handler({}, Context())
     assert out["days"] == MONTH_SO_FAR and out["invoices"] == 0
     assert any(w.startswith("AWS invoices for 2026-10") for w in out["warnings"])
-    assert len(env["sns"].calls) == 1          # one email for the run
+    assert env["sns"].calls == []              # the first night: it may pass
+    _next_day(env, monkeypatch)
+    env["app"].handler({}, Context())
+    assert len(env["sns"].calls) == 1          # still failing: one email for the run
     # a failed pull never deletes what an earlier run stored
     assert len(_invoice_rows(env, "2026-11")) == 3
 

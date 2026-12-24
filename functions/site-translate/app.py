@@ -151,8 +151,9 @@ def _budgets(tenant_id, ip):
 
 
 def _take(budgets, amount, now):
-    """True when every budget had room for ``amount`` (then all are
-    counted); otherwise the ones already counted are given back."""
+    """None when every budget had room for ``amount`` (then all are
+    counted); otherwise the kind that refused, and the ones already counted
+    are given back."""
     taken = []
     for kind, value, max_amount, window in budgets:
         if not value:
@@ -160,9 +161,9 @@ def _take(budgets, amount, now):
         if not request_guard.consume(kind, value, amount, max_amount, window, now):
             for k, v, w in taken:
                 request_guard.give_back(k, v, amount, w, now)
-            return False
+            return kind
         taken.append((kind, value, window))
-    return True
+    return None
 
 
 def _give_back(budgets, amount, now):
@@ -202,11 +203,13 @@ def translate(tenant_id, ip, lang, texts, keep, now):
 
     counts = {"Requests": 1, "GlossaryHits": glossary_hits, "CacheHits": len(keys) - len(misses),
               "Misses": len(misses),
-              "TranslatedChars": 0, "BudgetLimited": 0, "TokenCheckFailed": 0, "TranslateErrors": 0}
+              "TranslatedChars": 0, "BudgetLimited": 0, "IpBudgetLimited": 0, "TokenCheckFailed": 0,
+              "TranslateErrors": 0}
     if misses:
         chars = sum(len(m) for m, _ in misses.values())
         budgets = _budgets(tenant_id, ip)
-        if _take(budgets, chars, now):
+        refused = _take(budgets, chars, now)
+        if not refused:
             raw = st.translate_many([(k, m) for k, (m, _) in misses.items()], lang)
             fresh, failed_chars = {}, 0
             for key, (marked, tokens) in misses.items():
@@ -226,7 +229,9 @@ def translate(tenant_id, ip, lang, texts, keep, now):
             st.cache_put(fresh, epoch)
             found.update(fresh)
         else:
-            counts["BudgetLimited"] = len(misses)
+            # One client over its hourly cap is abuse protection working:
+            # only the restaurant and platform budgets are alarmed.
+            counts["IpBudgetLimited" if refused == "tr-ip-chars" else "BudgetLimited"] = len(misses)
 
     out, partial = [], False
     for lead, core, trail, _, _, key in jobs:
@@ -279,6 +284,7 @@ def handler(event, context=None):
     logger.info(json.dumps({"tenantId": tenant_id, "lang": lang, "items": len(texts),
                             "glossary": counts["GlossaryHits"], "hits": counts["CacheHits"], "misses": counts["Misses"],
                             "chars": counts["TranslatedChars"], "budgetLimited": counts["BudgetLimited"],
+                            "ipBudgetLimited": counts["IpBudgetLimited"],
                             "tokenCheckFailed": counts["TokenCheckFailed"],
                             "errors": counts["TranslateErrors"]}))
     return http.respond(200, {"lang": lang, "texts": translated, "partial": partial})

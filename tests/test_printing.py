@@ -397,6 +397,53 @@ def test_failed_job_of_completed_order_is_closed(env):
     assert env["jobs"].handler({"source": "sweep"}, None)["failed"] == 0
 
 
+def sweep(env):
+    return env["jobs"].handler({"source": "sweep"}, None)
+
+
+def test_offline_printer_job_of_completed_order_is_closed_after_the_grace(env):
+    add_printer(env, autoPrint=True)
+    stream(env, order(status="pending_payment"), order())
+    env["res"].Table("test-order").put_item(Item=order(status="completed"))
+    env["clock"]["now"] += timedelta(minutes=20)
+    assert sweep(env) == {"open": 1, "stuck": 1, "failed": 0}
+    env["clock"]["now"] += timedelta(minutes=41)
+    assert sweep(env) == {"open": 0, "stuck": 0, "failed": 0}
+    assert job(env, auto_sk())["status"] == "CANCELLED"
+
+
+def test_offline_printer_job_of_open_order_stays_stuck_until_a_day(env):
+    add_printer(env, autoPrint=True)
+    stream(env, order(status="pending_payment"), order())
+    env["clock"]["now"] += timedelta(hours=23)
+    assert sweep(env)["stuck"] == 1
+    env["clock"]["now"] += timedelta(hours=2)
+    assert sweep(env) == {"open": 0, "stuck": 0, "failed": 0}
+
+
+def test_slip_and_copy_of_finished_order_wait_a_day(env):
+    device_id, secret = add_printer(env, autoPrint=True)
+    stream(env, order(status="pending_payment"), order())
+    print_once(env, device_id, secret)
+    assert api(env, "POST", "jobs", {"orderId": ORDER_ID}, role="staff_user")[0] == 202  # copy
+    env["res"].Table("test-order").put_item(Item=order(status="completed"))
+    p._put_once(p._new_job(TENANT_A, LOC_A, cancel_sk(device_id), p.CANCEL, NOW, order_id=ORDER_ID,
+                           device_id=device_id))
+    env["clock"]["now"] += timedelta(hours=2)
+    assert sweep(env)["stuck"] == 2
+    env["clock"]["now"] += timedelta(hours=23)
+    assert sweep(env)["open"] == 0
+
+
+def test_table_ticket_without_order_is_closed_after_a_day(env):
+    device_id, _ = add_printer(env)
+    p._put_once(p._new_job(TENANT_A, LOC_A, f"JOB#tab#st-kok-{device_id}", p.STATION, NOW, device_id=device_id))
+    env["clock"]["now"] += timedelta(hours=23)
+    assert sweep(env)["stuck"] == 1
+    env["clock"]["now"] += timedelta(hours=2)
+    assert sweep(env)["open"] == 0
+
+
 def test_cancel_racing_the_printer_still_prints_makulerad(env, monkeypatch):
     device_id, secret = add_printer(env, autoPrint=True)
     stream(env, order(status="pending_payment"), order())

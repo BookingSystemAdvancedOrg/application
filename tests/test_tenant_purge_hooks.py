@@ -33,7 +33,7 @@ def test_not_done_waits_and_the_next_run_asks_again(env, monkeypatch):
     assert first["purged"] == [] and first["waiting"] == [GONE]
     assert _status(env, GONE) == "offboarded"
     assert count(env["t"]["test-reservation"], f"LOCATION#{LOC_GONE}") == 0   # own steps ran
-    assert "Waiting: Restaurang gone" in env["sns"].calls[0]["Message"] and "waitlist" in env["sns"].calls[0]["Message"]
+    assert env["sns"].calls == []                                             # normal for a fresh purge
 
     second = env["app"].handler({"sweep": True, "round": 1}, Context())
     assert second["purged"] == [GONE] and _status(env, GONE) == "purged"
@@ -41,6 +41,21 @@ def test_not_done_waits_and_the_next_run_asks_again(env, monkeypatch):
     assert [c["locationIds"] for c in calls] == [[LOC_GONE], [LOC_GONE]]
     assert [c["round"] for c in calls] == [0, 1]
     assert all(c["tenantId"] == GONE and c["hook"] == "tenant.purge" for c in calls)
+
+
+def test_a_purge_stuck_for_two_days_is_mailed_once_a_day(env, monkeypatch):
+    _due(env)
+    install_hook(monkeypatch, "waitlist", "tenant.purge", lambda r: {"ok": True, "done": False, "counts": {}})
+    env["app"].handler({}, Context())
+    monkeypatch.setattr(env["app"], "now_utc", lambda: NOW + timedelta(days=3))
+    env["app"].handler({}, Context())
+    [mail] = env["sns"].calls
+    assert mail["Subject"] == "dev: tenant data deletion is stuck"
+    assert "Stuck: Restaurang gone" in mail["Message"] and "waitlist" in mail["Message"]
+    assert "deletion started 2026-10-20" in mail["Message"]
+    monkeypatch.setattr(env["app"], "now_utc", lambda: NOW + timedelta(days=3, hours=1))
+    env["app"].handler({}, Context())
+    assert len(env["sns"].calls) == 1
 
 
 def test_a_failing_feature_is_reported_and_others_purged(env, monkeypatch):

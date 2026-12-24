@@ -30,7 +30,12 @@ Only an HTTP 400 from BankID (alreadyInProgress, invalidParameters, ...) is
 SigningRejected (409 signing_<errorCode>); 401/403 (a refused RP
 certificate), 404, 405, 415, 429 and every 5xx are SigningUnavailable, so
 the alarm fires. 503 maintenance is retried once without telling the user
-(BankID's error table). Timeouts stay well under the 28 s Lambda budget:
+(BankID's error table). A collect (only) that got no answer, a 5xx or a lost
+connection, is SigningTransient (a SigningUnavailable), after one retry when
+the first try failed fast: the order's outcome is unknown, neither signed nor
+failed, and the next poll asks again (catering_signing.poll logs
+BANKID_TRANSIENT, which alarms when it repeats). A TLS error is never
+transient: it can be Booqy's certificate being refused. Timeouts stay well under the 28 s Lambda budget:
 _TIMEOUT per call, _CANCEL_TIMEOUT for cancel.
 
     start(end_user_ip, visible_text, document_hash, web=None)
@@ -51,6 +56,7 @@ file for as long as ssl needs it.
 import base64
 import hashlib
 import hmac
+import http.client
 import json
 import os
 import re
@@ -76,12 +82,12 @@ _TEST_CERT_PASSWORD = "qwerty123"
 _CERT_RE = re.compile(r"-----BEGIN CERTIFICATE-----.+?-----END CERTIFICATE-----", re.S)
 _TIMEOUT = 8
 _CANCEL_TIMEOUT = 3
-_RETRY_WITHIN = 3  # seconds: retry maintenance once only when the first answer came fast
+_RETRY_WITHIN = 3  # seconds: retry once only when the first answer came fast
 # The invocation's deadline (set_deadline, from the Lambda context): every BankID call
 # is cut to what is left, so a slow BankID ends in a 503 the handler answers, never a
 # Lambda timeout (the catering Lambdas have 28 s, capped by the HTTP API's 30 s).
 _KEEP = 3  # seconds left after a call for the DynamoDB and S3 writes and the answer
-_RETRY_LEFT = 10  # seconds: the maintenance retry only with at least this much left
+_RETRY_LEFT = 10  # seconds: the retry only with at least this much left
 logger = logging.getLogger()
 _cache = {"config": None, "at": 0.0, "context": None}
 _deadline = {"at": None}
@@ -101,6 +107,10 @@ def time_left():
 
 class SigningUnavailable(Exception):
     """The provider can't be reached or is set up wrong (503)."""
+
+
+class SigningTransient(SigningUnavailable):
+    """A collect got no answer (network, timeout, 5xx): the order's outcome is unknown, ask again."""
 
 
 class SigningNotConfigured(SigningUnavailable):
@@ -201,14 +211,26 @@ def _context(config):
     return _cache["context"]
 
 
+def _connection_lost(exc):
+    """A network error or timeout, never a TLS one (a refused or expired certificate)."""
+    cause = exc.reason if isinstance(exc, urllib.error.URLError) else exc
+    return isinstance(cause, (OSError, http.client.HTTPException)) and not isinstance(cause, ssl.SSLError)
+
+
+def _may_retry(began):
+    return time.monotonic() - began < _RETRY_WITHIN and (time_left() is None or time_left() > _RETRY_LEFT)
+
+
 def _call(path, body, timeout=_TIMEOUT, retry=True):
     config = _config()
+    # Only collect can simply be asked again; a repeated sign could answer alreadyInProgress.
+    no_answer = SigningTransient if path == "collect" else SigningUnavailable
     left = time_left()
     if left is not None:
         timeout = min(timeout, left - _KEEP)
         if timeout < 1:
             logger.warning("BANKID_NO_TIME %s", json.dumps({"path": path, "left": round(left, 1)}))
-            raise SigningUnavailable("no time left in this request for BankID")
+            raise no_answer("no time left in this request for BankID")
     base = _HOSTS[config["environment"]]
     request = urllib.request.Request(f"{base}/rp/v6.0/{path}", data=json.dumps(body).encode("utf-8"),
                                      headers={"Content-Type": "application/json"}, method="POST")
@@ -219,7 +241,7 @@ def _call(path, body, timeout=_TIMEOUT, retry=True):
     except urllib.error.HTTPError as exc:
         try:
             error = json.loads(exc.read() or b"{}")
-        except ValueError:
+        except (ValueError, OSError, http.client.HTTPException):
             error = {}
         if not isinstance(error, dict):
             error = {}
@@ -231,17 +253,23 @@ def _call(path, body, timeout=_TIMEOUT, retry=True):
                 "path": path, "status": exc.code, "errorCode": code,
                 "details": str(error.get("details") or "")[:200]}))
             raise SigningRejected(code) from None
-        if code == "maintenance" and retry and time.monotonic() - began < _RETRY_WITHIN \
-                and (time_left() is None or time_left() > _RETRY_LEFT):
+        lost = path == "collect" and exc.code >= 500
+        if (code == "maintenance" or lost) and retry and _may_retry(began):
             time.sleep(1)  # BankID: retry maintenance without telling the user
             return _call(path, body, timeout=timeout, retry=False)
         # 401/403 (Booqy's RP certificate refused), 404, 405, 415, 429, 5xx: our side or
         # BankID's, never the user's: SigningUnavailable, which the handlers log and alarm on.
         logger.warning("BANKID_UNAVAILABLE %s", json.dumps({
             "path": path, "status": exc.code, "errorCode": code, "details": str(error.get("details") or "")[:200]}))
-        raise SigningUnavailable(f"{exc.code} {code}") from None
-    except (urllib.error.URLError, TimeoutError, OSError, ValueError) as exc:
-        raise SigningUnavailable(str(exc)) from None
+        raise (SigningTransient if lost else SigningUnavailable)(f"{exc.code} {code}") from None
+    except (OSError, http.client.HTTPException, ValueError) as exc:  # URLError and TimeoutError are OSErrors
+        if path != "collect" or not _connection_lost(exc):
+            raise SigningUnavailable(str(exc)) from None
+        timed_out = isinstance(getattr(exc, "reason", exc), TimeoutError)  # has used its time: the next poll asks
+        if retry and not timed_out and _may_retry(began):
+            time.sleep(1)
+            return _call(path, body, timeout=timeout, retry=False)
+        raise SigningTransient(str(exc) or type(exc).__name__) from None
 
 
 _DOMAIN_RE = re.compile(r"^(?=.{1,253}$)[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)*$")
@@ -288,6 +316,8 @@ def start(end_user_ip, visible_text, document_hash, web=None):
 
 def collect(order, timeout=_TIMEOUT):
     result = _call("collect", {"orderRef": order["orderRef"]}, timeout=timeout)
+    if result.get("status") not in ("pending", "failed", "complete"):
+        raise SigningUnavailable("BankID's collect answered no known status")  # never read as failed
     out = {"status": result.get("status"), "hintCode": result.get("hintCode")}
     if result.get("status") == "complete":
         data = result.get("completionData") or {}

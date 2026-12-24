@@ -41,7 +41,11 @@ PURPOSE:
       failure                        -> left in the queue, retried next run
       ApproximateReceiveCount > MAX  -> escalated once to SNS, then parked
                                         (hidden 12h at a time) until it
-                                        expires (14 days) or is handled
+                                        expires (14 days) or is handled. If
+                                        SNS refuses that one mail, the log
+                                        line "escalation_failed" raises an
+                                        alarm (infrastructure
+                                        monitoring/alerts)
       stream records expired         -> lifecycle_stream: escalated, and
                                         catering-lifecycle is asked to
                                         reconcile (it only logs today),
@@ -135,25 +139,38 @@ def handler(event, context):
             if not messages:
                 break
             budget -= len(messages)
-            for m in messages:
+            # Give-ups first: they are escalated on exactly one receive, which a
+            # timeout in a slow redelivery before them would use up.
+            for m in sorted(messages, key=_attempts, reverse=True):
                 stats[process(name, m)] += 1
 
     log.info("dlq-replay summary %s", json.dumps(stats))
     return stats
 
 
+def _attempts(m):
+    return int(m["Attributes"]["ApproximateReceiveCount"])
+
+
 def process(name, m):
     url, receipt = QUEUES[name], m["ReceiptHandle"]
-    attempts = int(m["Attributes"]["ApproximateReceiveCount"])
+    attempts = _attempts(m)
 
     if attempts > MAX_ATTEMPTS:
         if attempts == MAX_ATTEMPTS + 1:
-            alert(f"{name}: gave up after {MAX_ATTEMPTS} replays",
-                  {"queue": name, "messageId": m["MessageId"], "body": m["Body"]})
+            try:
+                alert(f"{name}: gave up after {MAX_ATTEMPTS} replays",
+                      {"queue": name, "messageId": m["MessageId"], "body": m["Body"]})
+            except Exception:  # noqa: BLE001 - the next receive only parks, so this is the last chance to tell
+                log.exception(json.dumps({"dlqReplay": "escalation_failed", "queue": name,
+                                          "messageId": m["MessageId"]}))
             outcome = "escalated"
         else:
             outcome = "parked"
-        sqs.change_message_visibility(QueueUrl=url, ReceiptHandle=receipt, VisibilityTimeout=PARK_SECONDS)
+        try:
+            sqs.change_message_visibility(QueueUrl=url, ReceiptHandle=receipt, VisibilityTimeout=PARK_SECONDS)
+        except Exception:  # noqa: BLE001 - it comes back sooner and is parked then; the rest of the batch goes on
+            log.warning("could not park %s message %s", name, m["MessageId"], exc_info=True)
         return outcome
 
     try:

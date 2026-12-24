@@ -9,6 +9,11 @@ from dataclasses import dataclass, field
 from shared import external_client
 
 
+# The restaurant's grant is gone: only its owner can fix it, by connecting again.
+# The real client must raise these codes for a revoked or expired token.
+TOKEN_ERRORS = ("token_revoked", "token_expired")
+
+
 class MetaGraphError(Exception):
     def __init__(self, code, retryable=False):
         super().__init__(code)

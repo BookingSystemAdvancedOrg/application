@@ -160,7 +160,7 @@ def _redeem(table, tenant_id, order, discount, total):
                                 int(discount.get("amount") or 0), campaign_id=campaign_id)
     if outcome == "other":
         # Two paid orders on one code: should never happen (checkout holds
-        # it). Logged as an error so the alarm on errors catches it.
+        # it). The marketing-sync-code-used-twice log alarm fires on it.
         logger.error(json.dumps({"marketing": "code_used_twice", "tenantId": tenant_id, "code": discount["code"],
                                  "orderId": order.get("orderId")}))
         return
@@ -178,7 +178,7 @@ def _grant_welcome_offer(table, tenant_id, sid, order):
     """The grant in the consent log for a sign-up confirmed by using its code,
     as the email-link confirmation writes it (marketing-public). Without it
     marketing-send skips the guest while the lists count them. A failure fails
-    the stream record so it is retried up to 3 times, then dropped (no DLQ). It
+    the stream record so it is retried up to 3 times, then sent to the dropped-records queue (alarmed). It
     runs on every delivery for a subscriber confirmed via the code, so a
     redelivery recovers a lost grant; a grant this order already wrote is not
     written again (the log is append only)."""

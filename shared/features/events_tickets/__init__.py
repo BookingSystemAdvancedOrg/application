@@ -50,7 +50,7 @@ import boto3
 from boto3.dynamodb.conditions import Key
 from botocore.exceptions import ClientError
 
-from shared import dynamo
+from shared import dynamo, email_address
 
 FEATURE_ID = "events-tickets"
 FEATURE_KEY = "events"
@@ -83,7 +83,6 @@ JOB_TTL_DAYS = 7
 PAGE = 50
 
 _ID = re.compile(r"[0-9A-Za-z_]{8,40}")
-_EMAIL = re.compile(r"[^@\s]+@[^@\s]+\.[^@\s]+")
 _DAY = re.compile(r"\d{4}-\d{2}-\d{2}")
 
 
@@ -182,7 +181,7 @@ def valid_id(value) -> bool:
 
 
 def valid_email(value) -> bool:
-    return isinstance(value, str) and len(value) <= 254 and bool(_EMAIL.fullmatch(value.strip()))
+    return email_address.is_valid(value)
 
 
 def email_hash(tenant_id, email) -> str:

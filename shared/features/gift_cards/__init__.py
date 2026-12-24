@@ -40,7 +40,7 @@ import boto3
 from boto3.dynamodb.conditions import Attr, Key
 from botocore.exceptions import ClientError
 
-from shared import dynamo
+from shared import dynamo, email_address
 
 FEATURE_ID = "gift-cards"
 FEATURE_KEY = "giftCards"
@@ -61,7 +61,6 @@ PAGE = 50
 ALPHABET = "0123456789ABCDEFGHJKMNPQRSTVWXYZ"  # Crockford base32
 _CROCKFORD = {**{c: c for c in ALPHABET}, "I": "1", "L": "1", "O": "0"}
 _ID = re.compile(r"[0-9A-Za-z_-]{8,80}")
-_EMAIL = re.compile(r"[^@\s]+@[^@\s]+\.[^@\s]+")
 
 
 class GiftCardError(Exception):
@@ -110,7 +109,7 @@ def valid_id(value) -> bool:
 
 
 def valid_email(value) -> bool:
-    return isinstance(value, str) and len(value) <= 254 and bool(_EMAIL.fullmatch(value.strip()))
+    return email_address.is_valid(value)
 
 
 def email_hash(tenant_id, email) -> str:

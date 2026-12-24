@@ -134,8 +134,8 @@ location and forwards the restaurant's number.
   system and messages, minimum 512 tokens, up to 4 checkpoints, 5 minute TTL; a checkpoint under the
   minimum is accepted and not cached. `PHONE_AGENT_PROMPT_CACHE=off` sends none; a ValidationException on
   a request with checkpoints is retried at once without them and caching stays off in that container.
-- **Per-turn log line** (`session.turn_log`, EMF, no transcript text): metrics `TurnLatencyMs` and
-  `TurnRounds` as before; as plain fields (no new metric) `modelMs`, `toolMs`, `agentMs`, `totalMs`,
+- **Per-turn log line** (`session.turn_log`, EMF, no transcript text): metrics `TurnLatencyMs`
+  (`ToolTurnLatencyMs` for a turn that ran tools, each with its own alarm) and `TurnRounds`; as plain fields (no new metric) `modelMs`, `toolMs`, `agentMs`, `totalMs`,
   `rounds`, `cacheReadTokens`, `cacheWriteTokens`, `cut`, `error`, `tools`, `held`, `lang`, `from`,
   `switched`, `reason` (same, explicit, asked, strong, repeated, hint, short, dwell, uncertain,
   unsupported, capped, error), `ask`, `unsupported`. Logs Insights: `filter event = "phoneTurn"`.

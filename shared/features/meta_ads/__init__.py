@@ -4,7 +4,8 @@ kill-switch sweep).
 
 Table `<prefix>meta-ads` (META_ADS_TABLE_NAME), partition `TENANT#<t>`:
 
-    CONNECTION                          status, assets, dsa, monthlyCapSek, paused
+    CONNECTION                          status, assets, dsa, monthlyCapSek, paused,
+                                        capPausePending {month, at} (cap pause not done)
     OAUTH#<state>                       sub, ttl (+10 min)
     CAMPAIGN#<campaignId>               the campaign and its Meta ids
     INSIGHT#<campaignId>#<yyyy-mm-dd>   one day of Meta numbers + our attribution
@@ -188,6 +189,17 @@ def get_connection(tenant_id) -> Optional[dict]:
     return table().get_item(Key=connection_key(tenant_id), ConsistentRead=True).get("Item")
 
 
+def mark_needs_reauth(tenant_id) -> None:
+    """Meta refused the tenant's token: Annonser asks the owner to connect again."""
+    try:
+        table().update_item(Key=connection_key(tenant_id), UpdateExpression="SET #s = :r",
+                            ConditionExpression="#s = :c", ExpressionAttributeNames={"#s": "status"},
+                            ExpressionAttributeValues={":r": "needs_reauth", ":c": "connected"})
+    except ClientError as exc:
+        if not dynamo.conditional_failed(exc):
+            raise
+
+
 def blocked_by(tenant_id, connection=None) -> Optional[str]:
     """'kill_switch' when the platform switch or the operator's per-tenant
     pause is on, else None."""
@@ -221,9 +233,14 @@ def committed_ore(tenant_id, month=None, exclude=None) -> int:
     return total
 
 
+def monthly_cap_sek(connection) -> int:
+    """The owner's monthly cap, never above the platform ceiling."""
+    return min(int((connection or {}).get("monthlyCapSek") or DEFAULT_MONTHLY_CAP_SEK),
+               platform_settings()["maxMonthlyCapSek"])
+
+
 def check_cap(tenant_id, connection, budget_sek, exclude=None) -> None:
-    cap_sek = int((connection or {}).get("monthlyCapSek") or DEFAULT_MONTHLY_CAP_SEK)
-    cap_sek = min(cap_sek, platform_settings()["maxMonthlyCapSek"])
+    cap_sek = monthly_cap_sek(connection)
     if committed_ore(tenant_id, exclude=exclude) + int(budget_sek) * 100 > cap_sek * 100:
         raise AdsError(409, "cap_exceeded")
 
@@ -396,13 +413,16 @@ def pause_campaign(tenant_id, item, by: str, token=None) -> Optional[dict]:
     return answer["Attributes"]
 
 
-def pause_all(tenant_id, by: str) -> int:
-    """Pauses every active campaign. One campaign whose pause fails does not
+def pause_all(tenant_id, by: str, activated_until=None) -> int:
+    """Pauses every active campaign (with `activated_until`: only those
+    activated by that time). One campaign whose pause fails does not
     stop the others; the first error is raised after all were tried."""
     token = get_token(tenant_id)
     count, first_error = 0, None
     for item in campaigns(tenant_id):
         if item.get("status") != "active":
+            continue
+        if activated_until and (item.get("activatedAt") or "") > activated_until:
             continue
         try:
             if pause_campaign(tenant_id, item, by, token):

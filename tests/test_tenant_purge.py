@@ -9,6 +9,7 @@ from pathlib import Path
 
 import boto3
 import pytest
+from botocore.exceptions import ClientError
 from moto import mock_aws
 
 from shared import dynamo as shared_dynamo
@@ -222,12 +223,12 @@ def test_due_tenant_is_purged_and_neighbour_untouched(env):
     assert count(t["tenant"], "STRIPE_ACCOUNT#acct_gone") == 1
     assert t["tenant"].get_item(Key={"PK": f"TENANT#{KEEP}", "SK": "PROFILE"})["Item"]["status"] == "active"
 
-    mail = env["sns"].calls
-    assert len(mail) == 1 and "Deleted: Restaurang gone" in mail[0]["Message"]
+    # a clean deletion needs nobody: no mail
+    assert env["sns"].calls == []
 
-    # nothing left to do: a second run is a no-op and sends nothing
+    # nothing left to do: a second run is a no-op
     assert env["app"].handler({}, Context())["purged"] == []
-    assert len(env["sns"].calls) == 1
+    assert env["sns"].calls == []
 
 
 def test_not_due_and_not_offboarded_are_left_alone(env):
@@ -247,7 +248,7 @@ def test_offboarded_without_date_gets_one_with_a_grace_period(env):
     get = lambda tid: env["t"]["tenant"].get_item(Key={"PK": f"TENANT#{tid}", "SK": "PROFILE"})["Item"]
     assert get(GONE)["purgeAt"] == "2026-10-27T02:00:00Z"                 # long ago: today + 7 days
     assert get(KEEP)["purgeAt"] == _iso(NOW - timedelta(days=10) + timedelta(days=90)).replace(".000", "")
-    assert "Scheduled: Restaurang old" in env["sns"].calls[0]["Message"]
+    assert env["sns"].calls == []
     assert count(env["t"]["test-reservation"], f"LOCATION#{LOC_GONE}") == 30
 
 
@@ -284,10 +285,11 @@ def test_domains_auto_renew_off_and_unused_zone_deleted(env, monkeypatch):
     rows = {i["SK"] for i in t["tenant"].query(KeyConditionExpression="PK = :p",
                                                ExpressionAttributeValues={":p": f"TENANT#{GONE}"})["Items"]}
     assert rows == {"PROFILE", "ZONE#bought.se", "ZONE#connected.se", "DOMAIN#www.stuck.se"}
-    message = env["sns"].calls[0]["Message"]
-    assert "bought.se: registered through Booqy, kept for the restaurant" in message
-    assert "Hosted zones kept: connected.se (still points at it)" in message
-    assert "www.stuck.se is still attached" in message
+    [mail] = env["sns"].calls
+    assert mail["Subject"] == "dev: tenant data deleted, 2 thing(s) to do"
+    assert "connected.se: hosted zone kept (still points at it)" in mail["Message"]
+    assert "www.stuck.se is still attached" in mail["Message"]
+    assert "transfer-out" not in mail["Message"]                          # dev
 
 
 def test_a_simulated_order_never_calls_route_53_and_goes(env, monkeypatch):
@@ -305,7 +307,9 @@ def test_a_simulated_order_never_calls_route_53_and_goes(env, monkeypatch):
     rows = {i["SK"] for i in t["tenant"].query(KeyConditionExpression="PK = :p",
                                                ExpressionAttributeValues={":p": f"TENANT#{GONE}"})["Items"]}
     assert rows == {"PROFILE"}
-    assert "sim-bought.se: simulated order, nothing registered" in env["sns"].calls[0]["Message"]
+    assert env["sns"].calls == []
+    stone = t["tenant"].get_item(Key={"PK": f"TENANT#{GONE}", "SK": "PROFILE"})["Item"]
+    assert "sim-bought.se: simulated order, nothing registered" in stone["purgeSummary"]["notes"]
 
 
 def test_protected_zone_is_never_deleted(env, monkeypatch):
@@ -491,6 +495,38 @@ def test_a_test_customers_two_sandbox_builds_are_deleted_too(env, monkeypatch):
     assert left == ["_platform/robots.txt", f"dev/sites/{KEEP}/index.html", f"main/sites/{KEEP}/index.html"]
     stone = env["t"]["tenant"].get_item(Key={"PK": f"TENANT#{GONE}", "SK": "PROFILE"})["Item"]
     assert stone["purgeSummary"]["siteFiles"] == 2
+
+
+def test_in_prod_a_bought_domain_asks_for_the_transfer_code_handover(env, monkeypatch):
+    monkeypatch.setenv("ENVIRONMENT", "prod")
+    seed_tenant(env, GONE, LOC_GONE, status="offboarded", purge_at=NOW - timedelta(hours=1), slug="gone")
+    env["t"]["tenant"].put_item(Item={"PK": f"TENANT#{GONE}", "SK": "ZONE#bought.se", "domain": "bought.se",
+                                      "mode": "register"})
+    env["app"].handler({}, Context())
+    [mail] = env["sns"].calls
+    assert "bought.se: give the restaurant the transfer-out code" in mail["Message"]
+
+
+def test_a_failure_is_mailed_once_a_day_and_again_if_the_mail_failed(env, monkeypatch):
+    seed_tenant(env, GONE, LOC_GONE, status="offboarded", purge_at=NOW - timedelta(hours=1), slug="gone")
+
+    def broken(*_):
+        raise RuntimeError("S3 is down")
+
+    def refused(**_):
+        raise ClientError({"Error": {"Code": "InternalError", "Message": "x"}}, "Publish")
+
+    monkeypatch.setattr(env["app"], "_purge_images", broken)
+    with monkeypatch.context() as m:
+        m.setattr(env["sns"], "publish", refused)
+        env["app"].handler({}, Context())
+    env["app"].handler({}, Context())                                     # not marked: mailed now
+    monkeypatch.setattr(env["app"], "now_utc", lambda: NOW + timedelta(hours=1))
+    assert env["app"].handler({}, Context())["failed"] == [GONE]
+    assert len(env["sns"].calls) == 1
+    monkeypatch.setattr(env["app"], "now_utc", lambda: NOW + timedelta(days=1))
+    env["app"].handler({}, Context())
+    assert len(env["sns"].calls) == 2
 
 
 def test_a_failed_transfer_in_is_not_handed_over(env, monkeypatch):

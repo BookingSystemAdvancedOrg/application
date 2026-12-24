@@ -361,6 +361,14 @@ def test_unknown_number_and_bad_signatures(live):
     assert webhook(live, "telephony", [], auth=False)[0] == 404
 
 
+@pytest.mark.parametrize("path", ["voice", "telephony"])
+def test_a_binary_webhook_body_is_a_404_not_a_crash(live, path):
+    out = live.live.handler({"routeKey": "$default", "rawPath": f"/public/phone-agent/{path}/webhook",
+                             "headers": {}, "requestContext": {"http": {"method": "POST"}},
+                             "body": "/9j/4AAQ", "isBase64Encoded": True})
+    assert out["statusCode"] == 404
+
+
 # --- disclosure, lifecycle, metering ---------------------------------------------------------------
 
 def test_disclosure_repeated_when_interrupted_and_in_a_new_language(live):
@@ -405,13 +413,19 @@ def test_disclosure_evidence_keeps_a_diverging_provider_text(live):
     assert calls_normalized("Hej, du pratar med Sara!") == calls_normalized("  hej  du PRATAR med sara ")
 
 
-def test_two_end_webhooks_meter_once(live):
+def billed_metrics(capsys):
+    lines = [json.loads(x) for x in capsys.readouterr().out.splitlines() if x.startswith('{"_aws"')]
+    return [x["BilledMinutes"] for x in lines if "BilledMinutes" in x]
+
+
+def test_two_end_webhooks_meter_once(live, capsys):
     phone = Phone(live)
     phone.hang_up(minutes=3)
     phone.event("call_ended")
     webhook(live, "telephony", [{"kind": "ended", "call_ref": phone.ref, "to": NUMBER}])
     assert len(ended(live)) == 1
     assert pa.usage(TENANT_A, "2026-11-24")["minutes"] == 3
+    assert billed_metrics(capsys) == [3]                                 # the spend alarm counts them once too
 
 
 def test_max_call_length_ends_and_processes_once(live):
@@ -423,12 +437,15 @@ def test_max_call_length_ends_and_processes_once(live):
     assert jobs.sweep(live.clock.value)["processed"] == 0                # nothing left for the sweep
 
 
-def test_sweep_ends_a_stuck_call(live):
+def test_sweep_ends_a_stuck_call(live, capsys):
     phone = Phone(live)
     jobs = __import__("test_phone_agent_support").load("phone-agent-jobs")
     jobs._clients["voice"] = live.voice
     assert jobs.sweep(live.clock.value.replace(minute=10)) == {"ended": 1, "processed": 1}
     assert phone.row()["status"] == "processed" and ("end", phone.ref, "max_length") in live.voice.calls
+    assert billed_metrics(capsys) == [int(phone.row()["billedMinutes"])] != [0]   # no end webhook: still counted
+    jobs.sweep(live.clock.value.replace(minute=15))
+    assert billed_metrics(capsys) == []
 
 
 def test_turn_endpoint_refuses_wrong_key_and_unknown_calls(live):

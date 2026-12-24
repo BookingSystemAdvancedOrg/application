@@ -269,3 +269,33 @@ def test_all_drains_every_queue_within_the_budget(env):
 
     assert stats["replayed"] == 2
     assert _left(sqs, urls["lifecycle_stream"]) + _left(sqs, urls["scheduled_invocation"]) == 2
+
+
+def test_a_give_up_mail_that_fails_is_logged_for_the_alarm_and_the_message_parked(env, caplog):
+    app, sqs, urls = env
+    url = urls["notification_stream"]
+    sqs.send_message(QueueUrl=url, MessageBody=json.dumps(_pointer()))
+
+    def refuse(**kw):
+        raise RuntimeError("SNS unavailable")
+    app.sns.publish = refuse
+
+    message = _received(sqs, url, 4)
+    assert app.process("notification_stream", message) == "escalated"
+    # infrastructure monitoring/alerts filters the log on exactly this term
+    line = json.loads(next(r.getMessage() for r in caplog.records if "escalation_failed" in r.getMessage()))
+    assert line == {"dlqReplay": "escalation_failed", "queue": "notification_stream", "messageId": message["MessageId"]}
+    assert _left(sqs, url) == 1
+
+
+def test_give_ups_are_escalated_before_slow_redeliveries(env, monkeypatch):
+    app, _, _ = env
+    batch = [{"MessageId": str(n), "Attributes": {"ApproximateReceiveCount": str(n)}} for n in (1, 4, 2)]
+    pages = [{"Messages": batch}, {}]
+    seen = []
+    monkeypatch.setattr(app.sqs, "receive_message", lambda **kw: pages.pop(0))
+    monkeypatch.setattr(app, "process", lambda name, m: seen.append(m["MessageId"]) or "replayed")
+
+    app.handler({"queue": "notification_stream"}, Context())
+
+    assert seen == ["4", "2", "1"]

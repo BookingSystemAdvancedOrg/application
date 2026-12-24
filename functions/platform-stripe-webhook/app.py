@@ -39,9 +39,10 @@ PURPOSE:
                                            (ex VAT), past-due bookkeeping on
                                            PROFILE.billing (cleared only when
                                            no failed invoice is left)
-      invoice.payment_failed            -> also an immediate email to the
+      invoice.payment_failed            -> prod: once Stripe has stopped
+                                           retrying, an email to the
                                            operators (ALERT_TOPIC_ARN), once
-                                           per invoice and attempt
+                                           per invoice
       invoice.payment_action_required   -> the ledger row and an operator
                                            alert (the card needs 3-D Secure)
       checkout.session.completed        -> a card added in Booqy Admin or from
@@ -187,8 +188,8 @@ def _alert_ops(tenant_id, invoice, step, headline):
     row first (never twice for the same invoice and step); released when
     anything after the claim fails, so Stripe's redelivery tries again."""
     topic = os.environ.get("ALERT_TOPIC_ARN")
-    if not topic:
-        return False
+    if not topic or os.environ.get("ENVIRONMENT") != "prod":
+        return False     # dev only sees Stripe test payments
     # Read before the claim: a failed read leaves nothing claimed.
     name, slug = billing.tenant_name(tenant_id)
     if not billing.claim_alert(tenant_id, invoice, step):
@@ -265,7 +266,9 @@ def _billing(evt):
             billing.forget_failed_invoice(tenant_id, customer_id, obj["id"])
         elif kind == "invoice.payment_failed" and not settled:
             billing.mark_payment(tenant_id, customer_id, paid=False, when=when, invoice_id=obj.get("id"))
-            if _alert_ops(tenant_id, obj, f"Fail{obj.get('attempt_count') or 1}", "card payment failed"):
+            # While Stripe still retries there is nothing to do (ops_reminder follows up).
+            if not obj.get("next_payment_attempt") and _alert_ops(
+                    tenant_id, obj, "FailFinal", "card payment failed, Stripe has stopped retrying"):
                 result += ":alerted"
         elif kind == "invoice.payment_action_required" and not settled:
             if _alert_ops(tenant_id, obj, "Action", "card payment needs the restaurant's approval (3-D Secure)"):

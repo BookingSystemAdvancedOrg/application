@@ -321,9 +321,25 @@ def test_every_turn_logs_one_latency_line_without_the_transcript(live, capsys):
         assert key in line, key
     assert line["rounds"] == 2 and line["tools"] == 1 and line["lang"] == "sv" and line["switched"] is False
     assert line["totalMs"] >= line["agentMs"] >= 0 and line["modelMs"] >= 0 and line["toolMs"] >= 0
-    assert {m["Name"] for m in line["_aws"]["CloudWatchMetrics"][0]["Metrics"]} == {"TurnLatencyMs", "TurnRounds"}
+    assert {m["Name"] for m in line["_aws"]["CloudWatchMetrics"][0]["Metrics"]} == {"ToolTurnLatencyMs", "TurnRounds"}
+    assert line["ToolTurnLatencyMs"] == line["agentMs"] and "TurnLatencyMs" not in line
     assert line["_aws"]["CloudWatchMetrics"][0]["Dimensions"] == [[]]          # no new metrics, no cost
     assert "öppet" not in json.dumps(line) and "tio ikväll" not in out
+
+
+def test_a_turn_without_tools_has_its_own_latency_metric(live, capsys):
+    record(live, [Turn(text="[sv] Vi har öppet till tio ikväll.")])
+    Phone(live).say("Hej, hur länge har ni öppet ikväll?")
+    (line,) = turn_lines(capsys.readouterr().out)
+    assert {m["Name"] for m in line["_aws"]["CloudWatchMetrics"][0]["Metrics"]} == {"TurnLatencyMs", "TurnRounds"}
+    assert line["tools"] == 0 and "ToolTurnLatencyMs" not in line
+
+
+def test_a_cut_turn_emits_the_metric_the_alarm_reads(capsys):
+    session._after_cut(agent.TurnResult("Jag kollar fortfarande.", [], 8000, cut=True), {}, False)
+    line = json.loads(capsys.readouterr().out)
+    assert line["TurnCut"] == 1 and line["_aws"]["CloudWatchMetrics"][0]["Dimensions"] == [[]]
+    assert line["_aws"]["CloudWatchMetrics"][0]["Namespace"] == "Booqy/PhoneAgent"
 
 
 def test_the_turn_engine_measures_model_and_tool_time():

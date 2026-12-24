@@ -82,8 +82,11 @@ PURPOSE:
     never loses them.
 
     Every step is idempotent and recomputed fields are simply overwritten:
-    a run that stops halfway is finished by the next one. One email through
-    the alert topic per run with warnings.
+    a run that stops halfway is finished by the next one. Every warning is
+    kept on the job row; the alert topic gets an email only for what does not
+    heal (an unreadable AWS invoice, once; a day a Rebuild stored without
+    cost) and for what the nightly run also warned about the day before
+    (PLATFORM / JOB#warnings).
 
     One-time migration (PLATFORM / MIGRATION#cost-usd): the first nightly
     run that finds no marker recomputes every day since the first month in
@@ -122,6 +125,7 @@ from decimal import ROUND_HALF_UP, Decimal
 
 import boto3
 from boto3.dynamodb.conditions import Key
+from botocore.config import Config
 from botocore.exceptions import BotoCoreError, ClientError
 
 from shared import dynamo, finance, orders, reservations
@@ -142,6 +146,7 @@ FREE_PLAN_ID = "free"     # Booqy Console's Free plan: no monthly charge
 MICRO = Decimal("0.000001")     # allocated USD per customer, location and day
 NANO = Decimal("0.0000000001")  # Cost Explorer's own precision
 FX_SERIES = "SEKUSDPMI"         # Riksbank: SEK per 1 USD, daily mid rate
+FX_ATTEMPTS = 3
 FX_URL = "https://api.riksbank.se/swea/v1/Observations/{series}/{start}/{end}"
 FX_SOURCE = "Riksbank SEKUSDPMI"
 MIGRATION_SK = "MIGRATION#cost-usd"
@@ -150,10 +155,26 @@ INVOICE_MONTHS_BACK = 3         # AWS invoices: the current month and the 3 befo
 _clients = {}
 
 
+class Note(str):
+    """A run warning. `key` is the stable kind that must be there two days in a
+    row before it is mailed (None: never); `now` mails at once."""
+
+    def __new__(cls, key, text, now=False):
+        note = super().__new__(cls, text)
+        note.key, note.now = key, now
+        return note
+
+    def __getnewargs__(self):      # boto3 copies the job row
+        return self.key, str(self), self.now
+
+
 def _client(service, region=None):
     key = (service, region)
     if key not in _clients:
-        _clients[key] = boto3.client(service, region_name=region) if region else boto3.client(service)
+        kwargs = {"region_name": region} if region else {}
+        if service == "ce":
+            kwargs["config"] = Config(retries={"mode": "standard", "max_attempts": 5})
+        _clients[key] = boto3.client(service, **kwargs)
     return _clients[key]
 
 
@@ -359,14 +380,14 @@ def _run_query(groups, start, end, warnings):
         if status == "Complete":
             break
         if status in ("Failed", "Cancelled", "Timeout", "Unknown"):
-            warnings.append(f"request count query {status.lower()} for {len(groups)} log groups")
+            warnings.append(Note("requests", f"request count query {status.lower()} for {len(groups)} log groups"))
             return None
         if time.monotonic() > deadline:
             try:
                 logs.stop_query(queryId=query_id)
             except ClientError:
                 pass
-            warnings.append(f"request count query took too long for {len(groups)} log groups")
+            warnings.append(Note("requests", f"request count query took too long for {len(groups)} log groups"))
             return None
         time.sleep(1)
     counts = {}
@@ -470,7 +491,7 @@ def fetch_cost(days, warnings):
             if not token:
                 break
     except (BotoCoreError, ClientError) as exc:
-        warnings.append(f"Cost Explorer: {exc}")
+        warnings.append(Note("cost-explorer", f"Cost Explorer: {exc}"))
         return None
     return out
 
@@ -488,11 +509,16 @@ def fetch_rates(days, warnings):
         return {}
     first, last = min(days), max(days)
     start = (_parse_day(first) - timedelta(days=10)).isoformat()
-    try:
-        rows = _http_json(FX_URL.format(series=FX_SERIES, start=start, end=last))
-    except (urllib.error.URLError, OSError, ValueError) as exc:
-        warnings.append(f"USD/SEK rate (Riksbank) unavailable, the margin uses the last stored rate: {exc}")
-        return {}
+    for attempt in range(FX_ATTEMPTS):
+        try:
+            rows = _http_json(FX_URL.format(series=FX_SERIES, start=start, end=last))
+            break
+        except (urllib.error.URLError, OSError, ValueError) as exc:
+            if attempt == FX_ATTEMPTS - 1:
+                warnings.append(Note("fx", "USD/SEK rate (Riksbank) unavailable, the margin uses the last "
+                                           f"stored rate: {exc}"))
+                return {}
+            time.sleep(2 ** attempt)
     observed = []
     for row in rows if isinstance(rows, list) else []:
         try:
@@ -906,7 +932,7 @@ def pull_invoices(today, warnings):
     try:
         client = invoicing_client()
     except (BotoCoreError, ClientError) as exc:
-        warnings.append(f"AWS invoices: could not reach the Invoicing API: {exc}")
+        warnings.append(Note("invoicing", f"AWS invoices: could not reach the Invoicing API: {exc}"))
         return 0
     table = dynamo.table(os.environ["FINANCE_TABLE_NAME"])
     pulled_at, stored = _iso(now_utc()), 0
@@ -915,7 +941,7 @@ def pull_invoices(today, warnings):
         try:
             summaries = _list_invoices(client, account_id, year, month)
         except (BotoCoreError, ClientError) as exc:
-            warnings.append(f"AWS invoices for {key}: {exc}")
+            warnings.append(Note("invoicing", f"AWS invoices for {key}: {exc}"))
             continue
         seen = set()
         charges = [s for s in summaries                                  # a receipt is no charge
@@ -928,15 +954,16 @@ def pull_invoices(today, warnings):
                 stored += 1
             except (ArithmeticError, KeyError, TypeError, ValueError, AttributeError) as exc:
                 # keep what an earlier run stored for it
-                warnings.append(f"AWS invoice {invoice_id} ({key}) could not be read: {exc}")
+                warnings.append(Note(f"invoice-unreadable:{invoice_id}",
+                                     f"AWS invoice {invoice_id} ({key}) could not be read: {exc}", now=True))
             except (BotoCoreError, ClientError) as exc:
-                warnings.append(f"AWS invoice {invoice_id} ({key}) could not be stored: {exc}")
+                warnings.append(Note("invoicing", f"AWS invoice {invoice_id} ({key}) could not be stored: {exc}"))
         try:
             for sk in _stored_invoice_keys(key):
                 if sk not in seen:
                     table.delete_item(Key={"PK": "PLATFORM", "SK": sk})
         except (BotoCoreError, ClientError) as exc:
-            warnings.append(f"AWS invoices for {key}: could not remove stale rows: {exc}")
+            warnings.append(Note("invoicing", f"AWS invoices for {key}: could not remove stale rows: {exc}"))
     return stored
 
 
@@ -973,8 +1000,10 @@ def _remaining_ms(context):
         return 10 ** 9
 
 
-def _continue(context, days, round_no, migration=False):
-    payload = {"from": days[0], "to": days[-1], "round": round_no + 1}
+def _continue(context, days, round_no, migration=False, scheduled=False, warnings=()):
+    payload = {"from": days[0], "to": days[-1], "round": round_no + 1, "scheduled": scheduled,
+               # mailed-at-once ones first: the cap (async payload size) must not drop them
+               "warnings": [[w.key, w[:500], w.now] for w in sorted(warnings, key=lambda w: not w.now)][:200]}
     if migration:
         payload["migration"] = True
     _client("lambda").invoke(
@@ -983,19 +1012,72 @@ def _continue(context, days, round_no, migration=False):
 
 
 def _notify(subject, lines):
+    """False when the email could not be sent."""
     topic = os.environ.get("ALERT_TOPIC_ARN")
     if not topic:
-        return
+        return True
     try:
         _client("sns").publish(TopicArn=topic, Subject=subject[:100], Message="\n".join(lines))
     except (BotoCoreError, ClientError):
         logger.warning("could not publish the finance-rollup summary", exc_info=True)
+        return False
+    return True
+
+
+def _claim_invoice_alert(key):
+    """One mail per unreadable invoice: it stays unreadable every night."""
+    try:
+        dynamo.table(os.environ["FINANCE_TABLE_NAME"]).put_item(
+            Item={"PK": "PLATFORM", "SK": f"JOB#alerted#{key}", "at": _iso(now_utc())},
+            ConditionExpression="attribute_not_exists(PK)")
+    except ClientError as exc:
+        if exc.response["Error"]["Code"] == "ConditionalCheckFailedException":
+            return False
+        logger.warning("could not mark the invoice alert", exc_info=True)
+    return True
+
+
+def _release_invoice_alerts(mail):
+    for w in mail:
+        if w.now and w.key:
+            try:
+                dynamo.table(os.environ["FINANCE_TABLE_NAME"]).delete_item(
+                    Key={"PK": "PLATFORM", "SK": f"JOB#alerted#{w.key}"})
+            except (BotoCoreError, ClientError):
+                logger.warning("could not release the invoice alert", exc_info=True)
+
+
+def _seen_yesterday(today, keys):
+    """Stores today's warning keys of a scheduled run; returns yesterday's.
+    When the row cannot be read or written, every key counts as seen."""
+    table = dynamo.table(os.environ["FINANCE_TABLE_NAME"])
+    key = {"PK": "PLATFORM", "SK": "JOB#warnings"}
+    yesterday, today = (today - timedelta(days=1)).isoformat(), today.isoformat()
+    try:
+        days = (table.get_item(Key=key, ConsistentRead=True).get("Item") or {}).get("days") or {}
+        table.put_item(Item={**key, "days": {yesterday: days.get(yesterday) or [],
+                                             today: sorted(set(days.get(today) or []) | keys)}})
+    except (BotoCoreError, ClientError):
+        logger.warning("could not keep the warning keys", exc_info=True)
+        return keys
+    return set(days.get(yesterday) or [])
+
+
+def _to_mail(warnings, today, scheduled):
+    """The warnings a person has to act on: what does not heal, and on the
+    nightly run what was already there the day before."""
+    keys = {w.key for w in warnings if w.key and not w.now}
+    repeated = _seen_yesterday(today, keys) if scheduled and keys else set()
+    return [w for w in warnings
+            if (w.now and (not w.key or _claim_invoice_alert(w.key))) or (not w.now and w.key in repeated)]
 
 
 def handler(event, context):
     event = event if isinstance(event, dict) else {}
     started = now_utc()
     migration = bool(event.get("migration"))
+    # The nightly run, also as its continuations (they carry from/to).
+    scheduled = bool(event.get("scheduled")) or not (event.get("from") or event.get("to"))
     if not event.get("from") and not event.get("to") and not migration_done():
         first = first_stored_day()
         if first:
@@ -1004,7 +1086,7 @@ def handler(event, context):
             mark_migrated(None, None)
     usage_days, cost_days = window(event, started.date())
     round_no = int(event.get("round") or 0)
-    warnings, done, skipped = [], [], []
+    warnings, done, skipped = [Note(*w) for w in event.get("warnings") or []], [], []
     allocation = _allocation()
 
     rates = fetch_rates(sorted(set(usage_days) | set(cost_days)), warnings)
@@ -1020,7 +1102,7 @@ def handler(event, context):
     try:
         invoices = pull_invoices(started.date(), warnings)
     except Exception as exc:  # noqa: BLE001 - the invoices never stop the rollup
-        warnings.append(f"AWS invoices: {exc}")
+        warnings.append(Note("invoicing", f"AWS invoices: {exc}"))
         logger.exception("finance-rollup could not store the AWS invoices")
 
     tenants = list_tenants()
@@ -1031,8 +1113,8 @@ def handler(event, context):
     for i, day in enumerate(days):
         if i and _remaining_ms(context) < HANDOVER_MS:
             handed_over = days[i:]
-            _continue(context, handed_over, round_no, migration)
-            warnings.append(f"continued in a new run for {handed_over[0]}..{handed_over[-1]}")
+            _continue(context, handed_over, round_no, migration, scheduled, warnings)
+            logger.info(json.dumps({"continued": [handed_over[0], handed_over[-1]]}))
             break
         fx = rates.get(day)
         if cost is not None and day in cost:
@@ -1041,7 +1123,9 @@ def handler(event, context):
             by_service, stored_fx = stored_cost(day)
             fx = fx or stored_fx
             if by_service is None:
-                warnings.append(f"no cost known for {day} (Cost Explorer unavailable); cost set to 0")
+                # The nightly run pulls the day again; a Rebuild does not.
+                warnings.append(Note(None, f"no cost known for {day} (Cost Explorer unavailable); cost set to 0",
+                                     now=not scheduled))
                 by_service = {}
         if fx is None:
             if fallback_rate is None:
@@ -1051,22 +1135,25 @@ def handler(event, context):
             process_day(day, tenants, by_service, fx, allocation, warnings, skipped, plans, locations)
             done.append(day)
         except (BotoCoreError, ClientError) as exc:
-            warnings.append(f"{day}: {exc} (not stored, the next run computes it again)")
+            warnings.append(Note("day-failed", f"{day}: {exc} (not stored, the next run computes it again)"))
             logger.exception("finance-rollup failed on %s", day)
 
     if skipped:
         skipped = sorted(set(skipped))
         span = skipped[0] if len(skipped) == 1 else f"{skipped[0]} to {skipped[-1]}"
-        warnings.append(f"request counts not available for {span} ({len(skipped)} day(s)): older than the "
-                        f"{_env_int('LOG_RETENTION_DAYS', 30)}-day log retention or before the logs existed; "
-                        "the counts an earlier run stored are kept, cost, bookings and orders are complete")
+        warnings.append(Note(None, f"request counts not available for {span} ({len(skipped)} day(s)): older than "
+                                   f"the {_env_int('LOG_RETENTION_DAYS', 30)}-day log retention or before the logs "
+                                   "existed; the counts an earlier run stored are kept, cost, bookings and orders "
+                                   "are complete"))
+    warnings = list({str(w): w for w in warnings}.values())     # a continuation repeats some
     if migration and not handed_over and cost is not None and done:
         mark_migrated(event.get("from") or done[0], done[-1])
     write_job(started, days, warnings, done)
     summary = {"days": done, "warnings": warnings, "round": round_no, "handedOver": handed_over,
                "migration": migration, "invoices": invoices}
     logger.info(json.dumps(summary, default=str))
-    if warnings and not handed_over:
-        _notify(f"[{os.environ.get('ENVIRONMENT', 'dev')}] finance-rollup: {len(warnings)} warning(s)",
-                [f"Days done: {', '.join(done) or '-'}", ""] + [f"- {w}" for w in warnings])
+    mail = [] if handed_over else _to_mail(warnings, started.date(), scheduled)
+    if mail and not _notify(f"[{os.environ.get('ENVIRONMENT', 'dev')}] finance-rollup: {len(mail)} warning(s)",
+                            [f"Days done: {', '.join(done) or '-'}", ""] + [f"- {w}" for w in mail]):
+        _release_invoice_alerts(mail)
     return summary

@@ -32,7 +32,7 @@ from datetime import datetime, timedelta, timezone
 from boto3.dynamodb.types import TypeDeserializer, TypeSerializer
 from botocore.exceptions import ClientError
 
-from shared import dynamo, table_names
+from shared import dynamo, email_address, table_names
 
 # --- status ------------------------------------------------------------------
 
@@ -65,7 +65,6 @@ MAX_TABLES = 6
 MAX_PARTY_SIZE = 50
 _NAME_MAX = 100
 _NOTES_MAX = 500
-_EMAIL = re.compile(r"[^@\s]+@[^@\s]+\.[^@\s]+")
 _E164 = re.compile(r"\+[1-9]\d{7,14}")
 _ID = re.compile(r"[0-9a-f]{32}")
 _DATE = re.compile(r"\d{4}-\d{2}-\d{2}")
@@ -290,14 +289,15 @@ def validate_party_size(value):
     return value
 
 
-def validate_guest(body, *, require_contact):
+def validate_guest(body, *, require_contact, stored_email=None):
     """Guest fields. Online bookings need name, email and phone; staff
-    bookings (phone / walk-in) need only a name."""
+    bookings (phone / walk-in) need only a name. An edit passes the stored_email,
+    which is kept even if it would not be accepted as new input."""
     name = _text(body, "name", required=True, max_length=_NAME_MAX)
     email = _text(body, "email", required=require_contact, max_length=254)
     if email is not None:
         email = email.lower()
-        if not _EMAIL.fullmatch(email):
+        if email != stored_email and not email_address.is_valid(email):
             raise ValueError("email must be a valid email address")
     raw_phone = body.get("phone")
     phone = None

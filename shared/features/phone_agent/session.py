@@ -15,28 +15,21 @@ from shared import dynamo
 from shared.features import phone_agent as pa
 from shared.features.phone_agent import agent, calls, copy, language
 from shared.features.phone_agent import locations as locations_mod
+from shared.features.phone_agent.metrics import NAMESPACE, metric
 from shared.features.phone_agent.tools import Executor
 
-NAMESPACE = "Booqy/PhoneAgent"
-
-
-def metric(name, value, unit="Count", **dims):
-    """CloudWatch Embedded Metric Format (a log line; no PutMetricData)."""
-    print(json.dumps({"_aws": {"Timestamp": int(time.time() * 1000), "CloudWatchMetrics": [{
-        "Namespace": NAMESPACE, "Dimensions": [list(dims)] if dims else [[]],
-        "Metrics": [{"Name": name, "Unit": unit}]}]}, name: value, **dims}))
-
-
 def turn_log(result, *, total_ms, lang, previous, decision, held=0):
-    """One log line per agent turn (EMF): the metrics TurnLatencyMs and
-    TurnRounds as before, and as plain fields (no new metric, no cost) the
+    """One log line per agent turn (EMF): the metrics TurnLatencyMs
+    (ToolTurnLatencyMs when the turn ran tools, which has its own alarm
+    threshold) and TurnRounds, and as plain fields (no new metric, no cost) the
     measured model, tool and total time, prompt cache tokens and the
     language decision. Never any transcript text."""
+    latency = "ToolTurnLatencyMs" if result.tool_calls else "TurnLatencyMs"
     print(json.dumps({
         "_aws": {"Timestamp": int(time.time() * 1000), "CloudWatchMetrics": [{
             "Namespace": NAMESPACE, "Dimensions": [[]],
-            "Metrics": [{"Name": "TurnLatencyMs", "Unit": "Milliseconds"}, {"Name": "TurnRounds", "Unit": "Count"}]}]},
-        "event": "phoneTurn", "TurnLatencyMs": result.latency_ms, "TurnRounds": result.rounds,
+            "Metrics": [{"Name": latency, "Unit": "Milliseconds"}, {"Name": "TurnRounds", "Unit": "Count"}]}]},
+        "event": "phoneTurn", latency: result.latency_ms, "TurnRounds": result.rounds,
         "modelMs": result.model_ms, "toolMs": result.tool_ms, "agentMs": result.latency_ms, "totalMs": int(total_ms),
         "rounds": result.rounds, "cacheReadTokens": result.cache_read, "cacheWriteTokens": result.cache_write,
         "cut": bool(result.cut), "error": bool(result.error), "tools": len(result.tool_calls), "held": int(held),

@@ -11,6 +11,7 @@ the sandbox host map, offboard and delete)."""
 
 import base64
 import json
+import urllib.error
 
 import boto3
 import jwt
@@ -30,6 +31,12 @@ TEST_ORG = "BooqyCustomersDev"
 TEST_ORG_ID = 356983507
 TEST_APP_ID = "5770798"
 TEST = "t-test-pasta"
+
+
+def _user(login):
+    if login == "nobody":
+        return 404, {"message": "Not Found"}
+    return 200, {"login": login, "type": "Organization" if login == "roma-webbyra" else "User"}
 
 
 class FakeGitHub:
@@ -70,6 +77,8 @@ class FakeGitHub:
 
     def handle(self, method, path, full, data):
         parts = path.split("/")
+        if parts[1] == "users":
+            return _user(parts[2])
         if parts[1] != "repos" or parts[2] != self.org:
             return 404, {"message": "Not Found"}       # only repos in the site org exist
         name = parts[3]
@@ -171,6 +180,9 @@ class FakeGitHubWorld:
                 return 201, json.dumps({"token": f"ghs_{org}"}).encode()
         parts = path.split("?")[0].split("/")
         org = parts[2] if len(parts) > 2 else ""
+        if parts[1] == "users":
+            status, payload = _user(org)
+            return status, json.dumps(payload).encode()
         if path == f"/repos/{ORG}/site-template/generate":
             target = data["owner"]
             if auth != f"ghs_{target}":
@@ -645,10 +657,43 @@ def test_status_invite_and_redeploy_in_prod(world):
     assert out["config"]["tenantId"] == PLAIN and "private_key" not in json.dumps(out)
     assert prod.handler({"action": "invite", "tenantId": PLAIN, "username": "@anna-dev"}, None)["result"] == "invited"
     assert gh.repos["site-roma"]["collaborators"] == {"anna-dev"}
-    with pytest.raises(prod.SiteRepoError, match="username"):
-        prod.handler({"action": "invite", "tenantId": PLAIN, "username": "a/b"}, None)
+    for typo in ("a/b", "anna dev", "nobody", "roma-webbyra"):
+        assert prod.handler({"action": "invite", "tenantId": PLAIN, "username": typo}, None) == {
+            "error": "unknown_github_user"}
+    assert gh.repos["site-roma"]["collaborators"] == {"anna-dev"}
+    del gh.repos["site-roma"]          # a missing repo or lost access still fails (and alarms)
+    with pytest.raises(prod.SiteRepoError, match="collaborators/anna-dev: 404"):
+        prod.handler({"action": "invite", "tenantId": PLAIN, "username": "anna-dev"}, None)
+    gh._repo("site-roma")
     assert prod.handler({"action": "redeploy", "tenantId": PLAIN}, None) == {
         "repo": "site-roma", "branch": "main", "result": "started"}
+
+
+@pytest.mark.parametrize("method, answers, calls, ok", [
+    ("GET", [502, None, 200], 3, True),
+    ("GET", [503, 503, 503], 3, False),
+    ("GET", [404], 1, False),
+    ("PUT", [502], 1, False),
+])
+def test_only_a_get_is_retried_through_a_github_blip(monkeypatch, method, answers, calls, ok):
+    fn = load_fn("site-repo", "site_repo_blip")
+    monkeypatch.setattr(fn, "_GET_BACKOFF_S", (0, 0))
+    seen = []
+
+    def transport(*_):
+        status = answers[len(seen)]
+        seen.append(status)
+        if status is None:
+            raise urllib.error.URLError("reset")
+        return status, b"{}" if status == 200 else b"<html>Bad gateway</html>"
+
+    gh = fn.GitHub("t", transport)
+    if ok:
+        assert gh.call(method, "/x") == (200, {})
+    else:
+        with pytest.raises(fn.SiteRepoError, match=f"{method} /x: {answers[-1]}"):
+            gh.call(method, "/x")
+    assert len(seen) == calls
 
 
 def test_an_offboarded_tenant_gets_no_new_repo(world):

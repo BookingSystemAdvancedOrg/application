@@ -62,7 +62,8 @@ import secrets
 import time
 
 from shared import bankid, safe_compare
-from shared.bankid import SigningNotConfigured, SigningRejected, SigningUnavailable  # noqa: F401 - re-exported
+from shared.bankid import (SigningNotConfigured, SigningRejected, SigningTransient,  # noqa: F401 - re-exported
+                           SigningUnavailable)
 from shared import super_context
 
 ROLES = ("restaurant", "customer")

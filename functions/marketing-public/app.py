@@ -55,7 +55,7 @@ from datetime import datetime, timezone
 
 from botocore.exceptions import BotoCoreError, ClientError
 
-from shared import bot_check, consent, dynamo, http, marketing as m, marketing_mail, request_guard, site, tenant
+from shared import bot_check, consent, dynamo, email_address, http, marketing as m, marketing_mail, request_guard, site, tenant
 from shared import marketing_offer as offer
 
 logger = logging.getLogger()
@@ -273,7 +273,7 @@ def _signup(event):
     if data.get("consent") is not True:
         raise ValueError("consent must be true")
     email = data.get("email")
-    if not m.valid_email(email):
+    if not email_address.is_valid(email):
         raise ValueError("email must be a valid email address")
     email = email.strip().lower()
     name = " ".join((data.get("name") if isinstance(data.get("name"), str) else "").split())[:80]

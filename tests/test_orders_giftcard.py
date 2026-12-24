@@ -3,10 +3,14 @@ is refused while giftCards is off, reserved through the checkout.giftcard
 hook when on, and given back once when the payment fails. Orders without a
 code go through exactly the same checkout as before."""
 
+import json
+from datetime import timedelta
+
 import pytest
 
 from hooks_fake import install_hook, no_hooks
 from test_orders import set_status, status_event
+from shared import feature_hooks
 from shared import orders as o
 from shared import stripe_client
 from shared import tenant as shared_tenant
@@ -148,6 +152,143 @@ def test_feature_failure_or_not_deployed_is_503(env, monkeypatch):
     no_hooks(monkeypatch)
     assert post_order(env, giftCardCode="ABCD")["statusCode"] == 503
     assert env["stripe"].calls == []
+
+
+REQUEST_ID = "a" * 32
+
+
+def _reverses(*answers):
+    """Reserves 10000; each reverse gets the next answer (None: the feature crashed)."""
+    left = list(answers)
+
+    def answer(request):
+        if request["op"] == "reserve":
+            return reserve(10000)(request)
+        return left.pop(0) or 1 / 0
+    return answer
+
+
+def _markers(caplog):
+    """The log lines the gift-card-reverse-failed alarm counts (infrastructure monitoring/silent-failures)."""
+    return [json.loads(r.getMessage()) for r in caplog.records if "reverse_failed" in r.getMessage()]
+
+
+GIVEN_BACK = {"ok": True, "reversedOre": 10000}
+REFUSED = {"ok": False, "status": 409, "code": "changed_retry"}
+
+
+@pytest.mark.parametrize("answers, codes", [
+    ((REFUSED, REFUSED), ["changed_retry"]),
+    ((None, None), ["hook_failed"]),
+    ((REFUSED, GIVEN_BACK), []),
+    ((None, GIVEN_BACK), []),
+    (({"ok": True, "reversedOre": 0, "code": "card_void"},), []),
+])
+def test_only_a_reverse_that_fails_twice_is_logged_for_the_alarm(env, monkeypatch, caplog, answers, codes):
+    giftcards_on(env)
+    calls = install_hook(monkeypatch, "gift-cards", "checkout.giftcard", _reverses(*answers))
+    env["stripe"].fail = stripe_client.StripeError(400, {"message": "bad", "code": "x"})
+    response = post_order(env, giftCardCode="ABCD")
+    assert response["statusCode"] == 503 and body_of(response) == {"error": "payment_unavailable"}
+    assert [c["op"] for c in calls] == ["reserve"] + ["reverse"] * len(answers)
+    assert _markers(caplog) == [{"giftCard": "reverse_failed", "orderId": calls[0]["orderId"], "code": code}
+                                for code in codes]
+
+
+def test_a_reverse_that_timed_out_is_not_tried_again(env, monkeypatch, caplog):
+    giftcards_on(env)
+    calls = install_hook(monkeypatch, "gift-cards", "checkout.giftcard", _reverses(None))
+    monkeypatch.setattr(env["m"]["create"], "_REVERSE_AGAIN_WITHIN", 0)
+    env["stripe"].fail = stripe_client.StripeError(400, {"message": "bad", "code": "x"})
+    assert post_order(env, giftCardCode="ABCD")["statusCode"] == 503
+    assert [c["op"] for c in calls] == ["reserve", "reverse"] and len(_markers(caplog)) == 1
+
+
+def test_repeat_after_a_rejected_checkout_that_was_given_back_never_reverses_again(env, monkeypatch, caplog):
+    giftcards_on(env)
+    calls = install_hook(monkeypatch, "gift-cards", "checkout.giftcard", _reverses(GIVEN_BACK))
+    env["stripe"].fail = stripe_client.StripeError(400, {"message": "bad", "code": "x"})
+    assert post_order(env, giftCardCode="ABCD", requestId=REQUEST_ID)["statusCode"] == 503
+    item = stored(env, calls[0]["orderId"])
+    assert item["status"] == "failed" and item["giftCard"]["reversedAt"] and item["giftCard"]["reversedOre"] == 10000
+
+    calls = install_hook(monkeypatch, "gift-cards", "checkout.giftcard", _reverses(None, None))
+    assert body_of(post_order(env, giftCardCode="ABCD", requestId=REQUEST_ID))["error"] == "changed_retry"
+    assert calls == [] and _markers(caplog) == []
+
+
+def test_repeat_after_a_rejected_checkout_still_debited_gives_it_back(env, monkeypatch, caplog):
+    giftcards_on(env)
+    calls = install_hook(monkeypatch, "gift-cards", "checkout.giftcard", _reverses(None, None))
+    env["stripe"].fail = stripe_client.StripeError(400, {"message": "bad", "code": "x"})
+    assert post_order(env, giftCardCode="ABCD", requestId=REQUEST_ID)["statusCode"] == 503
+    order_id = calls[0]["orderId"]
+    assert len(_markers(caplog)) == 1 and "reversedAt" not in stored(env, order_id)["giftCard"]
+
+    calls = install_hook(monkeypatch, "gift-cards", "checkout.giftcard", _reverses(GIVEN_BACK))
+    assert body_of(post_order(env, giftCardCode="ABCD", requestId=REQUEST_ID))["error"] == "changed_retry"
+    assert [c["op"] for c in calls] == ["reverse"] and stored(env, order_id)["giftCard"]["reversedAt"]
+
+
+def _order_without_checkout(env, monkeypatch):
+    """The POST died after writing the order: pending, the card debited, no Checkout Session."""
+    giftcards_on(env)
+    install_hook(monkeypatch, "gift-cards", "checkout.giftcard", reserve(10000))
+    order_id = body_of(post_order(env, giftCardCode="ABCD", requestId=REQUEST_ID))["orderId"]
+    item = stored(env, order_id)
+    o.dynamo.table(o.order_table()).update_item(Key={"PK": item["PK"], "SK": item["SK"]},
+                                                UpdateExpression="REMOVE checkoutSessionId")
+    return order_id
+
+
+def test_repeat_of_an_order_without_checkout_tries_the_reverse_twice(env, monkeypatch, caplog):
+    order_id = _order_without_checkout(env, monkeypatch)
+    calls = install_hook(monkeypatch, "gift-cards", "checkout.giftcard", _reverses(None, GIVEN_BACK))
+    response = post_order(env, giftCardCode="ABCD", requestId=REQUEST_ID)
+    assert response["statusCode"] == 409 and body_of(response)["error"] == "changed_retry"
+    assert [c["op"] for c in calls] == ["reverse", "reverse"] and _markers(caplog) == []
+    assert stored(env, order_id)["giftCard"]["reversedAt"]
+
+
+def test_failed_order_with_a_debited_card_is_logged_and_given_back_on_the_next_repeat(env, monkeypatch, caplog):
+    order_id = _order_without_checkout(env, monkeypatch)
+    install_hook(monkeypatch, "gift-cards", "checkout.giftcard", _reverses(None, None))
+    response = post_order(env, giftCardCode="ABCD", requestId=REQUEST_ID)
+    assert response["statusCode"] == 503 and body_of(response) == {"error": "gift_card_unavailable"}
+    assert _markers(caplog) == [{"giftCard": "reverse_failed", "orderId": order_id, "code": "hook_failed"}]
+    assert stored(env, order_id)["status"] == "failed"
+
+    caplog.clear()
+    install_hook(monkeypatch, "gift-cards", "checkout.giftcard", _reverses(None, None))
+    assert body_of(post_order(env, giftCardCode="ABCD", requestId=REQUEST_ID))["error"] == "changed_retry"
+    assert len(_markers(caplog)) == 1  # still debited; the guest can go on with a new order
+
+    caplog.clear()
+    calls = install_hook(monkeypatch, "gift-cards", "checkout.giftcard", _reverses(GIVEN_BACK))
+    for _ in range(2):
+        assert body_of(post_order(env, giftCardCode="ABCD", requestId=REQUEST_ID))["error"] == "changed_retry"
+    assert [c["op"] for c in calls] == ["reverse"] and _markers(caplog) == []
+    assert stored(env, order_id)["giftCard"]["reversedAt"]
+
+
+def test_repeat_of_an_order_stripe_retries_never_raises_the_alarm(env, monkeypatch, caplog):
+    giftcards_on(env)
+    install_hook(monkeypatch, "gift-cards", "checkout.giftcard", reserve(10000))
+    post_order(env, giftCardCode="ABCD", requestId=REQUEST_ID)
+    install_hook(monkeypatch, "gift-cards", "checkout.giftcard", lambda r: 1 / 0)
+    event = stripe_event("checkout.session.expired", dict(env["stripe"].session, status="expired"))
+    assert webhook(env, event)["statusCode"] == 500
+    assert body_of(post_order(env, giftCardCode="ABCD", requestId=REQUEST_ID))["error"] == "changed_retry"
+    assert _markers(caplog) == []
+
+
+def test_discount_hold_of_an_order_without_checkout_logs_a_failed_reverse(env, monkeypatch, caplog):
+    order_id = _order_without_checkout(env, monkeypatch)
+    install_hook(monkeypatch, "gift-cards", "checkout.giftcard", _reverses(None, None))
+    late = o.now_utc() + timedelta(days=1)
+    with pytest.raises(feature_hooks.HookFailed):
+        env["m"]["create"]._hold_released(LOC_A, order_id, "guest@example.com", late)
+    assert [m["orderId"] for m in _markers(caplog)] == [order_id]
 
 
 @pytest.mark.parametrize("kind", ["checkout.session.expired", "checkout.session.async_payment_failed"])

@@ -173,6 +173,9 @@ def _release_dedupe(key, report_id):
 
 
 def _notify(item):
+    if os.environ.get("ENVIRONMENT") != "prod":      # the console lists it anyway
+        logger.info(json.dumps({"support": "not_mailed", "reportId": item["reportId"]}))
+        return
     arn = os.environ.get("ALERT_TOPIC_ARN")
     if not arn:
         return

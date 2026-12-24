@@ -26,6 +26,14 @@ ADR: `infrastructure/docs/adr/ADR-A-meta-ads.md`. Contract: CONTRACTS.md 6.A, 4,
   `PLATFORM#META_ADS/SETTINGS` or the operator's per-tenant `paused`) refuses
   create/activate with 409 and the sweep job pauses every active campaign.
   Nightly insights mail the owner once at 80 % and pause everything at 100 %.
+  A cap pause that fails stays `capPausePending` on the connection and the
+  sweep finishes it. After the month has ended it leaves campaigns activated
+  later alone: they count against the new month's cap.
+- **Failures**: one restaurant's failure never stops the jobs, it is counted in
+  `Booqy/MetaAds` (`KillSwitchPauseFailed`, `CapPauseFailed`, `InsightsFailed`,
+  `PublishStartFailed`, `PublishRestartFailed`), each with an alarm. A token
+  Meta refuses (`shared.meta_graph.TOKEN_ERRORS`, which the real client must
+  raise) sets the connection to `needs_reauth` instead: the owner connects again.
 - **Idempotent workflow**: each task skips a step whose Meta id is stored and
   looks an object up by name (`booqy-<campaignId>-<step>`) before creating
   it. CheckGuards only passes a campaign that is still `publishing`.

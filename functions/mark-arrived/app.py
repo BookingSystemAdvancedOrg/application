@@ -596,7 +596,8 @@ def _edit(event, ctx, item, lambda_context=None):
             "phone": item.get("customerPhone"), "notes": item.get("notes"),
             "language": item.get("language", "sv"), **contact,
         }
-        guest = r.validate_guest(merged, require_contact=item.get("source") == "online")
+        guest = r.validate_guest(merged, require_contact=item.get("source") == "online",
+                                 stored_email=item.get("customerEmail"))
         for field in ("customerName", "customerEmail", "customerPhone", "notes", "language"):
             changes[field] = guest[field]
 

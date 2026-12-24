@@ -444,6 +444,18 @@ def stripe_api(app, monkeypatch):
     return {"calls": calls, "state": state}
 
 
+@pytest.fixture
+def prod(monkeypatch):
+    """Operator alerts are prod only, where Stripe events are live ones."""
+    monkeypatch.setenv("ENVIRONMENT", "prod")
+    real = _event
+
+    def live(evt, **kwargs):
+        return real({**evt, "livemode": True}, **kwargs)
+
+    monkeypatch.setitem(globals(), "_event", live)
+
+
 def test_past_due_ends_only_when_the_last_failed_invoice_is_paid(app, sns):
     _send(app, _invoice(invoice_id="in_1"))
     _send(app, _invoice(invoice_id="in_2", created=1_800_000_100))
@@ -460,25 +472,36 @@ def test_past_due_ends_only_when_the_last_failed_invoice_is_paid(app, sns):
     assert "pastDueSince" not in b and "pastDueInvoices" not in b
 
 
-def test_a_failed_card_payment_alerts_the_operators_once_per_attempt(app, sns):
+def test_a_failed_card_payment_alerts_the_operators_once_when_stripe_gives_up(app, sns, prod):
     failed = _invoice(status="open", created=1_800_100_000, kind="invoice.payment_failed")
     failed["data"]["object"].update({"attempt_count": 1, "collection_method": "charge_automatically",
                                      "next_payment_attempt": 1_800_300_000})
-    assert _send(app, failed) == "applied:invoiced:alerted"
+    assert _send(app, failed) == "applied:invoiced"                  # Stripe retries: nothing to do yet
+    assert sns == [] and _billing(TENANT_A)["pastDueInvoices"] == {"in_1"}
+    failed["data"]["object"].update({"attempt_count": 4, "next_payment_attempt": None})
+    failed["created"] = 1_800_200_000
+    assert _send(app, failed) == "applied:alerted"
     (msg,) = sns
-    assert msg["Subject"].startswith("[dev] Booqy: ") and "card payment failed" in msg["Subject"]
+    assert msg["Subject"].startswith("[prod] Booqy: ") and "Stripe has stopped retrying" in msg["Subject"]
     assert f"https://ops.example.se/tenants/{TENANT_A}?tab=billing" in msg["Message"]
     assert "Invoice: F-0001" in msg["Message"] and "Amount due: 1 237,50 kr incl. VAT" in msg["Message"]
-    assert "next retry by Stripe" in msg["Message"]
+    assert "no retry left" in msg["Message"]
     assert "\u2013" not in msg["Message"] and "\u2014" not in msg["Message"]
-    # redelivered: no second email; the next attempt: one more
+    # redelivered or one more manual attempt: no second email
     assert _send(app, failed) == "applied"
-    failed["data"]["object"]["attempt_count"] = 2
-    failed["created"] = 1_800_200_000
-    assert _send(app, failed) == "applied:alerted" and len(sns) == 2
+    failed["data"]["object"]["attempt_count"] = 5
+    failed["created"] = 1_800_300_000
+    assert _send(app, failed) == "applied" and len(sns) == 1
 
 
-def test_an_alert_that_could_not_be_sent_is_retried(app, sns):
+def test_dev_never_mails_a_test_payment(app, sns):
+    failed = _invoice(status="open", created=1_800_100_000, kind="invoice.payment_failed")
+    action = _invoice(status="open", created=1_800_100_001, kind="invoice.payment_action_required")
+    assert not _send(app, failed).endswith(":alerted") and not _send(app, action).endswith(":alerted")
+    assert sns == []
+
+
+def test_an_alert_that_could_not_be_sent_is_retried(app, sns, prod):
     failed = _invoice(status="open", created=1_800_100_000, kind="invoice.payment_failed")
     sns.append("FAIL")
     res = app.handler(_event(failed), None)
@@ -538,7 +561,7 @@ def test_a_late_payment_failed_event_never_marks_a_paid_invoice_past_due(app, sn
 
 
 @pytest.mark.parametrize("status, acts", [("open", True), ("uncollectible", False), ("void", False)])
-def test_a_failed_payment_older_than_the_consoles_row_counts_while_the_invoice_is_open(app, sns, status, acts):
+def test_a_failed_payment_older_than_the_consoles_row_counts_while_the_invoice_is_open(app, sns, status, acts, prod):
     """The console stamps the row with its own clock right after the decline,
     so Stripe's event is older than the row although nothing is settled."""
     from shared import billing as shared_billing
@@ -571,7 +594,7 @@ def test_a_voided_or_uncollectible_invoice_no_longer_keeps_past_due(app, sns):
     assert row["status"] == "uncollectible"
 
 
-def test_an_alert_whose_restaurant_name_could_not_be_read_is_not_lost(app, sns, monkeypatch):
+def test_an_alert_whose_restaurant_name_could_not_be_read_is_not_lost(app, sns, monkeypatch, prod):
     failed = _invoice(status="open", created=1_800_100_000, kind="invoice.payment_failed")
     real = app.billing.tenant_name
     calls = {"n": 0}
@@ -587,7 +610,7 @@ def test_an_alert_whose_restaurant_name_could_not_be_read_is_not_lost(app, sns, 
     assert _send(app, failed).endswith(":alerted") and len(sns) == 1
 
 
-def test_a_card_invoice_without_a_due_date_is_due_when_finalized(app, sns):
+def test_a_card_invoice_without_a_due_date_is_due_when_finalized(app, sns, prod):
     evt = _invoice(status="open", created=1_800_100_000, kind="invoice.payment_failed")
     evt["data"]["object"].update({"due_date": None, "collection_method": "charge_automatically", "attempt_count": 1})
     _send(app, evt)

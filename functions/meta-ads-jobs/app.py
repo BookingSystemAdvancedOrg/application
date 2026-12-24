@@ -9,7 +9,8 @@ TRIGGER:
     meta-ads API (async, kill switch turned on) and Scheduler (every 15 min):
         {"job": "sweep"} - kill switch, plus publishes stuck in `publishing`
         without an executionArn for 10 minutes are started (or marked
-        failed with `start_failed`)
+        failed with `start_failed`), plus cap pauses the nightly run could
+        not finish
 
 PURPOSE:
     The Meta side of ADR-A. Every publish task is idempotent and resumable:
@@ -24,6 +25,13 @@ PURPOSE:
     active campaign at 100 %. The platform metric `Booqy/MetaAds
     PlatformSpendSek` feeds the spend alarm.
 
+    One tenant's failure never stops the others, so it never raises: the
+    alarms on Booqy/MetaAds KillSwitchPauseFailed, CapPauseFailed,
+    InsightsFailed, PublishStartFailed and PublishRestartFailed report it
+    (names must match infrastructure/meta-ads). A revoked or expired token is
+    not a fault: the connection becomes `needs_reauth` and the owner is asked
+    to connect again.
+
 ENV_VARS:
     ENVIRONMENT, META_ADS_TABLE_NAME, TENANT_TABLE_NAME, USER_TABLE_NAME,
     USER_TENANT_INDEX_NAME, MARKETING_TABLE_NAME, MENU_IMAGES_BUCKET_NAME,
@@ -34,6 +42,7 @@ ENV_VARS:
 import json
 import logging
 import os
+import time
 from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
 
@@ -43,7 +52,7 @@ from botocore.exceptions import ClientError
 
 from shared import dynamo, events, tenant
 from shared.features import meta_ads as ads
-from shared.meta_graph import MetaGraphError
+from shared.meta_graph import TOKEN_ERRORS, MetaGraphError
 
 logger = logging.getLogger()
 logger.setLevel(logging.INFO)
@@ -51,8 +60,26 @@ logger.setLevel(logging.INFO)
 MENU_PREFIX = "menu-images/{tenant}/locations/{location}/"
 
 
+GUARD_CODES = ("kill_switch", "not_connected", "assets_missing", "unknown_image", "invalid_status",
+               "feature_not_in_plan", "not_found")
+# Refusals that are normal (someone switched ads off): the execution ends in
+# `Refused`, not `Failed`, so nobody is alarmed. Every other code is a fault.
+EXPECTED_CODES = ("kill_switch", "not_connected", "feature_not_in_plan")
+
+
 class GuardFailed(Exception):
     """Not retried by the state machine: goes to MarkFailed."""
+
+
+def _metric(**counts):
+    """Booqy/MetaAds counters in Embedded Metric Format (a log line)."""
+    print(json.dumps({"_aws": {"Timestamp": int(time.time() * 1000), "CloudWatchMetrics": [{
+        "Namespace": "Booqy/MetaAds", "Dimensions": [[]],
+        "Metrics": [{"Name": name, "Unit": "Count"} for name in counts]}]}, **counts}))
+
+
+def _token_refused(exc):
+    return isinstance(exc, MetaGraphError) and exc.code in TOKEN_ERRORS
 
 
 def _publish(detail_type, detail):
@@ -181,15 +208,23 @@ def mark_paused(tenant_id, campaign_id, item):
                                       "budgetSek": int(item["budgetSek"]), "endDate": item["endDate"]})
 
 
+def _guard_code(error):
+    """The GuardFailed code in a Step Functions error, else None. Only the
+    exception's own message counts: a Meta error or a stack trace can contain
+    the same words."""
+    if not isinstance(error, dict) or error.get("Error") != "GuardFailed":
+        return None
+    cause = error.get("Cause")
+    try:  # Lambda's cause is JSON: {"errorMessage", "errorType", "stackTrace"}
+        cause = json.loads(cause)["errorMessage"]
+    except (TypeError, ValueError, KeyError):
+        pass
+    return cause if cause in GUARD_CODES else None
+
+
 def mark_failed(tenant_id, campaign_id, item, error):
-    code = "meta_unavailable"
-    if isinstance(error, dict):
-        cause = str(error.get("Cause") or error.get("Error") or "")
-        for known in ("kill_switch", "not_connected", "assets_missing", "unknown_image", "invalid_status",
-                      "feature_not_in_plan", "not_found"):
-            if known in cause:
-                code = known
-                break
+    """Returns True when the publish was refused as designed (EXPECTED_CODES)."""
+    code = _guard_code(error) or "meta_unavailable"
     try:
         ads.table().update_item(Key=ads.campaign_key(tenant_id, campaign_id),
                                 UpdateExpression="SET #s = :f, #e = :e, version = version + :one",
@@ -200,6 +235,7 @@ def mark_failed(tenant_id, campaign_id, item, error):
     except ClientError as exc:
         if not dynamo.conditional_failed(exc):
             raise
+    return code in EXPECTED_CODES
 
 
 TASKS = {"CheckGuards": check_guards, "UploadImage": upload_image, "CreateCampaign": create_campaign,
@@ -214,13 +250,19 @@ def run_task(job):
             tenant_id, campaign_id, item = _context(job)
         except GuardFailed:
             return {"status": "failed"}
-        mark_failed(tenant_id, campaign_id, item, job.get("error"))
-        return {"status": "failed"}
+        expected = mark_failed(tenant_id, campaign_id, item, job.get("error"))
+        return {"status": "failed", "expected": expected}  # read by the state machine's PublishRefused choice
     fn = TASKS.get(name)
     if fn is None:
         raise GuardFailed("unknown_task")
     tenant_id, campaign_id, item = _context(job)
-    fn(tenant_id, campaign_id, item)
+    try:
+        fn(tenant_id, campaign_id, item)
+    except MetaGraphError as exc:
+        if not _token_refused(exc):
+            raise
+        ads.mark_needs_reauth(tenant_id)  # a retry cannot help, connecting again can
+        raise GuardFailed("not_connected") from exc
     return {"tenantId": tenant_id, "campaignId": campaign_id}
 
 
@@ -269,11 +311,50 @@ def _warn_owner(tenant_id, spend_sek, cap_sek):
                  "replyTo": None})
 
 
+def complete_finished(tenant_id):
+    """Marks campaigns past their end date completed. Meta has stopped them, so
+    it needs no Meta call and a broken connection cannot keep them `active`."""
+    for item in ads.campaigns(tenant_id):
+        if item.get("status") not in ("active", "paused") or item["endDate"] >= ads.now().date().isoformat():
+            continue
+        try:
+            ads.table().update_item(Key=ads.campaign_key(tenant_id, item["campaignId"]),
+                                    UpdateExpression="SET #s = :c", ConditionExpression="#s IN (:a, :p)",
+                                    ExpressionAttributeNames={"#s": "status"},
+                                    ExpressionAttributeValues={":c": "completed", ":a": "active", ":p": "paused"})
+        except ClientError as exc:
+            if not dynamo.conditional_failed(exc):
+                raise
+
+
+def enforce_cap(tenant_id) -> int:
+    """Pauses everything while a cap pause is pending (`capPausePending` = the
+    month that reached its cap, and when we saw it). Cleared only when every
+    pause held, or when the owner has raised the cap above the spend since.
+    Once that month is over, campaigns activated after the cap was reached
+    belong to a later month's cap and keep running."""
+    connection = ads.get_connection(tenant_id) or {}
+    pending = connection.get("capPausePending")
+    if not pending:
+        return 0
+    paused, month = 0, pending["month"]
+    over = month != ads.month_of(ads.now().date())
+    if ads.spend_this_month_ore(tenant_id, month) >= ads.monthly_cap_sek(connection) * 100:
+        paused = ads.pause_all(tenant_id, "cap", activated_until=pending["at"] if over else None)
+    ads.table().update_item(Key=ads.connection_key(tenant_id), UpdateExpression="REMOVE capPausePending")
+    return paused
+
+
+def _cap_pause_failed(tenant_id, exc):
+    logger.error(json.dumps({"cap": "pause_failed", "tenantId": tenant_id, "type": type(exc).__name__}))
+
+
 def sync_tenant(tenant_id, day: date) -> int:
     """One tenant's insights for `day`. Returns the day's spend in öre."""
     tenant_row = tenant.get_tenant(tenant_id) or {}
     if not tenant.ever_on(tenant_row, ads.FEATURE_KEY):
         return 0
+    complete_finished(tenant_id)
     token = ads.get_token(tenant_id)
     connection = ads.get_connection(tenant_id) or {}
     if token is None or not connection.get("adAccountId"):
@@ -302,45 +383,57 @@ def sync_tenant(tenant_id, day: date) -> int:
     spend = ads.table().update_item(Key=ads.spend_key(tenant_id, month), UpdateExpression="SET spendOre = :s, "
                                     "tenantId = :t", ExpressionAttributeValues={":s": month_ore, ":t": tenant_id},
                                     ReturnValues="ALL_NEW")["Attributes"]
-    cap_sek = min(int(connection.get("monthlyCapSek") or ads.DEFAULT_MONTHLY_CAP_SEK),
-                  ads.platform_settings()["maxMonthlyCapSek"])
+    cap_sek = ads.monthly_cap_sek(connection)
     if month_ore >= cap_sek * 100:
         if not spend.get("cappedAt"):
             ads.table().update_item(Key=ads.spend_key(tenant_id, month), UpdateExpression="SET cappedAt = :at",
                                     ExpressionAttributeValues={":at": ads.iso(ads.now())})
             _publish("MetaSpend.CapReached", {"tenantId": tenant_id, "month": month, "spendSek": month_ore // 100,
                                               "capSek": cap_sek})
-        ads.pause_all(tenant_id, "cap")
-    elif month_ore >= Decimal(cap_sek * 100) * ads.WARN_SHARE:
+        # Stored first: whatever happens to this run, the sweep pauses what is left.
+        ads.table().update_item(Key=ads.connection_key(tenant_id), UpdateExpression="SET capPausePending = :m",
+                                ExpressionAttributeValues={":m": {"month": month, "at": ads.iso(ads.now())}})
         try:
-            ads.table().update_item(Key=ads.spend_key(tenant_id, month), UpdateExpression="SET warnedAt = :at",
-                                    ConditionExpression="attribute_not_exists(warnedAt)",
-                                    ExpressionAttributeValues={":at": ads.iso(ads.now())})
-            _warn_owner(tenant_id, month_ore // 100, cap_sek)
-        except ClientError as exc:
-            if not dynamo.conditional_failed(exc):
-                raise
-    for item in live:  # finished campaigns
-        if item["endDate"] < ads.now().date().isoformat() and item.get("status") in ("active", "paused"):
-            ads.table().update_item(Key=ads.campaign_key(tenant_id, item["campaignId"]),
-                                    UpdateExpression="SET #s = :c", ConditionExpression="#s IN (:a, :p)",
-                                    ExpressionAttributeNames={"#s": "status"},
-                                    ExpressionAttributeValues={":c": "completed", ":a": "active", ":p": "paused"})
+            enforce_cap(tenant_id)
+        except Exception as exc:  # the day's numbers are saved; the sweep tries again within 15 minutes
+            _cap_pause_failed(tenant_id, exc)
+            _metric(CapPauseFailed=1)
+    elif month_ore >= Decimal(cap_sek * 100) * ads.WARN_SHARE and not spend.get("warnedAt"):
+        # Marked after the send: a failed mail is tried again and counted, never hidden.
+        _warn_owner(tenant_id, month_ore // 100, cap_sek)
+        ads.table().update_item(Key=ads.spend_key(tenant_id, month), UpdateExpression="SET warnedAt = :at",
+                                ExpressionAttributeValues={":at": ads.iso(ads.now())})
     return day_ore
+
+
+INSIGHTS_RETRY_SECONDS = 10
 
 
 def run_insights(job):
     day = job.get("day")
     day = date.fromisoformat(day) if isinstance(day, str) else datetime.now(timezone.utc).date() - timedelta(days=1)
-    total_ore, failed = 0, []
-    for tenant_id in connected_tenants():
-        try:
-            total_ore += sync_tenant(tenant_id, day)
-        except (MetaGraphError, ClientError) as exc:
-            failed.append(tenant_id)
-            logger.error(json.dumps({"insights": "failed", "tenantId": tenant_id, "type": type(exc).__name__}))
+    total_ore, reauth, todo = 0, [], connected_tenants()
+    for attempt in (1, 2):  # a second pass, so one Meta hiccup is not an alarm
+        failed = []
+        for tenant_id in todo:
+            try:
+                total_ore += sync_tenant(tenant_id, day)
+            except Exception as exc:  # one tenant must not stop the caps of the rest
+                refused = _token_refused(exc)
+                (reauth if refused else failed).append(tenant_id)
+                logger.log(logging.WARNING if refused or attempt == 1 else logging.ERROR, json.dumps(
+                    {"insights": "needs_reauth" if refused else "failed", "tenantId": tenant_id,
+                     "type": type(exc).__name__, "attempt": attempt}))
+        todo = failed
+        if not todo:
+            break
+        if attempt == 1:
+            time.sleep(INSIGHTS_RETRY_SECONDS)
+    _metric(InsightsFailed=len(failed))
+    for tenant_id in reauth:
+        ads.mark_needs_reauth(tenant_id)
     _put_metric(total_ore // 100)
-    return {"day": day.isoformat(), "spendSek": total_ore // 100, "failed": failed}
+    return {"day": day.isoformat(), "spendSek": total_ore // 100, "failed": failed, "needsReauth": reauth}
 
 
 STRANDED_AFTER = timedelta(minutes=10)
@@ -388,6 +481,7 @@ def restart_stranded(tenant_id) -> dict:
                                         ExpressionAttributeValues={":f": "failed", ":e": {"code": "start_failed"},
                                                                    ":publishing": "publishing", ":one": 1})
                 failed += 1
+                _metric(PublishStartFailed=1)
             except ClientError as cond:
                 if not dynamo.conditional_failed(cond):
                     raise
@@ -405,25 +499,33 @@ def restart_stranded(tenant_id) -> dict:
 
 def run_sweep(job):
     """Every 15 minutes: pause every active campaign of every blocked tenant
-    (kill switch) and restart publishes whose workflow never started.
-    `failed` counts failed kill-switch pauses and failed restarts."""
-    paused = started = failed = 0
+    (kill switch), finish pending cap pauses and restart publishes whose
+    workflow never started. `failed` counts failed pauses and failed starts."""
+    paused = started = failed = kill_switch_failed = cap_failed = restart_failed = 0
     for tenant_id in connected_tenants():
         try:
             if ads.blocked_by(tenant_id):
                 paused += ads.pause_all(tenant_id, "kill_switch")
         except Exception as exc:  # one tenant's Meta error must not leave the rest running
-            failed += 1  # counted, so the sweep result shows a kill switch that did not hold
+            kill_switch_failed += 1  # counted, so a kill switch that did not hold is never hidden
             logger.error(json.dumps({"sweep": "pause_failed", "tenantId": tenant_id,
                                      "type": type(exc).__name__}))
         try:
+            paused += enforce_cap(tenant_id)
+        except Exception as exc:
+            cap_failed += 1
+            _cap_pause_failed(tenant_id, exc)
+        try:
             stranded = restart_stranded(tenant_id)
         except Exception as exc:  # one tenant must not stop the kill-switch pause of the rest
+            restart_failed += 1
             logger.error(json.dumps({"sweep": "restart_failed", "tenantId": tenant_id,
                                      "type": type(exc).__name__}))
             continue
         started, failed = started + stranded["started"], failed + stranded["failed"]
-    return {"paused": paused, "started": started, "failed": failed}
+    # Zeros too: the alarms look at 2 of the last 3 sweeps.
+    _metric(KillSwitchPauseFailed=kill_switch_failed, CapPauseFailed=cap_failed, PublishRestartFailed=restart_failed)
+    return {"paused": paused, "started": started, "failed": failed + kill_switch_failed + cap_failed}
 
 
 def handler(event, context=None):

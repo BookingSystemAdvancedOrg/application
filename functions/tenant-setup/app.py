@@ -332,7 +332,8 @@ def record(tenant_id, row, result, actor):
 
 
 def _announce(tenant_id, row, result, at):
-    """After the commit: the bus event and the operators' email. Either may
+    """After the commit: the bus event and, in prod, the operators' email
+    (only a real restaurant needs a website built). Either may
     fail without undoing anything (the console notice is the record)."""
     try:
         events.publish(SOURCE, "Tenant.SetupCompleted", {
@@ -341,7 +342,7 @@ def _announce(tenant_id, row, result, at):
     except Exception as exc:  # noqa: BLE001 - logged, never fails the request
         logger.error(json.dumps({"setup": "event_failed", "tenantId": tenant_id, "error": type(exc).__name__}))
     arn = _env("ALERT_TOPIC_ARN")
-    if not arn:
+    if not arn or os.environ.get("ENVIRONMENT") != "prod":
         return
     global _sns
     if _sns is None:

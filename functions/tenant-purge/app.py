@@ -75,8 +75,10 @@ PURPOSE:
     stays offboarded and the next run asks again. A failing feature is
     reported like any other failure.
 
-    One summary email per run that did something (purged, scheduled,
-    waiting on features or failed), through the alert topic.
+    Email through the alert topic only when a person must act: a failure, a
+    purge still waiting after STUCK_AFTER (both at most once a day per
+    restaurant, PROFILE.purgeAlertedAt), or a deletion that left something to
+    do by hand (report["actions"]). The rest is logged.
 
 ENV_VARS:
     ENVIRONMENT, TENANT_TABLE_NAME, TENANT_LIST_INDEX_NAME,
@@ -116,7 +118,7 @@ from datetime import datetime, timedelta, timezone
 
 import boto3
 from boto3.dynamodb.conditions import Attr, Key
-from botocore.exceptions import ClientError
+from botocore.exceptions import BotoCoreError, ClientError
 
 from shared import dynamo, feature_hooks
 
@@ -125,6 +127,8 @@ logger.setLevel(logging.INFO)
 
 STOP_MARGIN_MS = 60_000      # stop starting new work this long before the deadline
 MAX_ROUNDS = 10              # continuation invocations per sweep
+STUCK_AFTER = timedelta(hours=48)    # a purge waiting on features this long is mailed
+ALERT_EVERY = timedelta(hours=23)    # once a day; under 24 h so a nightly run is not skipped
 MARKETING_PARTS = ("STATS", "SUB", "SEEN", "TPL", "CMP", "USAGE", "OFFER", "CODE")
 TOMBSTONE_FIELDS = ("PK", "SK", "GSI1PK", "GSI1SK", "tenantId", "name", "legalName", "orgNumber",
                     "vatNumber", "slug", "planId", "createdAt", "offboardingStartedAt",
@@ -399,11 +403,13 @@ def _purge_zones(tenant_id, zones, budget, report):
                 domains.disable_domain_auto_renew(DomainName=domain)
                 report["autoRenewOff"].append(domain)
             except ClientError as e:
-                report["notes"].append(f"{domain}: auto-renew not switched off ({e.response['Error']['Code']})")
+                _to_do(report, f"{domain}: auto-renew not switched off ({e.response['Error']['Code']})")
             try:
                 domains.disable_domain_transfer_lock(DomainName=domain)
             except ClientError as e:
-                report["notes"].append(f"{domain}: transfer lock not switched off ({e.response['Error']['Code']})")
+                _to_do(report, f"{domain}: transfer lock not switched off ({e.response['Error']['Code']})")
+            if os.environ.get("ENVIRONMENT") == "prod":
+                report["actions"].append(f"{domain}: give the restaurant the transfer-out code (Booqy Console)")
         zone_id = str(row.get("hostedZoneId") or "").split("/")[-1]
         if zone_id and zone_id in protected:
             report["notes"].append(f"{domain}: hosted zone {zone_id} is a platform zone, not deleted")
@@ -415,6 +421,7 @@ def _purge_zones(tenant_id, zones, budget, report):
             if live is None or (ours and live & ours):
                 why = "still points at it" if live else "name servers could not be checked"
                 report["zonesKept"].append(f"{domain} ({why})")
+                report["actions"].append(f"{domain}: hosted zone kept ({why})")
                 kept.append(row)
                 continue
             _delete_zone(zone_id, budget)
@@ -454,13 +461,19 @@ def _delete_site_repo(tenant_id, report):
             raise RuntimeError(body.get("errorMessage") or "site-repo failed")
     except Exception as e:  # reported; the data is purged either way
         error = (str(e) if isinstance(e, RuntimeError) else f"{type(e).__name__}: {e}")[:500]
-        report["notes"].append(f"Website repo NOT deleted: {error}")
+        _to_do(report, f"Website repo NOT deleted: {error}")
         return "site_repo_delete_failed", {"error": error}
     if body.get("status") == "kept":
         report["notes"].append(f"Website repo {body.get('repo')} {body.get('status')}"
                                + (f" ({body['reason']})" if body.get("reason") else ""))
     return ("site_repo_deleted" if body.get("repoDeleted") else "site_repo_not_deleted"), \
         {k: body[k] for k in ("repo", "status", "reason") if body.get(k)}
+
+
+def _to_do(report, text):
+    """A note a person must act on: it goes in the mail."""
+    report["notes"].append(text)
+    report["actions"].append(text)
 
 
 def _audit(tenant_id, action, details, now):
@@ -493,7 +506,7 @@ def _purge_tenant_rows(tenant_id, budget, report):
         if sk == "PROFILE" or sk in kept_zones:
             continue
         if sk.startswith("DOMAIN#"):
-            report["notes"].append(f"{sk[7:]} is still attached (status {row.get('status')}): run domain-detach")
+            _to_do(report, f"{sk[7:]} is still attached (status {row.get('status')}): run domain-detach")
             continue
         doomed.append({"PK": row["PK"], "SK": row["SK"]})
     _delete_keys(table_name, doomed, budget)
@@ -548,7 +561,8 @@ def purge_tenant(tenant_id, budget, round_=0):
     counts = {k: 0 for k in ("locations", "locationRows", "cateringHistory", "marketing", "users", "images",
                              "backdrops", "siteFiles")}
     report = {"tenantId": tenant_id, "name": profile.get("name"), "counts": counts, "autoRenewOff": [],
-              "zonesDeleted": [], "zonesKept": [], "notes": [], "waitingOn": []}
+              "zonesDeleted": [], "zonesKept": [], "notes": [], "actions": [], "waitingOn": [],
+              "startedAt": profile.get("purgeStartedAt") or iso(now)}
     logger.info(json.dumps({"purge": tenant_id, "purgeAt": profile.get("purgeAt")}))
     location_ids = _location_ids(tenant_id, profile)
     table.update_item(Key=key, UpdateExpression="SET purgeStartedAt = if_not_exists(purgeStartedAt, :n), "
@@ -570,13 +584,15 @@ def purge_tenant(tenant_id, budget, round_=0):
     if report["waitingOn"]:
         return report
     stone = _tombstone(profile, now_utc())
-    stone["purgeSummary"] = {**counts, "zonesKept": report["zonesKept"], "notes": report["notes"]}
+    stone["purgeSummary"] = {**counts, "zonesKept": report["zonesKept"], "notes": report["notes"],
+                             "actions": report["actions"]}
     try:
         table.put_item(Item=stone, ConditionExpression=Attr("status").eq("offboarded"))
     except ClientError as e:
         if e.response["Error"]["Code"] != "ConditionalCheckFailedException":
             raise
-    logger.info(json.dumps({"purged": tenant_id, **counts}, default=str))
+    logger.info(json.dumps({"purged": tenant_id, **counts, "notes": report["notes"],
+                            "actions": report["actions"]}, default=str))
     return report
 
 
@@ -622,36 +638,70 @@ def _continue(context, event):
     return True
 
 
+def _claim_alert(tenant_id):
+    """True when no mail about this restaurant went out in the last day. Also
+    True when the marker cannot be written: a failure is never hidden."""
+    now = now_utc()
+    try:
+        dynamo.table(os.environ["TENANT_TABLE_NAME"]).update_item(
+            Key={"PK": f"TENANT#{tenant_id}", "SK": "PROFILE"},
+            UpdateExpression="SET purgeAlertedAt = :n",
+            ConditionExpression=Attr("PK").exists() & (Attr("purgeAlertedAt").not_exists()
+                                                       | Attr("purgeAlertedAt").lt(iso(now - ALERT_EVERY))),
+            ExpressionAttributeValues={":n": iso(now)})
+    except ClientError as e:
+        if e.response["Error"]["Code"] == "ConditionalCheckFailedException":
+            return False
+        logger.exception("could not mark the alert for %s", tenant_id)
+    return True
+
+
+def _release_alert(tenant_id):
+    try:
+        dynamo.table(os.environ["TENANT_TABLE_NAME"]).update_item(
+            Key={"PK": f"TENANT#{tenant_id}", "SK": "PROFILE"}, UpdateExpression="REMOVE purgeAlertedAt",
+            ConditionExpression=Attr("PK").exists())
+    except ClientError:
+        logger.exception("could not release the alert marker for %s", tenant_id)
+
+
+def _stuck(report):
+    started = parse_iso(report.get("startedAt"))
+    return bool(started) and now_utc() - started > STUCK_AFTER
+
+
 def _notify(result):
     topic = os.environ.get("ALERT_TOPIC_ARN")
-    if not topic or not (result["purged"] or result["scheduled"] or result["failed"] or result["waiting"]):
+    if not topic:
         return
-    env_name = os.environ.get("ENVIRONMENT", "dev")
+    to_do = [r for r in result["purged"] if r["actions"]]
+    waiting = [w for w in result["waiting"] if _stuck(w) and _claim_alert(w["tenantId"])]
+    failed = [f for f in result["failed"] if _claim_alert(f["tenantId"])]
+    if not (to_do or waiting or failed):
+        return
     lines = []
-    for r in result["purged"]:
-        c = r["counts"]
-        lines.append(f"Deleted: {r['name']} ({r['tenantId']}): {c['locations']} location(s), "
-                     f"{c['locationRows']} booking/order/menu/layout/catering rows, {c['cateringHistory']} catering "
-                     f"history rows, {c['marketing']} marketing rows, {c['users']} user(s), {c['images']} image(s), "
-                     f"{c.get('backdrops', 0)} backdrop image(s), {c.get('siteFiles', 0)} website file(s).")
-        for label, items in (("Auto-renew off", r["autoRenewOff"]), ("Hosted zones deleted", r["zonesDeleted"]),
-                             ("Hosted zones kept", r["zonesKept"]), ("Check", r["notes"])):
-            if items:
-                lines.append(f"  {label}: {', '.join(items)}")
-    for w in result["waiting"]:
-        lines.append(f"Waiting: {w['name']} ({w['tenantId']}): {', '.join(w['waitingOn'])} not done yet "
-                     "(the next run asks again).")
-    for s in result["scheduled"]:
-        lines.append(f"Scheduled: {s['name']} ({s['tenantId']}) is deleted on {s['purgeAt'][:10]}.")
-    for f in result["failed"]:
+    for r in to_do:
+        lines.append(f"Deleted: {r['name']} ({r['tenantId']}). To do:")
+        lines += [f"  - {a}" for a in r["actions"]]
+    for w in waiting:
+        lines.append(f"Stuck: {w['name']} ({w['tenantId']}): {', '.join(w['waitingOn'])} not done, "
+                     f"deletion started {w['startedAt'][:10]}.")
+    for f in failed:
         lines.append(f"FAILED: {f['tenantId']}: {f['error']} (the next run tries again)")
-    subject = f"{env_name}: tenant data {'deletion FAILED' if result['failed'] else 'deletion'}"
+    if failed:
+        what = "deletion FAILED"
+    elif waiting:
+        what = "deletion is stuck"
+    else:
+        what = f"deleted, {sum(len(r['actions']) for r in to_do)} thing(s) to do"
+    env_name = os.environ.get("ENVIRONMENT", "dev")
     try:
-        _client("sns").publish(TopicArn=topic, Subject=subject[:100], Message="\n".join(lines) + "\n\n"
-                               "Kept: a tombstone without personal data, catering documents and the "
-                               "Stripe account. Backups keep deleted rows for up to 35 days.")
-    except ClientError:
-        logger.exception("could not send the summary email")
+        _client("sns").publish(TopicArn=topic, Subject=f"{env_name}: tenant data {what}"[:100],
+                               Message="\n".join(lines))
+    except (BotoCoreError, ClientError):
+        logger.exception("could not send the summary email: %s", lines)
+        for item in waiting + failed:
+            _release_alert(item["tenantId"])
 
 
 def handler(event, context):
@@ -666,8 +716,8 @@ def handler(event, context):
         if not profile.get("purgeAt"):
             when = _schedule(profile, now)
             if when:
-                result["scheduled"].append({"tenantId": profile["tenantId"], "name": profile.get("name"),
-                                            "purgeAt": iso(when)})
+                result["scheduled"].append(profile["tenantId"])
+                logger.info(json.dumps({"purgeScheduled": profile["tenantId"], "purgeAt": iso(when)}))
             continue
         purge_at = parse_iso(profile["purgeAt"])
         if purge_at and purge_at <= now:

@@ -78,6 +78,7 @@ Full details: docs/ORDERS.md
 import json
 import logging
 import os
+import time
 from datetime import timedelta
 
 from botocore.exceptions import BotoCoreError, ClientError
@@ -103,6 +104,7 @@ MIN_CHARGE_ORE = 300        # Stripe's smallest card charge in SEK
 IP_LIMIT = (10, 10 * 60)
 CONTACT_LIMIT = (10, 60 * 60)
 _NOTES_MAX = 300
+_REVERSE_AGAIN_WITHIN = 5   # seconds: a slower failure was a timeout, and a second one would outlast the function
 _LEASE_SECONDS = 60         # longer than the function can run (28 s)
 
 
@@ -236,6 +238,8 @@ def _place_once(ctx, location_id, mode, data, wanted, guest, now):
 
 def _repeat(item, digest, now, *, embedded):
     """The answer the first POST of this order got (or would have got)."""
+    if item.get("status") == o.FAILED:
+        _repair_failed(item, now)
     if item.get("requestHash") != digest or item.get("status") in (o.FAILED, o.CANCELLED):
         raise o.Closed("changed_retry")
     if item.get("status") != o.PENDING_PAYMENT:
@@ -243,7 +247,7 @@ def _repeat(item, digest, now, *, embedded):
     if not item.get("checkoutSessionId"):
         # Only the lease holder gets here, so the POST that wrote it died before the guest had a checkout.
         failed = order_payments.settle_failed(item, now, "system", "checkout_rejected")
-        order_payments.reverse_gift_card(failed or item, now)
+        _reverse_unretried(failed or item, now)
         raise o.Closed("changed_retry")
     session = order_payments.retrieve_session(item) or {}
     if session.get("status") == "complete":
@@ -302,7 +306,9 @@ def _place(ctx, location_id, mode, data, wanted, guest, now, order_id, digest=No
         if discount:
             offer.release_code(dynamo.table(marketing_table()), ctx.tenant_id, discount["code"], order_id)
         if gift:
-            _reverse_gift_card(ctx.tenant_id, location_id, order_id)
+            answer = _reverse_gift_card(ctx.tenant_id, location_id, order_id)
+            if answer:
+                _note_given_back(o.order_key(location_id, local_date.isoformat(), order_id), answer, now)
         raise
 
 
@@ -335,14 +341,72 @@ def _reserve_gift_card(ctx, location_id, order_id, code, total):
     return gift
 
 
-def _reverse_gift_card(tenant_id, location_id, order_id):
-    """Gives a reserved amount back. Best effort: no job repeats it, so a
-    logged reverse_failed means the card may still be debited for an order
-    that does not exist."""
+def _give_back(order_id, reverse):
+    """Runs a reversal that no job or Stripe event repeats. Tried twice (the credit's id is per order, so it is
+    made once). The logged reverse_failed raises the gift-card-reverse-failed alarm: the card may still be
+    debited for an order that does not exist."""
+    started = time.monotonic()
     try:
-        _gift_card_answer(tenant_id, {"op": "reverse", "locationId": location_id, "orderId": order_id})
+        return reverse()
+    except feature_hooks.HookFailed as exc:
+        failure = exc
+    if time.monotonic() - started < _REVERSE_AGAIN_WITHIN:
+        try:
+            return reverse()
+        except feature_hooks.HookFailed as exc:
+            failure = exc
+    logger.error(json.dumps({"giftCard": "reverse_failed", "orderId": order_id,
+                             "code": getattr(failure, "code", None) or "hook_failed"}))
+    raise failure
+
+
+def _reverse_gift_card(tenant_id, location_id, order_id):
+    """Gives a reserved amount back. Best effort: the error that ended the order is the one the guest gets.
+    Returns the feature's answer, None when it failed."""
+    def reverse():
+        answer = _gift_card_answer(tenant_id, {"op": "reverse", "locationId": location_id, "orderId": order_id})
+        if not answer["ok"]:
+            refused = feature_hooks.HookFailed("gift-cards")
+            refused.code = answer.get("code")
+            raise refused
+        return answer
+    try:
+        return _give_back(order_id, reverse)
     except feature_hooks.HookFailed:
-        logger.error(json.dumps({"giftCard": "reverse_failed", "orderId": order_id}))
+        return None  # logged
+
+
+def _note_given_back(key, answer, now):
+    """Marks the order, if it was written, so a repeat does not reverse again (and raise a false alarm)."""
+    try:
+        dynamo.table(o.order_table()).update_item(
+            Key=key,
+            UpdateExpression="SET giftCard.reversedAt = :now, giftCard.reversedOre = :ore",
+            ConditionExpression="attribute_exists(giftCard) AND attribute_not_exists(giftCard.reversedAt) "
+                                "AND #s IN (:failed, :pending)",
+            ExpressionAttributeNames={"#s": "status"},
+            ExpressionAttributeValues={":now": o.iso(now), ":ore": int(answer.get("reversedOre") or 0),
+                                       ":failed": o.FAILED, ":pending": o.PENDING_PAYMENT})
+    except (BotoCoreError, ClientError) as exc:
+        if not dynamo.conditional_failed(exc):  # the card has its money; a repeat reverses nothing more
+            logger.warning(json.dumps({"giftCard": "reversal_not_noted", "order": key["SK"]}))
+
+
+def _reverse_unretried(item, now):
+    """For a failed order that never had a checkout, so no Stripe event gives its gift card part back later."""
+    _give_back(item["orderId"], lambda: order_payments.reverse_gift_card(item, now))
+
+
+def _repair_failed(item, now):
+    """A failed order posted again: gives back a gift card part that is still debited. Never blocks the answer
+    (changed_retry), so the guest can go on with a new order."""
+    try:
+        if item.get("failureReason") == "checkout_rejected":
+            _reverse_unretried(item, now)
+        else:
+            order_payments.reverse_gift_card(item, now)
+    except feature_hooks.HookFailed:
+        pass  # logged, or Stripe's event for the checkout tries again
 
 
 def _hold_released(location_id, order_id, email, now):
@@ -364,7 +428,7 @@ def _hold_released(location_id, order_id, email, now):
             return False  # its request may still be on the way to Stripe
         failed = order_payments.settle_failed(previous, now, "system", "checkout_rejected")
         if failed:
-            order_payments.reverse_gift_card(failed, now)
+            _reverse_unretried(failed, now)
         return failed is not None
     if offer.canonical_email(previous.get("customerEmail")) != offer.canonical_email(email):
         return False

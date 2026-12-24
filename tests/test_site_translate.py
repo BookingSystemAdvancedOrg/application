@@ -183,6 +183,19 @@ def test_limit_env_names_match_terraform():
         assert f'_limit("{name}"' in source
 
 
+@pytest.mark.parametrize("env, counted", [
+    ("SITE_TRANSLATE_IP_CHARS_PER_HOUR", "IpBudgetLimited"),
+    ("SITE_TRANSLATE_TENANT_CHARS_PER_30D", "BudgetLimited"),
+    ("SITE_TRANSLATE_GLOBAL_CHARS_PER_30D", "BudgetLimited"),
+])
+def test_only_the_restaurant_and_platform_budgets_count_as_budget_limited(app, monkeypatch, capsys, env, counted):
+    monkeypatch.setenv(env, "3")
+    assert call(app, {"lang": "en", "texts": ["Boka bord"]})[1]["partial"] is True
+    line = next(json.loads(x) for x in capsys.readouterr().out.splitlines() if '"_aws"' in x)
+    assert {k: line[k] for k in ("BudgetLimited", "IpBudgetLimited")} == {
+        "BudgetLimited": 0, "IpBudgetLimited": 0, counted: 1}
+
+
 def test_over_a_budget_the_misses_stay_swedish_but_hits_are_served(app, monkeypatch):
     freeze_clock(app, monkeypatch)
     call(app, {"lang": "en", "texts": ["Boka bord"]})

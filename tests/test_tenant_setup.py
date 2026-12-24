@@ -136,8 +136,17 @@ def test_new_restaurant_is_open_and_recorded(env):
     assert notices() == [] and published == [] and emails(sqs, queue) == []
 
 
-def test_finishing_notifies_exactly_once(env):
+def test_dev_records_the_finished_setup_without_mail(env):
     app, sqs, queue, published = env
+    finish_everything()
+    assert call(app, "GET /tenant/setup")[1]["completedAt"]
+    assert len(notices()) == 1 and len(audit("setup_completed")) == 1 and len(published) == 1
+    assert emails(sqs, queue) == []
+
+
+def test_finishing_notifies_exactly_once(env, monkeypatch):
+    app, sqs, queue, published = env
+    monkeypatch.setenv("ENVIRONMENT", "prod")
     finish_everything()
     status, body = call(app, "GET /tenant/setup")
     assert status == 200 and body["complete"] is True and body["completedAt"]

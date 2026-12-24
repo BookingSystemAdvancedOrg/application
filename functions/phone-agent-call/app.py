@@ -329,10 +329,8 @@ def finish(call, at, reason="hangup"):
     state = json.loads(ended.get("toolState") or "{}")
     tenant_row = {**(tenant.get_tenant(ended["tenantId"], fresh=True) or {}), "tenantId": ended["tenantId"]}
     config = pa.get_config(ended["tenantId"])
-    done = calls.process(ended, state=state, at=at,
+    return calls.process(ended, state=state, at=at,
                          notify_cap=lambda t, end: calls.check_cap(tenant_row, config, end, warn=_warn))
-    session.metric("BilledMinutes", int(done.get("billedMinutes") or 0))
-    return done
 
 
 # --- webhooks ----------------------------------------------------------------------------
@@ -352,7 +350,11 @@ def _request(event):
 
 def telephony_webhook(event):
     try:
-        found = client("telephony").parse_webhook(event.get("headers") or {}, _raw_body(event), **_request(event))
+        raw = _raw_body(event)
+    except ValueError:      # binary bytes from a scanner: not a provider
+        return _not_found()
+    try:
+        found = client("telephony").parse_webhook(event.get("headers") or {}, raw, **_request(event))
     except telephony.TelephonyError:
         return _not_found()
     for item in found:
@@ -377,7 +379,11 @@ def _first_message(call):
 def voice_webhook(event):
     voice = client("voice")
     try:
-        found = voice.parse_webhook(event.get("headers") or {}, _raw_body(event), **_request(event))
+        raw = _raw_body(event)
+    except ValueError:
+        return _not_found()
+    try:
+        found = voice.parse_webhook(event.get("headers") or {}, raw, **_request(event))
     except voice_provider.VoiceProviderError:
         return _not_found()
     answer = {}

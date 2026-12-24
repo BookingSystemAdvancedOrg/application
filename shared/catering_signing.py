@@ -358,7 +358,11 @@ def poll(item, role, ip, _again=True, qr_only=False):
     qr_only (?qr=1 on the status routes): the page asks every second for a
     fresh QR code, but BankID wants collect at most every 2 s, so every
     other poll only answers the current qrData and the last hint stored on
-    the session, without calling BankID (collect)."""
+    the session, without calling BankID (collect).
+
+    A collect BankID did not answer (SigningTransient) says nothing about the
+    signature: pending while the order can still be open at BankID, nothing is
+    written, and the next poll asks again."""
     s = item.get("signing") or {}
     if (s.get("signatures") or {}).get(role) \
             and int(s.get("offerVersion") or 0) == int(item.get("currentOfferVersion") or 0):
@@ -376,7 +380,15 @@ def poll(item, role, ip, _again=True, qr_only=False):
     session = s["order"]["sessions"][role]
     if qr_only and not session.get("signedAt"):
         return {"state": "pending", "hint": session.get("hint"), "qrData": signing.qr(s["order"], role)}
-    result, order = signing.collect(s["order"], role)
+    try:
+        result, order = signing.collect(s["order"], role)
+    except signing.SigningTransient as exc:
+        if time.time() - int(session.get("startedAt") or 0) > c.SIGNING_OPEN_SECONDS:
+            raise  # past the order's life at BankID: 503, so the page stops waiting (and the alarm fires)
+        # The marker feeds an alarm on repeats (infrastructure catering.tf): keep the name.
+        logger.warning("BANKID_TRANSIENT %s", json.dumps({"requestId": item["requestId"], "role": role,
+                                                          "reason": str(exc)[:200]}))
+        return {"state": "pending", "hint": session.get("hint"), "qrData": signing.qr(s["order"], role)}
     if result.get("gone") and _again:
         # BankID no longer knows this order. Another poll (a second tab) may have
         # collected it a moment ago and stored or recorded it, or another tab

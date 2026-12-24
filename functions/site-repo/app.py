@@ -275,6 +275,11 @@ LEGACY_MESSAGE = ("Created in dev before test sites: no site repo is set up for 
 
 
 # --------------------------------------------------------------------- GitHub
+# Waits before retrying a GET through a GitHub blip (writes are never retried).
+_GET_BACKOFF_S = (0.5, 1.5)
+_BLIP = (500, 502, 503, 504)
+
+
 def _urllib(method, url, headers, body):
     request = urllib.request.Request(url, data=body, headers=headers, method=method)
     try:
@@ -296,12 +301,28 @@ class GitHub:
         if body is not None:
             data = json.dumps(body).encode()
             headers["Content-Type"] = "application/json"
-        status, raw = self._transport(method, GITHUB_API + path, headers, data)
-        payload = json.loads(raw) if raw else None
+        status, raw = self._send(method, GITHUB_API + path, headers, data)
+        try:
+            payload = json.loads(raw) if raw else None
+        except ValueError:
+            if status in ok:
+                raise
+            payload = None  # an HTML error page
         if status not in ok:
             message = (payload or {}).get("message") if isinstance(payload, dict) else None
             raise SiteRepoError(f"GitHub {method} {path}: {status} {message or ''}".strip())
         return status, payload
+
+    def _send(self, method, url, headers, data):
+        for wait in _GET_BACKOFF_S if method == "GET" else ():
+            try:
+                status, raw = self._transport(method, url, headers, data)
+                if status not in _BLIP:
+                    return status, raw
+            except (urllib.error.URLError, TimeoutError):
+                pass
+            time.sleep(wait)
+        return self._transport(method, url, headers, data)
 
 
 def _app_jwt(app_id, private_key, now):
@@ -1086,14 +1107,21 @@ def _github_mode(profile):
 
 def invite(tenant_id, username, gh=None):
     """A GitHub user gets write access to this one repo (an invitation they
-    accept on GitHub). No tokens are shown or stored."""
+    accept on GitHub). No tokens are shown or stored. A mistyped name is an
+    answer, not an error: it must not count on the errors alarm."""
+    unknown = {"error": "unknown_github_user"}
     if not isinstance(username, str) or not _USERNAME.fullmatch(username.strip().lstrip("@")):
-        raise SiteRepoError("not a GitHub username")
+        return unknown
     username = username.strip().lstrip("@")
     profile = _profile(tenant_id)
     name = repo_name(profile.get("slug"))
     mode = _github_mode(profile)
     gh = gh or github(mode=mode)
+    # Asked first, so a 404 from the PUT below is a missing repo or lost access.
+    # An organisation answers 200 too but cannot be a collaborator.
+    code, user = gh.call("GET", f"/users/{username}", ok=(200, 404))
+    if code == 404 or (user or {}).get("type") == "Organization":
+        return unknown
     code, _ = gh.call("PUT", _repo_path(name, f"/collaborators/{username}", org=mode.org), {"permission": "push"})
     log.info(json.dumps({"action": "invite", "tenantId": tenant_id, "repo": name, "username": username}))
     return {"repo": name, "username": username, "result": "invited" if code == 201 else "already_has_access"}

@@ -26,6 +26,7 @@ from botocore.exceptions import ClientError
 from shared import dynamo, events
 from shared.features import phone_agent as pa
 from shared.features.phone_agent import copy
+from shared.features.phone_agent.metrics import metric
 
 logger = logging.getLogger(__name__)
 _ser = TypeSerializer()
@@ -305,6 +306,7 @@ def process(call, *, state=None, at=None, notify_cap=None):
         if exc.response.get("Error", {}).get("Code") == "TransactionCanceledException":
             return get_call(call["tenantId"], call["callId"])  # processed already (second end webhook)
         raise
+    metric("BilledMinutes", minutes)    # here only: once per metered call, webhook or sweep
     done = get_call(call["tenantId"], call["callId"])
     publish("PhoneCall.Ended", {"tenantId": call["tenantId"], "locationId": call["locationId"],
                                 "callId": call["callId"], "durationSec": int(call.get("durationSec") or 0),

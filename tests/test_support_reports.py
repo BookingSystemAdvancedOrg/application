@@ -81,8 +81,15 @@ def stored(app):
 BASE = {"code": "internal_error", "status": 500, "path": "/bokningar", "requestId": "abc123=", "appVersion": "1.4.1"}
 
 
-def test_stores_the_report_and_notifies(env):
+def test_dev_stores_the_report_without_mail(env):
     app, sqs, queue = env
+    assert report(app, BASE)[0] == 201 and len(stored(app)) == 1
+    assert "Messages" not in sqs.receive_message(QueueUrl=queue, MaxNumberOfMessages=10)
+
+
+def test_stores_the_report_and_notifies(env, monkeypatch):
+    app, sqs, queue = env
+    monkeypatch.setenv("ENVIRONMENT", "prod")
     status, body = report(app, BASE)
     assert status == 201 and body["duplicate"] is False
     [item] = stored(app)
@@ -123,8 +130,9 @@ def test_never_stores_secrets_or_form_contents(env):
     assert report(app, {**BASE, "code": "Not a code"})[0] == 400
 
 
-def test_same_report_within_ten_minutes_is_stored_once(env):
+def test_same_report_within_ten_minutes_is_stored_once(env, monkeypatch):
     app, sqs, queue = env
+    monkeypatch.setenv("ENVIRONMENT", "prod")
     first = report(app, BASE)[1]
     status, again = report(app, BASE)
     assert status == 200 and again == {"reportId": first["reportId"], "duplicate": True}
@@ -208,6 +216,7 @@ def test_only_operators_list_and_tenants_cannot(env):
 
 def test_notification_failure_still_stores(env, monkeypatch):
     app, _, _ = env
+    monkeypatch.setenv("ENVIRONMENT", "prod")
     monkeypatch.setenv("ALERT_TOPIC_ARN", "arn:aws:sns:eu-north-1:123456789012:missing")
     assert report(app, BASE)[0] == 201
     assert len(stored(app)) == 1

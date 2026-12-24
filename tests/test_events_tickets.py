@@ -894,7 +894,7 @@ def test_gift_transfer_accept_and_cancel(env):
     tok = token_of(env)
     ticket_id = sorted(t["ticketId"] for t in tickets(env))[0]
     body = {"transferId": "01TRANSFERAAAAAAAAAAAAAAAA", "ticketId": ticket_id, "kind": "gift",
-            "toEmail": "vän@example.se"}
+            "toEmail": "van@example.se"}
     assert call(env, "POST", "/public/tickets/{token}/transfers", params={"token": tok},
                 body={**body, "kind": "resale"})[1]["code"] == "transfer_closed"
     assert call(env, "POST", "/public/tickets/{token}/transfers", params={"token": tok},
@@ -1165,7 +1165,7 @@ def test_tickets_of_order_uses_get_item_only(env, monkeypatch):
     tok = token_of(env)
     ticket_id = sorted(t["ticketId"] for t in tickets(env))[0]
     body = {"transferId": "01TRANSFERAAAAAAAAAAAAAAAA", "ticketId": ticket_id, "kind": "gift",
-            "toEmail": "vän@example.se"}
+            "toEmail": "van@example.se"}
     assert call(env, "POST", "/public/tickets/{token}/transfers", params={"token": tok}, body=body)[0] == 201
     accept = qr.token("x", TENANT_A, "01TRANSFERAAAAAAAAAAAAAAAA")
     assert call(env, "POST", "/public/ticket-transfers/{transferToken}/accept", params={"transferToken": accept},
@@ -1331,7 +1331,7 @@ def test_nightly_cleans_contacts_after_24_months(env):
     ticket_id = sorted(t["ticketId"] for t in tickets(env))[0]
     call(env, "POST", "/public/tickets/{token}/transfers", params={"token": tok},
          body={"transferId": "01TRANSFERAAAAAAAAAAAAAAAA", "ticketId": ticket_id, "kind": "gift",
-               "toEmail": "vän@example.se"})
+               "toEmail": "van@example.se"})
     call(env, "POST", "/public/ticket-transfers/{transferToken}/accept",
          params={"transferToken": qr.token("x", TENANT_A, "01TRANSFERAAAAAAAAAAAAAAAA")}, body={"name": "Vän"})
     env.table.update_item(Key=et.transfer_key(TENANT_A, "01TRANSFERAAAAAAAAAAAAAAAA"), UpdateExpression="REMOVE #t",

@@ -250,6 +250,13 @@ FUNCTIONS = ("tenant-site-config", "get-availability", "create-pending-reservati
              "mark-arrived", "get-menu", "list-layout-version")
 
 
+def _texts_to(phone) -> bool:
+    """An SMS goes to this number (Nordic, as the notification Lambda sends)."""
+    raw = os.environ.get("SMS_ALLOWED_PREFIXES") or ",".join(SMS_PREFIXES)
+    prefixes = tuple(p.strip() for p in raw.split(",") if p.strip().startswith("+"))
+    return str(phone or "").startswith(prefixes)
+
+
 def function_name(name) -> str:
     env = os.environ.get("ENVIRONMENT", "dev")
     return f"{'' if env == 'prod' else env + '-'}{name}:live"
@@ -560,10 +567,8 @@ class Executor:
 
     @property
     def sms_reachable(self) -> bool:
-        """The caller ID is a number an SMS goes to (Nordic, as the notification Lambda sends)."""
-        raw = os.environ.get("SMS_ALLOWED_PREFIXES") or ",".join(SMS_PREFIXES)
-        prefixes = tuple(p.strip() for p in raw.split(",") if p.strip().startswith("+"))
-        return self.caller_known and self.caller_phone.startswith(prefixes)
+        """The caller ID is a number an SMS goes to."""
+        return self.caller_known and _texts_to(self.caller_phone)
 
     def _guarantee_mode(self, party):
         """How a card guarantee the location asks for this party is taken by
@@ -1406,7 +1411,7 @@ class Executor:
                            "accepted": self._accepted(proposal)})
         return {"reservationId": reservation_id, "booked": True, "date": proposal["date"],
                 "weekday": _weekday(proposal["date"]), "time": proposal["time"], "partySize": proposal["partySize"],
-                "confirmationBy": "sms" if phone else None}
+                "confirmationBy": "sms" if _texts_to(phone) else None}
 
     def _booking_language(self):
         """sv for the Nordic languages, en for every other (the confirmation templates)."""

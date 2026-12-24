@@ -840,9 +840,12 @@ OPENERS_OTHER = "the short natural acknowledgements a polite host uses in that l
 PHONE_KNOWN = ("The confirmation is a text message with a link, sent to the number the caller is calling from; "
                "the read-back may say that a confirmation comes by text message. Never say that anyone will call "
                "the caller.")
-PHONE_HIDDEN = ("The caller's number is hidden. Ask for a phone number for the confirmation, read it back in "
+PHONE_NO_TEXT = ("No text message reaches the number the caller is calling from: never say or promise that a "
+                 "text message or a confirmation will be sent. Never say that anyone will call the caller.")
+PHONE_HIDDEN = ("The caller's number is hidden. Ask for a phone number for the booking, read it back in "
                 "groups of two or three digits in words and get a yes, then pass it as phone. If the caller "
-                "declines, book without a number.")
+                "declines, book without a number. Say that a text message confirms the booking only when "
+                "create_reservation answered confirmationBy sms.")
 
 
 # The five languages added to the Connect line on 2026-11-20 (no, zh, yue, ro, cy): the fixed sentences

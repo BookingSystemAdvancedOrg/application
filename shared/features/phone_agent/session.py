@@ -253,7 +253,8 @@ def call_turn(call, caller_text, *, model, invoke, voice, tenant_row, location, 
                         now_time=now_clock(location), language=prompt_lang, send_sms=send_sms)
     system = agent.system_prompt(prompt_lang, config.get("agentName"), restaurant, executor.today,
                                  config.get("tone"), last_day=executor.last_day, disclose_now=disclose_now,
-                                 phone_known=executor.caller_known, unsupported=state.get("unsupported"),
+                                 phone_known=executor.caller_known, texts=executor.sms_reachable,
+                                 unsupported=state.get("unsupported"),
                                  resume=bool(state.pop("resume", None)), switched=switch_note,
                                  asked=state.get("askedSwitch"), locked=locked)
     answer = language.yes_no(caller_text) if state.get("unsupportedStep") else None

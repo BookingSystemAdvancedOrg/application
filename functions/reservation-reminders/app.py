@@ -10,9 +10,10 @@ PURPOSE:
 
       due  = status "reserved", a guest email or phone, no reminderSentAt,
              starts between now + 1 h and now + H (H = the tenant's
-             notifications.reminderHours, default 24, 0 = off), and booked
-             at least H before its start (a booking made 3 h ahead just got
-             its confirmation - no reminder on top).
+             notifications.reminderHours, default 24, 0 = off), and booked,
+             or last moved to its time (timeChangedAt), at least H before
+             its start (a booking made 3 h ahead just got its confirmation -
+             no reminder on top).
 
     Also expires card-guarantee bookings whose card was never confirmed
     (status pending past pendingExpiresAt) and table holds the guest never
@@ -132,11 +133,11 @@ def is_due(item, now, hours):
         return False
     try:
         starts = r.parse_iso(item["bookedFor"])
-        created = r.parse_iso(item["createdAt"])
+        told = r.parse_iso(max(item["createdAt"], item.get("timeChangedAt") or ""))
     except (KeyError, TypeError, ValueError):
         return False
     window = timedelta(hours=hours)
-    return now + _MIN_LEAD <= starts <= now + window and created <= starts - window
+    return now + _MIN_LEAD <= starts <= now + window and told <= starts - window
 
 
 def _mark(item, now):

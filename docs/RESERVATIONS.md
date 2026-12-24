@@ -106,9 +106,9 @@ Guests get email when they have an address; SMS too when the tenant turned
 `notifications.sms` on (sender = `senderName`), and always for the
 confirmation of a booking made with a card link by SMS (`guaranteeLink` on
 the item: the link SMS promised it; Nordic numbers only). `notifications.reminderHours`
-(default 24, 0 = off) sets the reminder; bookings made inside that window
-get none (the confirmation was just sent), and nothing within 1 h of the
-start. A reminder is claimed with one conditional update (`reminderSentAt`),
+(default 24, 0 = off) sets the reminder; bookings made or moved to a new time
+(`timeChangedAt`) inside that window get none (the guest was just told), and
+nothing within 1 h of the start. A reminder is claimed with one conditional update (`reminderSentAt`),
 so overlapping runs never send twice; a move clears it. Restaurant emails go
 to the location's email unless `notifications.staffEmails` is false.
 
@@ -126,7 +126,7 @@ Reservation table:
 
 | Key | Item |
 |---|---|
-| `LOCATION#<l>` / `RESERVATION#<date>#<id>` | the booking: times (`bookedFor`/`endsAt` UTC, local `date`/`startTime`/`endTime`, `timezone`), `tableIds`, `tableLabels` (Table names), `seats`, `partySize`, `layoutVersion`, guest fields, `source` (online/phone/walk_in/staff), `status`, `linkVersion` (`manageTokenHash` on older bookings), `notice`, `reminderSentAt`, `termsAcceptedAt`, `history[]`, `version`, `tenantId`, `ttl`; a phone booking with a card link also `guaranteeLink` {url, page, by, sends, textedAt} (Phone bookings) |
+| `LOCATION#<l>` / `RESERVATION#<date>#<id>` | the booking: times (`bookedFor`/`endsAt` UTC, local `date`/`startTime`/`endTime`, `timezone`), `tableIds`, `tableLabels` (Table names), `seats`, `partySize`, `layoutVersion`, guest fields, `source` (online/phone/walk_in/staff), `status`, `linkVersion` (`manageTokenHash` on older bookings), `notice`, `reminderSentAt`, `timeChangedAt`, `termsAcceptedAt`, `history[]`, `version`, `tenantId`, `ttl`; a phone booking with a card link also `guaranteeLink` {url, page, by, sends, textedAt} (Phone bookings) |
 | `LOCATION#<l>` / `RID#<id>` | pointer: id -> `date` (read a booking by id; moves update it) |
 | (booking) | also `cardNeeded`, `cardLink` {code, url, sessionId, expiresAt, partySize, sends, textedAt, smsFailed?, smsUnconfirmed?, doneAt?, earlier?}, `cardLinkSends`, `changeHold` {holdId, expiresAt} |
 | `LOCATION#<l>` / `REQUEST#<requestId>` | a staff post seen once: `reservationId`, `bodyHash`, `ttl` 24 h (the same post again answers with that booking; another body `409 request_reused`) |

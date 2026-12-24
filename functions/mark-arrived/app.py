@@ -725,6 +725,7 @@ def _edit(event, ctx, item, lambda_context=None):
     new_item.pop("notice", None)
     if {"date", "startTime"} & set(changes):
         new_item.pop("reminderSentAt", None)  # a new time earns a new reminder
+        new_item["timeChangedAt"] = r.iso(now)  # unless the change itself was that late
         # The card page closes at the old start and its short link row lives
         # until the old end: a new time gets a new link.
         new_item.pop("cardLink", None)

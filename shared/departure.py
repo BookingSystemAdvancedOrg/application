@@ -6,17 +6,26 @@ visit, for statistics and the guest register). Written by table-order (closing
 the order, or "Har gått" on the table) and by mark-arrived (Bokningar).
 
 Both directions are one transaction part: lock counters, hold rows and the
-booking itself, guarded like every other reservation write.
+booking itself, guarded like every other reservation write. So is moving a
+seated party to another table with its order (``move_table``).
 """
 
 from datetime import timedelta
 
-from shared import availability
+from shared import availability, orders
 from shared import reservations as r
 from shared import table_orders as t
 
 LEFT_AT = "leftAt"
 LEFT_BY_TAB = "leftByTab"
+
+
+class TableBooked(Exception):
+    """The table a seated party moves to is booked before their end."""
+
+    def __init__(self, minute):
+        super().__init__("table_booked")
+        self.clock = f"{minute // 60:02d}:{minute % 60:02d}"
 
 
 def has_left(item):
@@ -70,6 +79,41 @@ def leave(item, actor, now, *, tab_id=None):
     ops.append(_booking_update(item, actor, now, entry, condition=f"attribute_not_exists({LEFT_AT})",
                                sets=sets, values=values))
     return ops, _after(item, entry, actor, now, **changes)
+
+
+def move_table(item, dropped, tables, actor, now, tenant_id, location):
+    """Transaction items that move a seated booking's table hold: ``dropped``
+    (a table id or None) is given back, ``tables`` ([{tableId, label, seats}])
+    are its tables afterwards. The booking keeps its own start and end, but a
+    new table only has to be free from now on. Raises TableBooked."""
+    location_id, date_str = item["locationId"], item["date"]
+    old = item.get("tableIds") or []
+    new = [x["tableId"] for x in tables]
+    added = [x for x in new if x not in old]
+    versions = r.read_lock_versions(location_id, date_str, sorted({*added, *([dropped] if dropped else [])}))
+    availability.set_tenant(tenant_id)
+    local = orders.local_now(location, now)
+    past = local.date().isoformat() > date_str
+    start = 24 * 60 if past else max(local.hour * 60 + local.minute, availability.minute_of_day(item["startTime"]))
+    end = availability.minute_of_day(item["endTime"])
+    taken = [x["startMinute"] for x in (
+        availability.validate_occupancy(row, location_id, date_str)
+        for row in (availability.query_occupancies(location_id, date_str) if start < end else [])
+        if row.get("reservationId") != item["reservationId"])
+        if x["tableId"] in added and availability.intervals_overlap(start, end, x["startMinute"], x["endMinute"])]
+    if taken:
+        raise TableBooked(min(taken))
+    seats = sum(int(x["seats"]) for x in tables)
+    entry = r.history_entry("edited", actor, now, fields=["tableIds"], previousTableIds=list(old), tableIds=new)
+    return [
+        *r.lock_updates(location_id, date_str, versions),
+        *r.release_items({**item, "tableIds": [dropped] if dropped else []}),
+        *r.hold_items(location_id, date_str, item["startTime"], item["endTime"], added, item["reservationId"],
+                      r.parse_iso(item["endsAt"]), now=now),
+        _booking_update(item, actor, now, entry, condition=f"attribute_not_exists({LEFT_AT})",
+                        sets=("tableIds = :tables", "tableLabels = :labels", "seats = :seats"),
+                        values={":tables": new, ":labels": [x["label"] for x in tables], ":seats": seats}),
+    ]
 
 
 def retake_holds(item, tenant_id):

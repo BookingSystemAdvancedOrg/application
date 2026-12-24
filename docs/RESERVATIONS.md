@@ -529,6 +529,8 @@ start is 14:30. Exceptions, all staff-only:
   the waitlist table picker and offers also use. Seating a waiting party
   (waitlist `seat`) books the walk-in slot above. A walk-in is always booked for today
   in the location's timezone and is never moved to another day;
+- a seated guest of any source may change tables (`tableIds`), never date or
+  time (`409 not_movable`);
 - editing a booking that keeps its own date and time (new tables, more
   guests) works right up to and during the visit, even when that time
   predates the grid (a booking made under an older schedule).

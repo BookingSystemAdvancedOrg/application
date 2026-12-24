@@ -6194,7 +6194,9 @@ paths:
       summary: Move the tab to another table (Flytta)
       operationId: moveTableOrder
       description: The target must be free (409 `table_has_open_order`) and no other party may be seated there (409
-        `table_taken`). A parked (Ej betald) tab may move back to a table. Open tickets are relabelled and the
+        `table_taken`). The seated party's booking moves along (its tables, not its time), unless it already has
+        the target; a booking on the target before the party's end is 409 `table_taken` with its time in the
+        message. A parked (Ej betald) tab may move back to a table. Open tickets are relabelled and the
         stations get a moved slip.
       security:
       - bearerAuth: []

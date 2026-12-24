@@ -623,8 +623,11 @@ def _edit(event, ctx, item, lambda_context=None):
         raise r.InvalidState("guest_left")
 
     if moving or (party != item.get("partySize") and party > int(item.get("seats", 0))):
-        # A drop-in is arrived from the start and can still change tables.
-        seated = item["status"] == r.ARRIVED and item.get("source") == "walk_in"
+        # A seated guest can still change tables; only a drop-in also its time.
+        same_time = (data.get("date", item["date"]) == item["date"]
+                     and data.get("startTime", item["startTime"]) == item["startTime"])
+        seated = item["status"] == r.ARRIVED and (
+            item.get("source") == "walk_in" or ("tableIds" in data and same_time))
         if item["status"] not in r.ACTIVE and not seated:
             raise r.InvalidState("not_movable")
         new_date = r.validate_date(data.get("date", item["date"]))
@@ -644,11 +647,10 @@ def _edit(event, ctx, item, lambda_context=None):
         # the half-hour grid. A move to another time needs the usual 30 min
         # lead time, like any new booking - except a walk-in's, which follows
         # the walk-in rule (the guest is already there).
-        same_time = new_date == item["date"] and new_start == item["startTime"]
         # Keeping its time also keeps its length (rule snapshot + extension),
         # whatever the location's rules say today.
-        if same_time and item.get("source") == "walk_in":
-            # A drop-in may sit outside opening hours and off the grid.
+        if same_time and (item.get("source") == "walk_in" or item["status"] == r.ARRIVED):
+            # A drop-in may sit outside opening hours and off the grid; a seated guest just stays.
             context = availability.own_time_context(
                 location_id, new_date, now, item["startTime"], _own_minutes(item))
         else:

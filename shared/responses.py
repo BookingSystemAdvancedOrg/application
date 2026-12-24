@@ -5,9 +5,15 @@ Only for routes behind API Gateway; the event-driven functions
 """
 
 import json
+import logging
 import re
+import sys
 from decimal import Decimal
 from typing import Any, Optional
+
+from botocore.exceptions import ClientError
+
+logger = logging.getLogger(__name__)
 
 # Error bodies: {"error": <what it always was>, "code": <stable snake_case>,
 # "field": <the request field it is about, when a validation message names
@@ -31,6 +37,8 @@ _BY_STATUS = {400: "invalid_request", 401: "unauthorized", 403: "forbidden", 404
               405: "method_not_allowed", 409: "conflict", 413: "too_large", 415: "unsupported_media_type",
               422: "invalid_request", 429: "too_many_requests"}
 _MAX_MESSAGE = 300
+# An access-denied message can name the recipient (SNS a phone number, SES an address).
+_CONTACT = re.compile(r"\+\d{6,}|[^\s/:]+@[^\s/:]+")
 
 
 def error_fields(status_code: int, message: str) -> dict:
@@ -73,10 +81,46 @@ def _json_default(value: Any) -> Any:
     raise TypeError(f"Object of type {type(value).__name__} is not JSON serializable")
 
 
+def _aws_error(exc) -> Optional[ClientError]:
+    """The ClientError itself or the one a function's own exception was raised from."""
+    for _ in range(5):
+        if exc is None or isinstance(exc, ClientError):
+            return exc
+        exc = exc.__cause__ or exc.__context__
+    return None
+
+
+def log_server_error(status_code: int, code: Any = None) -> None:
+    """One line per 5xx answer: the exception being handled, by type and AWS
+    code. Its message only when AWS refused the call (the text names the
+    missing permission); other messages can hold guest data. Never raises."""
+    try:
+        line = {"event": "http_5xx", "status": status_code}
+        if isinstance(code, str) and _CODE.match(code):
+            line["code"] = code
+        exc = sys.exc_info()[1]
+        if exc is None:
+            logger.warning(json.dumps(line))
+            return
+        line["exception"] = type(exc).__name__
+        aws = _aws_error(exc)
+        if aws is not None:
+            error = aws.response.get("Error") or {}
+            message = str(error.get("Message") or "")
+            line.update(awsCode=error.get("Code"), operation=aws.operation_name)
+            if str(error.get("Code")).startswith("AccessDenied") or "not authorized to perform" in message:
+                line["message"] = _CONTACT.sub("***", message)
+        logger.error(json.dumps(line))
+    except Exception:  # noqa: BLE001 - the answer matters more than its log line
+        pass
+
+
 def json_response(status_code: int, body: Any, headers: Optional[dict] = None) -> dict:
     """Build a Lambda proxy response dict for an API Gateway v2 (HTTP API) route."""
     if status_code >= 400 and isinstance(body, dict) and isinstance(body.get("error"), str) and "code" not in body:
         body = {**body, **error_fields(status_code, body["error"])}
+    if status_code >= 500:
+        log_server_error(status_code, (body.get("code") or body.get("error")) if isinstance(body, dict) else None)
     return {
         "statusCode": status_code,
         "headers": {"Content-Type": "application/json", **(headers or {})},

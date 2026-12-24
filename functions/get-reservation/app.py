@@ -60,7 +60,7 @@ from datetime import date
 
 from botocore.exceptions import BotoCoreError, ClientError
 
-from shared import card_link, guarantee, http, manage_link, messages, short_link, tenant
+from shared import card_link, guarantee, http, manage_link, messages, responses, short_link, tenant
 from shared import reservations as r
 from shared import super_access
 
@@ -143,6 +143,8 @@ _SECURITY = {"Cache-Control": "no-store", "Referrer-Policy": "no-referrer", "X-R
 
 
 def _html(status, title, paragraphs):
+    if status >= 500:
+        responses.log_server_error(status)
     body = "".join(f"<p style='margin:0 0 8px'>{html.escape(p)}</p>" for p in paragraphs)
     return {"statusCode": status,
             "headers": {"Content-Type": "text/html; charset=utf-8", **_SECURITY,

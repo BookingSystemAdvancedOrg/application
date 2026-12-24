@@ -61,6 +61,7 @@ logger.setLevel(logging.INFO)
 CHECKOUT_IP_LIMIT = (10, 600)
 BALANCE_IP_LIMIT = (20, 600)
 CODE_SEND_GRACE_SECONDS = 120
+VOID_ATTEMPTS = 3
 REFUND_RECORD_SECONDS = 600  # by then a refund Stripe took is on its TX, or the answer was lost
 _clients = {}
 
@@ -701,6 +702,42 @@ def _notify_refund_failed(tenant_id, card, amount):
             + (f"\nKöpare: {card['buyerEmail']}\n" if card.get("buyerEmail") else ""), reply_to=None)
 
 
+def _refunded_in_stripe(tenant_id, purchase_id, kind, obj):
+    """A refund made in Stripe or a lost dispute, on the card as it is now. None when the card changed
+    meanwhile (a redemption, a credit): the caller asks again, so the void takes the whole balance."""
+    card = gc.get_card(tenant_id, gc.card_id_for(purchase_id))
+    if not card:
+        return "already_void"
+    refunded, charged = int(obj.get("amount_refunded") or 0), int(obj.get("amount") or 0)
+    if card["status"] == "void":
+        pending = gc.pending_refund(card, gc.transactions(tenant_id, card["cardId"]))
+        if not pending or kind != "charge.refunded":
+            return "already_void"
+        if refunded == charged:  # all of it is back with the buyer: nothing left to refund
+            _refund_done(tenant_id, card["cardId"], pending["txId"], str(obj.get("id")), 0)
+            return "refund_finished"
+    if kind == "charge.refunded" and refunded != charged:
+        # A partial refund made in Stripe: the guest still holds the card, so it is flagged on the card
+        # for the owner to settle by hand (E8 adjust or E9 refund), never voided (ADR-E 9).
+        logger.warning(json.dumps({"event": "giftcard.partial_refund", "tenantId": tenant_id,
+                                   "cardId": card["cardId"], "chargeId": obj.get("id"),
+                                   "amountRefundedOre": refunded, "amountOre": charged}))
+        gc.table().update_item(Key=gc.card_key(tenant_id, card["cardId"]),
+                               UpdateExpression="SET partialRefundOre = :r, partialRefundAt = :at",
+                               ConditionExpression="attribute_exists(PK)",
+                               ExpressionAttributeValues={":r": refunded, ":at": gc.iso(gc.now())})
+        return "flagged:partial_refund"
+    try:
+        _, _, created = gc.change_balance(tenant_id, card["cardId"], f"void-{obj.get('id')}", -int(card["balanceOre"]),
+                                          "void", "system", card["soldAtLocationId"], allow_expired=True,
+                                          expect_version=int(card["version"]))
+    except gc.GiftCardError as exc:
+        if exc.code not in ("insufficient_balance", "changed_retry", "card_void"):
+            raise
+        return None
+    return "voided" if created else "already_void"
+
+
 def stripe_event(event):
     tenant_id, kind, account, obj = event.get("tenantId"), event.get("type"), event.get("account"), \
         event.get("object") or {}
@@ -736,31 +773,12 @@ def stripe_event(event):
     if kind in ("charge.refunded", "charge.dispute.closed"):
         if kind == "charge.dispute.closed" and obj.get("status") != "lost":
             return "ignored:dispute_won"
-        card = gc.get_card(tenant_id, gc.card_id_for(purchase_id))
-        if not card:
-            return "already_void"
-        refunded, charged = int(obj.get("amount_refunded") or 0), int(obj.get("amount") or 0)
-        if card["status"] == "void":
-            pending = gc.pending_refund(card, gc.transactions(tenant_id, card["cardId"]))
-            if not pending or kind != "charge.refunded":
-                return "already_void"
-            if refunded == charged:  # all of it is back with the buyer: nothing left to refund
-                _refund_done(tenant_id, card["cardId"], pending["txId"], str(obj.get("id")), 0)
-                return "refund_finished"
-        if kind == "charge.refunded" and refunded != charged:
-            # A partial refund made in Stripe: the guest still holds the card, so it is flagged on the card
-            # for the owner to settle by hand (E8 adjust or E9 refund), never voided (ADR-E 9).
-            logger.warning(json.dumps({"event": "giftcard.partial_refund", "tenantId": tenant_id,
-                                       "cardId": card["cardId"], "chargeId": obj.get("id"),
-                                       "amountRefundedOre": refunded, "amountOre": charged}))
-            gc.table().update_item(Key=gc.card_key(tenant_id, card["cardId"]),
-                                   UpdateExpression="SET partialRefundOre = :r, partialRefundAt = :at",
-                                   ConditionExpression="attribute_exists(PK)",
-                                   ExpressionAttributeValues={":r": refunded, ":at": gc.iso(gc.now())})
-            return "flagged:partial_refund"
-        _, _, created = gc.change_balance(tenant_id, card["cardId"], f"void-{obj.get('id')}", -int(card["balanceOre"]),
-                                          "void", "system", card["soldAtLocationId"], allow_expired=True)
-        return "voided" if created else "already_void"
+        for _ in range(VOID_ATTEMPTS):
+            result = _refunded_in_stripe(tenant_id, purchase_id, kind, obj)
+            if result:
+                return result
+        # stripe-webhook answers 500, Stripe delivers it again: a refunded card must never stay usable
+        raise RuntimeError("the refunded gift card kept changing")
     return "ignored:type"
 
 

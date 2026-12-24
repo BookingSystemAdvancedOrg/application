@@ -522,6 +522,55 @@ def test_charge_refunded_voids_only_a_full_refund(env):
     assert refunded(env, 50000)["result"] == "already_void"
 
 
+@pytest.mark.parametrize("delta,kind", [(-10000, "redeem"), (10000, "reverse")])
+def test_a_card_that_changes_while_it_is_voided_ends_empty(env, monkeypatch, delta, kind):
+    _, card_id = issue(env)
+    real, between = gc.change_balance, [1]
+
+    def change(*args, **kwargs):
+        if between and args[4] == "void":
+            between.pop()
+            real(TENANT_A, card_id, "01BETWEENAAAAAAAAAAAAAAAAA", delta, kind, "online", LOC_A)
+        return real(*args, **kwargs)
+    monkeypatch.setattr(gc, "change_balance", change)
+    assert refunded(env, 50000)["result"] == "voided"
+    card = gc.get_card(TENANT_A, card_id)
+    assert int(card["balanceOre"]) == 0 and card["status"] == "void"
+    voids = [t for t in gc.transactions(TENANT_A, card_id) if t["kind"] == "void"]
+    assert [(t["txId"], int(t["amountOre"])) for t in voids] == [("void-ch_1", -50000 - delta)]
+    assert refunded(env, 50000)["result"] == "already_void"
+
+
+def test_a_card_that_keeps_changing_fails_the_hook_so_stripe_sends_it_again(env, monkeypatch):
+    _, card_id = issue(env)
+    real, n = gc.change_balance, []
+
+    def change(*args, **kwargs):
+        if args[4] == "void":
+            n.append(1)
+            real(TENANT_A, card_id, f"01BETWEEN{len(n)}AAAAAAAAAAAAAAAA", -1000, "redeem", "online", LOC_A)
+        return real(*args, **kwargs)
+    monkeypatch.setattr(gc, "change_balance", change)
+    with pytest.raises(RuntimeError):
+        refunded(env, 50000)
+    assert len(n) == 3
+    monkeypatch.setattr(gc, "change_balance", real)
+    assert refunded(env, 50000)["result"] == "voided" and int(gc.get_card(TENANT_A, card_id)["balanceOre"]) == 0
+
+
+def test_a_card_voided_by_another_delivery_meanwhile_is_already_void(env, monkeypatch):
+    _, card_id = issue(env)
+    real, first = gc.change_balance, [1]
+
+    def change(*args, **kwargs):
+        if first:
+            first.pop()
+            real(*args, **kwargs)
+        return real(*args, **kwargs)
+    monkeypatch.setattr(gc, "change_balance", change)
+    assert refunded(env, 50000)["result"] == "already_void"
+
+
 def test_code_email_resent_on_replay_when_the_first_send_failed(env):
     enable(env)
     assert buy(env)[0] == 200

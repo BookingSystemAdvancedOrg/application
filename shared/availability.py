@@ -417,6 +417,7 @@ def _first_step(minute):
 
 
 _DAY_END = 23 * 60 + 59  # a booking ends on the date it starts
+_MIDNIGHT = 24 * 60
 
 
 def _interval_starts(opens_at, closes_at, duration_at, last_seating, keep_start):
@@ -426,16 +427,17 @@ def _interval_starts(opens_at, closes_at, duration_at, last_seating, keep_start)
     longer) before closing, plus ``keep_start`` (an existing booking's own
     time, which may predate the grid or the rule) when the booking fits the
     interval. ``closes_at`` above 23:59 is a closing after midnight: last
-    seating counts from it, but the booking still ends by 23:59."""
-    starts = []
-    for start in range(_first_step(opens_at), min(closes_at, _DAY_END), SLOT_STEP_MINUTES):
-        if start != keep_start and start <= min(closes_at - max(duration_at(start), last_seating),
-                                                _DAY_END - duration_at(start)):
-            starts.append((start, duration_at(start)))
-    if keep_start is not None and opens_at <= keep_start <= min(closes_at, _DAY_END) - duration_at(keep_start):
-        starts.append((keep_start, duration_at(keep_start)))
+    seating counts from it, but the booking still ends by midnight, stored as
+    23:59 (one minute shorter than its rule)."""
+    def fits(start, latest_end):
+        return start + duration_at(start) <= min(latest_end, _MIDNIGHT)
+
+    starts = [start for start in range(_first_step(opens_at), min(closes_at, _DAY_END), SLOT_STEP_MINUTES)
+              if start != keep_start and fits(start, closes_at) and start <= closes_at - last_seating]
+    if keep_start is not None and opens_at <= keep_start and fits(keep_start, closes_at):
+        starts.append(keep_start)
         starts.sort()
-    return starts
+    return [(start, min(duration_at(start), _DAY_END - start)) for start in starts]
 
 
 def _candidate_slots(details, location, now, *, earliest=None, keep_start=None, keep_minutes=None):

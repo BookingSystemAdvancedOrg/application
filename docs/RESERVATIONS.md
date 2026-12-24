@@ -509,7 +509,8 @@ retry a failed charge, refund (owner), and new phone / walk-in bookings.
 
 Bookings start on the clock's half hours (14:00, 14:30 - never 14:02),
 every 30 minutes inside opening hours, with the whole booking before
-closing and no start later than `lastSeatingMinutes` before it (`shared/availability.py`, `SLOT_STEP_MINUTES`). A booking must
+closing (a booking that runs to midnight is stored as ending 23:59, one
+minute under its rule: 22:00 with two hours is 22:00-23:59) and no start later than `lastSeatingMinutes` before it (`shared/availability.py`, `SLOT_STEP_MINUTES`). A booking must
 start at least 30 minutes from now (`LEAD_TIME`) - online, by phone and
 when staff move a booking to another time. At 13:32 the first bookable
 start is 14:30. Exceptions, all staff-only:
@@ -563,7 +564,7 @@ the admin's Inställningar > Profil "Bokningstid"):
   the party keeps the booking's own end; a move to another time takes the
   rule of that time.
 - **Extension (staff only).** `PATCH .../reservations/{r}` `{endTime,
-  overrideRule?}` for `reserved`/`arrived`: 15-minute steps, at least 15
+  overrideRule?}` for `reserved`/`arrived`: 15-minute steps (or 23:59), at least 15
   minutes long, never past closing (`after_closing`; a walk-in or a party seated from
   the waitlist may pass it, and its quarters may also count from its own start), free on every table
   of the booking (`table_taken`). Longer than the rule needs the rule to

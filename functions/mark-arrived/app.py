@@ -318,7 +318,8 @@ def _extend(ctx, item, end_time, override, now):
         raise r.InvalidState("after_closing")
     walk_in = item.get("source") == "walk_in" or item.get("dropIn") is True  # or seated from the queue
     # A drop-in starts on any 5 minutes: its quarters may count from its start.
-    if end % booking_rules.TIME_STEP and not (walk_in and (end - start) % booking_rules.TIME_STEP == 0):
+    # 23:59 is midnight: a booking ends on the date it starts.
+    if end_time != r.DAY_END and end % booking_rules.TIME_STEP and not (walk_in and (end - start) % booking_rules.TIME_STEP == 0):
         raise ValueError(f"endTime must be in steps of {booking_rules.TIME_STEP} minutes")
     if end - start < booking_rules.MIN_MINUTES:
         raise ValueError(f"endTime must be at least {booking_rules.MIN_MINUTES} minutes after startTime")

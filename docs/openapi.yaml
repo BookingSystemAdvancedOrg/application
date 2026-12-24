@@ -3541,7 +3541,9 @@ paths:
         - name: compare
           in: query
           required: false
-          description: The equally long period before, the same days a year earlier, or none.
+          description: 'previous: both dates back ceil(days/7) weeks, so weekdays match. year: 364 days back for
+            periods up to 14 days, else the same calendar dates (29 February becomes 28). none. The answer''s
+            compare.from and compare.to are the dates used.'
           schema:
             type: string
             enum: [previous, year, none]

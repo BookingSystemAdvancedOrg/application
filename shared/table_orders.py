@@ -34,6 +34,7 @@ from boto3.dynamodb.types import TypeDeserializer, TypeSerializer
 from botocore.exceptions import ClientError
 
 from shared import dynamo, menu, orders, routing
+from shared.reservations import stay_ends_at
 from shared.table_names import table_title, tables_from_layout  # noqa: F401 (re-exported)
 
 _serializer = TypeSerializer()
@@ -1129,7 +1130,7 @@ def still_seated(reservation, now, location=None):
     whose guest has not left (shared/departure.py)."""
     window = _window(reservation, location)
     return bool(window) and reservation.get("status") == "arrived" and not reservation.get("leftAt") \
-        and now < window[1] + timedelta(minutes=ARRIVED_GRACE_MINUTES)
+        and now < stay_ends_at(reservation, location, window[1]) + timedelta(minutes=ARRIVED_GRACE_MINUTES)
 
 
 def guests_by_table(reservations, now, location=None):

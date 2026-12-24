@@ -98,7 +98,7 @@ def _locations():
     table = dynamo.table(os.environ["LOCATION_TABLE_NAME"])
     request = {
         "FilterExpression": Attr("SK").begins_with("LOCATION#"),
-        "ProjectionExpression": "PK, SK, locationId, tenantId, #tz",
+        "ProjectionExpression": "PK, SK, locationId, tenantId, #tz, businessHours, specialDays",
         "ExpressionAttributeNames": {"#tz": "timezone"},
     }
     while True:

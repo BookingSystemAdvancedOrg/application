@@ -3,7 +3,8 @@
 A seated party's stay ends at its booking's ``endsAt``: the booking length the
 restaurant set (Inställningar, Bokningstid; a drop-in the same) plus any
 extension staff gave it from the table map (mark-arrived, ``endTime``). After
-that the sweep frees the table, so the admin map shows it as free and the
+that the sweep frees the table (a booking cut at 23:59 on an evening open past
+midnight: after closing time, ``reservations.stay_ends_at``), so the admin map shows it as free and the
 holds are gone:
 
 * an open order with nothing to pay is closed the way Stäng closes it
@@ -36,9 +37,9 @@ logger = logging.getLogger(__name__)
 ACTOR = {"sub": "booqy-auto", "name": "Booqy"}
 
 
-def _ends_at(booking):
+def _ends_at(booking, location):
     try:
-        return r.parse_iso(booking["endsAt"])
+        return r.stay_ends_at(booking, location, r.parse_iso(booking["endsAt"]))
     except (KeyError, TypeError, ValueError):
         return None
 
@@ -47,15 +48,15 @@ def _seated(booking):
     return booking.get("status") == r.ARRIVED and not departure.has_left(booking)
 
 
-def stay_over(booking, now):
+def stay_over(booking, location, now):
     """True when a seated booking's stay (with extensions) has ended."""
-    end = _ends_at(booking)
+    end = _ends_at(booking, location)
     return _seated(booking) and end is not None and end <= now
 
 
-def _tab_due(tab, booking, cutoff, now):
+def _tab_due(tab, booking, location, cutoff, now):
     if booking is not None and booking.get("status") == r.ARRIVED:
-        end = _ends_at(booking)
+        end = _ends_at(booking, location)
         return end is not None and end <= now
     return (tab.get("openedDate") or cutoff) < cutoff
 
@@ -92,7 +93,7 @@ def sweep(location, now):
     locks = t.open_locks(location_id, now)
     tabs = t.load_by_locks(location_id, locks) if locks else []
     bookings = _bookings(location_id, today)
-    if not tabs and not any(stay_over(b, now) for b in bookings.values()):
+    if not tabs and not any(stay_over(b, location, now) for b in bookings.values()):
         return done
     by_booking = {}
     for tab in tabs:
@@ -103,7 +104,7 @@ def sweep(location, now):
         if tab.get("parkedAt"):
             continue
         booking = bookings.get(tab.get("reservationId") or "")
-        if not _tab_due(tab, booking, cutoff, now):
+        if not _tab_due(tab, booking, location, cutoff, now):
             continue
         before = int(tab["version"])
         paid_nothing = int(tab.get("referenceTotal") or 0) == 0
@@ -137,7 +138,7 @@ def sweep(location, now):
                      if x["tabId"] not in handled and not x.get("parkedAt")}
     for booking in bookings.values():
         rid = booking["reservationId"]
-        if rid in handled or rid in open_bookings or not stay_over(booking, now):
+        if rid in handled or rid in open_bookings or not stay_over(booking, location, now):
             continue
         try:
             r.transact([*_leave_ops(booking, now), t.state_op(location_id)])

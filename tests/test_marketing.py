@@ -16,7 +16,7 @@ import pytest
 from boto3.dynamodb.types import TypeSerializer
 from moto import mock_aws
 
-from shared import consent, dynamo
+from shared import consent, dynamo, super_access
 from shared import marketing as m
 from shared import tenant as shared_tenant
 from test_consent import consent_table
@@ -464,6 +464,38 @@ def test_subscriber_admin_and_export(env):
     assert admin(fn, "POST", f"/marketing/subscribers/{sid}/unsubscribe")["statusCode"] == 404
     assert admin(fn, "DELETE", f"/marketing/subscribers/{sid}")["statusCode"] == 404
     assert len(body_of(admin(fn, "GET", "/marketing/subscribers"))["subscribers"]) == 2
+
+
+def test_only_the_owner_exports_subscribers(env, caplog):
+    fn = load("marketing")
+    make_subscribers(env, 2)
+    table = boto3.resource("dynamodb", region_name=REGION).Table("test-tenant")
+    table.update_item(Key={"PK": f"TENANT#{TENANT_A}", "SK": "PROFILE"}, UpdateExpression="SET staffAccess = :a",
+                      ExpressionAttributeValues={":a": {"defaults": ["marknadsforing"]}})
+    shared_tenant.reset_caches()
+    caplog.clear()
+
+    assert admin(fn, "GET", "/marketing/subscribers", role="staff_user")["statusCode"] == 200
+    refused = admin(fn, "GET", "/marketing/subscribers/export", role="staff_user")
+    assert refused["statusCode"] == 403 and body_of(refused)["error"] == "owner_only"
+    assert "subscribers_exported" not in caplog.text
+
+    assert admin(fn, "GET", "/marketing/subscribers/export")["statusCode"] == 200
+    lines = [json.loads(r.getMessage()) for r in caplog.records if "subscribers_exported" in r.getMessage()]
+    assert lines == [{"marketing": "subscribers_exported", "tenantId": TENANT_A, "sub": "owner-a-sub", "rows": 2}]
+    assert "@" not in caplog.text
+
+
+def test_a_support_session_never_exports_subscribers(env):
+    """The gate refuses the path, and so does the handler on its own."""
+    fn = load("marketing")
+    event = {"routeKey": "GET /marketing/{proxy+}", "pathParameters": {"proxy": "subscribers/export"}}
+    with pytest.raises(super_access._Refused) as refused:
+        super_access.check(event)
+    assert refused.value.status == 403
+    support = shared_tenant.TenantContext(TENANT_A, {}, "owner_user", "super-sub", super=True)
+    out = fn._subscribers(support, "GET", ["export"], event)
+    assert out["statusCode"] == 403 and body_of(out)["error"] == "owner_only"
 
 
 def test_overview_totals(env):

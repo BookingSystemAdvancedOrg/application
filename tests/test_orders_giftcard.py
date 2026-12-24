@@ -334,6 +334,15 @@ def test_status_page_settles_a_part_gift_card_order(env, monkeypatch):
     assert page["status"] == "confirmed"
 
 
+def test_status_page_offers_only_the_part_the_gift_card_did_not_cover(env, monkeypatch):
+    giftcards_on(env)
+    calls = install_hook(monkeypatch, "gift-cards", "checkout.giftcard", reserve(10000))
+    body = body_of(post_order(env, giftCardCode="ABCD", embedded=True))
+    page = body_of(env["m"]["get"].handler(status_event(body["orderId"], body["statusToken"]), None))
+    assert page["payment"]["chargedAmount"] == TOTAL - 10000 == body["chargedAmount"]
+    assert [c["op"] for c in calls] == ["reserve"]
+
+
 def _paid_gift_order(env, monkeypatch, debited):
     giftcards_on(env)
     calls = install_hook(monkeypatch, "gift-cards", "checkout.giftcard", reserve(debited))

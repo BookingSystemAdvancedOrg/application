@@ -5217,7 +5217,9 @@ paths:
         Public, with the `X-Order-Token` (from POST /order or the link in
         the guest's SMS/e-mail); a wrong token answers 404. A pending order
         is checked with Stripe, so the page right after payment already
-        shows `confirmed`.
+        shows `confirmed`. While its payment is still open (the guest left
+        it, for example a cancelled Swish payment) `payment` lets the site
+        show the payment form again: same order, same session.
       security: []
       x-required-groups: []
       responses:
@@ -5229,7 +5231,26 @@ paths:
           content:
             application/json:
               schema:
-                $ref: '#/components/schemas/GuestOrder'
+                allOf:
+                  - $ref: '#/components/schemas/GuestOrder'
+                  - type: object
+                    properties:
+                      payment:
+                        type: object
+                        description: |
+                          Only while the order is pending_payment and its
+                          embedded Checkout Session is open.
+                        required: [clientSecret, stripeAccount, chargedAmount]
+                        properties:
+                          clientSecret: {type: string}
+                          stripeAccount: {type: string}
+                          chargedAmount: {type: integer, description: What the guest pays by card (öre).}
+                          methods:
+                            type: array
+                            description: As in OrderCreated; absent when Stripe did not say.
+                            items:
+                              type: string
+                              enum: [card, swish, klarna]
         '404':
           $ref: '#/components/responses/OrderNotFound'
         '503':

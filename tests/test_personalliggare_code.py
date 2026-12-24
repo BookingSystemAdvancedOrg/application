@@ -512,3 +512,11 @@ def test_correction_rows_carry_no_registration_method(env):
     assert "method" not in pl._row(fix, with_identity=True)
     assert "method" not in env.api._record_view(fix, with_identity=True)
     assert env.api._record_view(records[0])["method"] == "login"
+
+
+def test_lockout_covers_the_whole_ipv6_network(cenv):
+    code = new_code(cenv)
+    for i in range(5):
+        assert lookup(cenv, "482915", sub=f"dev-{i}", as_=OWNER_A, ip=f"2001:db8:1:2::{i + 1}")[0] == 422
+    assert lookup(cenv, code, sub="fresh-device", as_=OWNER_A, ip="2001:db8:1:2:aaaa::9")[0] == 429
+    assert lookup(cenv, code, sub="another-device", as_=OWNER_A, ip="2001:db8:1:3::1")[0] == 200

@@ -56,7 +56,7 @@ from botocore.exceptions import ClientError
 
 from botocore.exceptions import BotoCoreError
 
-from shared import dynamo, safe_compare
+from shared import dynamo, request_guard, safe_compare
 from shared.hash_chain import entry_hash
 
 FEATURE_ID = "personalliggare"
@@ -994,7 +994,8 @@ def guard_attempt(tenant_id: str, location_id: str, sub, ip) -> list:
     minutes and every request answers 429 without evaluating the code. A
     refused request counts nothing extra. Returns the counters to give back
     on success. Any store failure raises 503: we refuse, never allow."""
-    keys = [(kind, value) for kind, value in (("sub", sub), ("ip", ip), ("loc", location_id)) if value]
+    keys = [(kind, value) for kind, value in (("sub", sub), ("ip", request_guard.client(ip)), ("loc", location_id))
+            if value]
     device = [(k, v) for k, v in keys if k in ("sub", "ip")]
     at = int(now().timestamp())
     tbl, counted = state_table(), []

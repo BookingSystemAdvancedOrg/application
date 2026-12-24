@@ -163,6 +163,10 @@ SAY = {
     "guaranteeLinkFailed": ("The text message with the card link could not be sent. Apologise, say: \"" +
                             copy.GUARANTEE_CALLBACK["en"] + "\" If yes, call request_callback with topic "
                             "guarantee."),
+    # The caller cancelled: their own receipt, never the restaurant's apology. A late fee is the staff's call.
+    "cancelled": ("Confirm it like a receipt, in the caller's language (in Swedish: \"Din bokning är avbokad. "
+                  "Hoppas vi ses en annan gång!\"). Never apologise, never say the restaurant cancelled it, and "
+                  "never mention a fee or a charge."),
     "notConfirmed": "Read back the day, time, number of guests and name, and wait for a clear yes first.",
     # The caller has not yet heard a read-back of this: the table, the booking or the new day was only
     # looked up in this reply (a change, or a yes to something else). The check stays valid.
@@ -1662,12 +1666,13 @@ class Executor:
             status, _ = self._call("mark-arrived", "POST",
                                    "/locations/{locationId}/reservations/{reservationId}/status",
                                    {"reservationId": args["reservationId"]},
-                                   body={"status": "cancelled", "reason": "Avbokad via telefonassistenten"},
+                                   body={"status": "cancelled", "reason": "Avbokad via telefonassistenten",
+                                         "cancelledBy": "guest"},
                                    staff=True)
             if status not in (200, 201):
                 return {"ok": False, "code": "cancel_refused"}
         self.state.update({"outcome": "cancelled", "reservationId": args["reservationId"]})
-        return {"ok": True, "cancelled": True}
+        return {"ok": True, "cancelled": True, "say": SAY["cancelled"]}
 
     def get_menu(self, args):
         status, body = self._call("get-menu", "GET", "/locations/{locationId}/menu")

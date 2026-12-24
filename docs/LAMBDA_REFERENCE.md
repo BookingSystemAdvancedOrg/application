@@ -903,7 +903,7 @@ For a DynamoDB `5xx`, timeout, or transport error, a single-item write may alrea
 
 Malformed paths, JSON, or fields return `400`; missing targets and unknown proxy paths return `404`; recognized paths with the wrong method return `405` with `Allow`; inconsistent directory mirrors, duplicate identities, or conditional conflicts return `409`; throttling returns `429`; and malformed AWS responses or unexpected Cognito/DynamoDB/transport failures return a sanitized `503`. Raw AWS error messages are never returned.
 
-The function has no Location-table access, so it validates the shape of an assignment but cannot prove that a supplied `locationId` exists. Cognito disable/group changes also do not revoke an access token already accepted by API Gateway; with the current one-hour access-token lifetime and no `AdminUserGlobalSignOut` permission, old claims can remain usable until token expiry.
+The function has no Location-table access, so it validates the shape of an assignment but cannot prove that a supplied `locationId` exists. Cognito disable/group changes do not revoke an access token already accepted by API Gateway, so deactivate, delete and a role or location change first write `revokedSubs.<cognitoSub>` = now (epoch seconds) on the tenant PROFILE row (`shared/tenant.py` `revoke_tokens`; entries older than two hours are dropped). `tenant.for_jwt` answers `401 account_disabled` to a token issued at or before that moment. The PROFILE row is cached for 60 seconds, so access ends within about a minute on every tenant route; a new sign-in or refresh gives a working token. The write comes before the Cognito call: when Cognito fails the answer is an error and the old tokens stay refused. Super users have their own session check, and `manage-auth` and `site-repo` (direct invoke only) read no tenant claims.
 
 **Environment variables:**
 | Name | Meaning |
@@ -915,6 +915,7 @@ The function has no Location-table access, so it validates the shape of an assig
 
 **AWS resource access:**
 - Full `dynamodb:*` on the User table.
+- `dynamodb:UpdateItem` on the tenant table (`revokedSubs` on the PROFILE row).
 - Cognito, scoped to this specific action set on the user pool (not a wildcard): `AdminCreateUser`, `AdminDeleteUser`, `AdminDisableUser`, `AdminEnableUser`, `AdminUpdateUserAttributes`, `AdminAddUserToGroup`, `AdminRemoveUserFromGroup`, `AdminGetUser`, `AdminListGroupsForUser`.
 
 **Infrastructure routing note:** keep `ANY /users/{proxy+}` and add an explicit `GET /list-users` route integrated with this Lambda, with the JWT authorizer and matching Lambda invoke permission. The dedicated route invokes the list action without a `proxy` path parameter. No new environment variable or AWS permission is needed for these reads because the existing role already has full access to the User table.

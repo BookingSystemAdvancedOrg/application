@@ -54,7 +54,8 @@ ENV_VARS:
         (PK USER#<tenantId>#<sub>); empty = skipped
 
 AWS RESOURCE ACCESS:
-    Full dynamodb:* on the User table. Cognito AdminCreateUser,
+    Full dynamodb:* on the User table. UpdateItem on the tenant table
+    (revokedSubs on the PROFILE row). Cognito AdminCreateUser,
     AdminDeleteUser, AdminDisableUser, AdminEnableUser,
     AdminUpdateUserAttributes, AdminAddUserToGroup,
     AdminRemoveUserFromGroup, AdminGetUser, and AdminListGroupsForUser on the
@@ -72,6 +73,10 @@ NOTES:
     Cognito and DynamoDB cannot be updated atomically. The handler compensates
     completed Cognito steps when a later step fails where the available API
     actions permit a safe rollback.
+
+    Deactivate, delete and a role or location change first refuse the access
+    tokens the user already holds (tenant.revoke_tokens), so a failure in
+    Cognito leaves access closed, not open.
 
 Full details: docs/LAMBDA_REFERENCE.md
 """
@@ -1141,6 +1146,8 @@ def _update_profile(event, caller_sub, caller_groups, target_sub):
         reason = "own_email_locked" if target_sub == caller_sub else "email_owner_only"
         return _user_response(HTTPStatus.FORBIDDEN.value,
                               {"error": "forbidden", "field": "email", "reason": reason})
+    if "locationId" in changed_fields:
+        tenant.revoke_tokens(_TENANT_ID.get(), target_sub)
 
     cognito_fields = changed_fields & {"name", "email", "phone"}
     rollback_attributes = None
@@ -1190,6 +1197,8 @@ def _set_user_status(
         target,
         action=action,
     )
+    if not enabled:
+        tenant.revoke_tokens(_TENANT_ID.get(), target_sub)
 
     was_enabled, _ = _admin_user_snapshot(target_sub)
     cognito_changed = was_enabled != enabled
@@ -1237,6 +1246,7 @@ def _delete_user(caller_sub, caller_groups, target_sub):
         action="delete",
     )
 
+    tenant.revoke_tokens(_TENANT_ID.get(), target_sub)
     _delete_backdrop(target_sub)
 
     try:
@@ -1323,6 +1333,14 @@ def _change_group(event, caller_sub, caller_groups, target_sub):
     if not _is_super_user(caller_groups) and old_groups != {"staff_user"}:
         raise _ForbiddenAction
 
+    updated = {
+        **target,
+        "role": _GROUP_TO_ROLE[group],
+        "locationId": location_id,
+    }
+    if updated != target or old_groups != {group}:
+        tenant.revoke_tokens(_TENANT_ID.get(), target_sub)
+
     cognito = _get_cognito_client()
     added_group = None
     removed_groups = []
@@ -1351,11 +1369,6 @@ def _change_group(event, caller_sub, caller_groups, target_sub):
         )
         raise
 
-    updated = {
-        **target,
-        "role": _GROUP_TO_ROLE[group],
-        "locationId": location_id,
-    }
     if updated == target:
         return _user_response(HTTPStatus.OK.value, _public_user(target))
 

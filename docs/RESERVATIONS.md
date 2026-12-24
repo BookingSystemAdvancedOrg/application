@@ -528,8 +528,10 @@ start is 14:30. Exceptions, all staff-only:
   it may still change tables and party, keeping its own time even outside
   opening hours (`own_time_context`), or move to a half-hour start today
   from `?walkIn=running`, the older list (running and imminent slots) that
-  the waitlist table picker and offers also use. Seating a waiting party
-  (waitlist `seat`) books the walk-in slot above. A walk-in is always booked for today
+  the waitlist table picker also uses. Seating a waiting party (waitlist
+  `seat`) books the walk-in slot above; while the restaurant is open the
+  waitlist's suggestions and an offer for now use it too (before opening,
+  and for an offer later today, the half-hour grid). A walk-in is always booked for today
   in the location's timezone and is never moved to another day;
 - a seated guest of any source may change tables (`tableIds`), never date or
   time (`409 not_movable`);

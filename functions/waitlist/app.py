@@ -170,10 +170,28 @@ def _drop_schedule(entry_id):
 
 # --- availability --------------------------------------------------------------------------------
 
-def _day_free(ctx, location_id, day, now, drop_in=False):
+def _open_now(location, today):
+    """True inside today's opening hours, the evening from yesterday included."""
+    minute, spans = _opening_spans(location, today)
+    return any(opens <= minute < closes for opens, closes in spans)
+
+
+def _offered_as_drop_in(ctx, day, start_time):
+    """An offer for now takes the drop-in slot suggestions show (or one up to
+    some minutes older); a later start is an ordinary time on the grid."""
+    if day != wl.local_today(ctx.location) or not _open_now(ctx.location, day):
+        return False
+    local = wl.now().astimezone(ZoneInfo(ctx.location.get("timezone") or "Europe/Stockholm"))
+    age = local.hour * 60 + local.minute - availability.minute_of_day(start_time)
+    recent = age < availability.WALK_IN_MAX_AGE_MINUTES + availability.WALK_IN_STEP_MINUTES
+    # An older time off the grid can only be a suggestion that has moved on: 409, look again.
+    return age >= 0 and (recent or availability.minute_of_day(start_time) % availability.SLOT_STEP_MINUTES != 0)
+
+
+def _day_free(ctx, location_id, day, now, drop_in=False, start_time=None):
     availability.set_tenant(ctx.tenant_id)
-    if drop_in:  # one slot starting now, like a staff walk-in
-        context = availability.walk_in_context(location_id, day, now)
+    if drop_in:  # one slot starting now (or at ``start_time``, shown some minutes ago), like a staff walk-in
+        context = availability.walk_in_context(location_id, day, now, start_time=start_time)
     else:
         context = availability.day_context(location_id, day, now, include_started=True)
     if context is None:
@@ -195,7 +213,8 @@ def suggestions(ctx, location_id, day, entries, now):
     if not waiting or day != wl.local_today(ctx.location):
         return []
     try:
-        context, free = _day_free(ctx, location_id, day, now)
+        # Open: a table free from now on. Before opening: the first time on the grid.
+        context, free = _day_free(ctx, location_id, day, now, drop_in=_open_now(ctx.location, day))
     except (availability.AvailabilityConflict, availability.AvailabilityServiceFailure, ValueError):
         return []
     slot = _current_slot(context, now)
@@ -213,10 +232,11 @@ def suggestions(ctx, location_id, day, entries, now):
 
 def _checked(ctx, location_id, day, start_time, table_ids, party, now, drop_in=False):
     """Lock versions first (a write in between fails the transaction), then
-    the live check. ``drop_in`` (a party seated now) uses the walk-in slot of
-    create-pending-reservation instead of ``start_time``."""
+    the live check. ``drop_in`` (a party seated or offered a table now) uses
+    the walk-in slot of create-pending-reservation, the one at ``start_time``
+    when given."""
     versions = r.read_lock_versions(location_id, day, table_ids)
-    context, free = _day_free(ctx, location_id, day, now, drop_in)
+    context, free = _day_free(ctx, location_id, day, now, drop_in, start_time)
     if drop_in:
         if not context["slots"]:
             raise wl.WaitlistError(409, "table_taken", "tableIds")
@@ -378,18 +398,23 @@ def _previous_day(day):
     return (date.fromisoformat(day) - timedelta(days=1)).isoformat()
 
 
-def _evening_still_open(location, today):
-    """True while the previous date's opening hours run past midnight into
-    ``today`` (saturday 18:00-02:00 at 00:10 on Sunday)."""
+def _opening_spans(location, today):
+    """(the local minute now, today's opening spans; none when unreadable)."""
     try:
         tz = ZoneInfo(location.get("timezone") or "Europe/Stockholm")
         spans = booking_rules.date_spans(location["businessHours"],
                                          booking_rules.special_days_by_date(location.get("specialDays")),
                                          date.fromisoformat(today))
     except (KeyError, TypeError, ValueError, AttributeError):
-        return False
+        return 0, []
     local = wl.now().astimezone(tz)
-    minute = local.hour * 60 + local.minute
+    return local.hour * 60 + local.minute, spans
+
+
+def _evening_still_open(location, today):
+    """True while the previous date's opening hours run past midnight into
+    ``today`` (saturday 18:00-02:00 at 00:10 on Sunday)."""
+    minute, spans = _opening_spans(location, today)
     return any(opens < 0 and minute < closes for opens, closes in spans)
 
 
@@ -518,7 +543,8 @@ def offer(event, ctx):
     settings = wl.get_settings(ctx.tenant_id, ctx.location_id)
     day = _slot_day(ctx, entry)
     versions, context, slot, seats = _checked(ctx, ctx.location_id, day, start_time, table_ids,
-                                              int(entry["partySize"]), now)
+                                              int(entry["partySize"]), now,
+                                              drop_in=_offered_as_drop_in(ctx, day, start_time))
     expires = now + timedelta(minutes=int(settings["holdMinutes"]))
     held, puts = _reservation(ctx, entry, context, slot, seats, table_ids, now, day=day, status=r.HELD,
                               by=ctx.sub, hold_expires=expires)

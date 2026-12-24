@@ -4,7 +4,7 @@ TRIGGER:
     API Gateway -- Auth: JWT (owner_user, staff_user)
     POST  /locations/{locationId}/reservations/{reservationId}/status
           {"status": "arrived" | "left" | "reserved" | "no_show" | "cancelled",
-           "reason": "..."}
+           "reason": "...", "cancelledBy": "guest"}
     PATCH /locations/{locationId}/reservations/{reservationId}
           guest details, party size, notes, and/or a move:
           {"date", "startTime", "tableIds"}
@@ -38,7 +38,11 @@ PURPOSE:
       reserved  -> no_show            after start + the location's grace
                                       period; frees the tables
       no_show   -> arrived            the guest came late after all
-      reserved/pending -> cancelled   restaurant cancels; frees the tables
+      reserved/pending -> cancelled   restaurant cancels; frees the tables.
+                                      With "cancelledBy": "guest" (the phone
+                                      assistant only) it is the guest's own
+                                      cancel: receipt instead of apology, no
+                                      fee by itself (staff may charge it)
     Guest notices: cancelling and moving to another date/time notify the
     guest (email/SMS via the Reservation stream) unless the body has
     "notifyGuest": false. Table-only moves, arrivals and no-shows don't,
@@ -138,6 +142,8 @@ def _status_update(item, new_status, actor, now, *, release=False, retake=None, 
     removes = ["pendingExpiresAt"] if release and item.get("pendingExpiresAt") else []
     if notice:
         expression += ", notice = :notice"
+    if new_status == r.CANCELLED_BY_GUEST:
+        expression += ", cancelledAt = :now"  # the late fee counts from it
     if retake:
         removes.append("holdsReleased")
     if removes:
@@ -176,7 +182,7 @@ def _status_update(item, new_status, actor, now, *, release=False, retake=None, 
 
 
 def _set_status(event, ctx, item):
-    data = http.body(event, allowed={"status", "reason", "notifyGuest", "chargeFee"})
+    data = http.body(event, allowed={"status", "reason", "notifyGuest", "chargeFee", "cancelledBy"})
     notify = r.notify_flag(data)
     charge_fee = data.get("chargeFee", True)
     if not isinstance(charge_fee, bool):
@@ -185,6 +191,9 @@ def _set_status(event, ctx, item):
     reason = data.get("reason")
     if reason is not None and (not isinstance(reason, str) or len(reason) > 300):
         raise ValueError("reason must be a string of at most 300 characters")
+    by_guest = "cancelledBy" in data
+    if by_guest and (data["cancelledBy"] != "guest" or wanted != "cancelled" or not tenant.is_system_sub(ctx.sub)):
+        raise ValueError("cancelledBy is only for the phone assistant cancelling for the guest")
     now = r.now_utc()
     current = item["status"]
     starts, ends = r.parse_iso(item["bookedFor"]), r.parse_iso(item["endsAt"])
@@ -241,9 +250,10 @@ def _set_status(event, ctx, item):
             raise r.InvalidState("already_ended")
         # A booking still waiting for the card never had a confirmation:
         # cancelling it tells the guest nothing (it may be a mistyped number).
-        notice = (r.notice(r.NOTICE_CANCELLED_BY_RESTAURANT, now)
-                  if notify and current != r.PENDING and r.can_be_notified(item) else None)
-        return _status_update(item, r.CANCELLED_BY_RESTAURANT, ctx.sub, now, release=True,
+        status, kind = ((r.CANCELLED_BY_GUEST, r.NOTICE_CANCELLED_BY_GUEST) if by_guest
+                        else (r.CANCELLED_BY_RESTAURANT, r.NOTICE_CANCELLED_BY_RESTAURANT))
+        notice = r.notice(kind, now) if notify and current != r.PENDING and r.can_be_notified(item) else None
+        return _status_update(item, status, ctx.sub, now, release=True,
                               reason=reason, notice=notice)
     raise ValueError("status must be arrived, left, reserved, no_show or cancelled")
 
@@ -524,9 +534,10 @@ def _card_link(ctx, after, now, lambda_context, *, force=False, notify=True):
     return card_link.send(ctx, after, now, ctx.sub, lambda_context=lambda_context)
 
 
-def _change_texted(ctx):
-    """notification only texts a `changed` notice with the SMS setting on (every time in dev)."""
-    return (os.environ.get("ENVIRONMENT") == "dev"
+def _change_texted(ctx, item):
+    """notification only texts a `changed` notice with the SMS setting on (every time in dev) or of
+    a booking the phone assistant made."""
+    return (os.environ.get("ENVIRONMENT") == "dev" or r.always_texted(item, r.NOTICE_CHANGED)
             or (ctx.tenant.get("notifications") or {}).get("sms") is True)
 
 
@@ -534,7 +545,7 @@ def _text_change(ctx, stored, reason, now):
     """A new `changed` notice that notification texts itself, for a guest
     without e-mail. Not after sms_unconfirmed: the card link may have arrived.
     Best effort; returns (booking, whether the guest is being told)."""
-    if reason == "sms_unconfirmed" or not _change_texted(ctx):
+    if reason == "sms_unconfirmed" or not _change_texted(ctx, stored):
         return stored, False
     notice = r.notice(r.NOTICE_CHANGED, now)
     try:
@@ -728,7 +739,7 @@ def _edit(event, ctx, item, lambda_context=None):
         if party_change:
             # By e-mail, by the card link text (corrected below when it fails) or by its own SMS.
             party_change["notified"] = bool(new_item.get("customerEmail") or new_item["notice"].get("smsBy")
-                                            or _change_texted(ctx))
+                                            or _change_texted(ctx, new_item))
     for field in ("customerEmail", "customerPhone", "notes"):
         if new_item.get(field) is None:
             new_item.pop(field, None)
@@ -842,7 +853,8 @@ def handler(event, context):
             _super_limits(event, path, item)
         if path == _STATUS:
             updated = _set_status(event, ctx, item)
-            if item.get("status") == r.PENDING and updated.get("status") == r.CANCELLED_BY_RESTAURANT:
+            if item.get("status") == r.PENDING and updated.get("status") in (
+                    r.CANCELLED_BY_RESTAURANT, r.CANCELLED_BY_GUEST):
                 _close_card_page(updated)
             return http.respond(200, r.staff_view(updated))
         if path == _PAYMENT:

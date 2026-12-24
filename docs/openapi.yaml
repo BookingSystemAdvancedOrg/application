@@ -10395,6 +10395,13 @@ components:
         notifyGuest:
           type: boolean
           description: For `cancelled` - send the guest a cancellation notice (default true).
+        cancelledBy:
+          type: string
+          enum: [guest]
+          description: >-
+            For `cancelled` by the phone assistant's system principal only (anyone else: 400): the guest
+            cancelled on the phone. Status `cancelled_no_charge` and the guest's receipt instead of the
+            restaurant's apology; no fee is charged, staff may charge a late one afterwards.
 
     Reservation:
       type: object

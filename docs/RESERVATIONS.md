@@ -197,6 +197,7 @@ extension can never both commit for overlapping times.
 | `reserved` | `no_show` | staff | after start + `gracePeriodHours`; frees the tables |
 | `no_show` | `arrived` | staff | the guest came late after all |
 | `reserved`/`pending` | `cancelled_no_charge` | guest | before the start; frees the tables |
+| `reserved`/`pending` | `cancelled_no_charge` | phone assistant | `cancelledBy: "guest"`, before the end; the guest's receipt, no automatic fee |
 | `reserved`/`pending` | `cancelled_by_restaurant` | staff | before the end; frees the tables |
 
 Charged outcomes (`cancelled_charged`, `no_show_charged`, ...) are written by

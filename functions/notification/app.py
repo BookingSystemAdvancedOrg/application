@@ -88,7 +88,9 @@ PURPOSE:
     channel worked (no contact at all, or every owner step failed and the
     record is not retried); a missing SMS number alone is no alert.
 
-    The SMS carries one link, "Avboka" (the manage link with ?steg=avboka).
+    The SMS carries one link, "Avboka" (the manage link with ?steg=avboka),
+    as a short link (shared/short_link.py, purpose manage) so it fits one
+    part; the row could not be written: the long link.
     The manage link is rebuilt from the booking (shared/manage_link.py) on
     the tenant's site (shared/site.py): its own domain once attached, else
     its slug address (<slug>.booqy.se); in dev without either on
@@ -155,6 +157,7 @@ ENV_VARS:
     MAIL_OUTBOX_BUCKET_NAME (dev only, optional - see "Dev mail outbox"),
     SES_CONFIGURATION_SET (optional, the transactional SES configuration set),
     REQUEST_GUARD_TABLE_NAME (optional, sent markers; unset: no marker),
+    SHORT_LINK_BASE (optional, short links of restaurants without a live site of their own),
     SMS_PLATFORM_PARTS_PER_MONTH (optional, SMS parts of all restaurants together; unset: no cap)
 
 DEV MAIL OUTBOX:
@@ -181,7 +184,8 @@ AWS RESOURCE ACCESS:
     confirmation carries its .ics, same IAM action); sns:Publish (SMS,
     Resource "*" by AWS design); GetSecretValue on the link signing key;
     UpdateItem on the finance table (counters, and the SMSMONTH# allowance row); PutItem/DeleteItem on the
-    request-guard table (sent markers); dev only: s3:PutObject on the mail outbox's outbox/* prefix.
+    request-guard table (sent markers); PutItem on the reservation table's LINK#* rows
+    (short links); dev only: s3:PutObject on the mail outbox's outbox/* prefix.
 """
 
 import hashlib
@@ -203,7 +207,7 @@ from botocore.exceptions import BotoCoreError, ClientError
 
 from shared import catering, catering_messages, finance, manage_link, messages
 from shared import contracts, marketing, order_messages, orders, site, sms, sms_quota, tenant
-from shared import calendar_invite, dev_mail, dynamo, reservations
+from shared import calendar_invite, dev_mail, dynamo, reservations, short_link
 
 logger = logging.getLogger()
 logger.setLevel(logging.INFO)
@@ -497,6 +501,27 @@ def _tenant_context(new, kind, optional_location=False):
 
 # --- one reservation record -----------------------------------------------------------------
 
+def _sms_link(item, base, slug):
+    """The SMS's one link, "Avboka": the manage page opened on its cancel step,
+    as a short link on the restaurant's own site when it is live, else on
+    SHORT_LINK_BASE. The long link when there is no short one."""
+    long_url = manage_link.url(base, item, slug=slug, cancel=True)
+    own = f"{base}/api/k" if base and not slug else ""
+    link_base = own if short_link.PLAIN_URL.fullmatch(own) else short_link.base()
+    if not long_url or not link_base or not item.get("endsAt"):
+        return long_url
+    try:
+        code = manage_link.short_code(item)
+        short_link.put_manage(code, table=reservations.reservation_table(),
+                              target=manage_link.page(base, item, slug=slug, cancel=True), item=item,
+                              link_version=manage_link.version(item), ends_at=reservations.parse_iso(item["endsAt"]))
+    except (BotoCoreError, ClientError, ValueError) as exc:
+        logger.warning(json.dumps({"shortLink": "not_written", "reservationId": item.get("reservationId"),
+                                   "code": _error_code(exc)}))
+        return long_url
+    return short_link.url(code, link_base)
+
+
 def _reservation(record):
     new = _image(record["dynamodb"].get("NewImage"))
     old = _image(record["dynamodb"].get("OldImage"))
@@ -513,8 +538,6 @@ def _reservation(record):
     settings = _settings(tenant_row)
     base, slug = _site(tenant_id, tenant_row)
     link = manage_link.url(base, new, slug=slug)
-    # The SMS carries only the cancel link: the same page, opened on its cancel step.
-    sms_link = manage_link.url(base, new, slug=slug, cancel=True)
     source = _from_address(tenant_row, location)
     reply_to = _reply_to(tenant_row, location)
     sent = []
@@ -570,6 +593,7 @@ def _reservation(record):
                                 "reservationId": new.get("reservationId")}))
     if phone and sms_on:
         try:
+            sms_link = _sms_link(new, base, slug) if kind in messages.WITH_LINK else None
             # Over the month's allowance the guest has the same message by e-mail: the guest e-mail
             # above (when there is an address) is that message.
             if _send_sms(phone, messages.guest_sms(kind, new, tenant_row, location, sms_link), tenant_row,

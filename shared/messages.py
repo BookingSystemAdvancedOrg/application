@@ -11,7 +11,7 @@ from datetime import date as _date
 from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo
 
-from shared import table_names
+from shared import sms, table_names
 
 _WEEKDAYS = {
     "sv": ("måndag", "tisdag", "onsdag", "torsdag", "fredag", "lördag", "söndag"),
@@ -71,15 +71,14 @@ _TEXT = {
         "sms.confirmed": "{restaurant}: {greeting}Ditt bord är bokat {when}, {guests}.",
         "sms.changed": "{restaurant}: {greeting}Din bokning är ändrad till {when}, {guests}.",
         "sms.changed_by_guest": "{restaurant}: {greeting}Din ändring är sparad: {when}, {guests}.",
-        "sms.card_added": ("{restaurant}: {greeting}Kortet är tillagt för din bokning {when}, {guests}. "
-                           "Inget har dragits."),
+        "sms.card_added": ("{restaurant}: {greeting}Kort tillagt för {when}, {guests}. "
+                           "Inget dras nu."),
         # A booking that grew past the card threshold keeps its table: the card is the only step.
         "sms.card_link": ("{restaurant}: {greeting}Din bokning {when} gäller nu {guests}. "
                           "Lägg till kort som garanti: {link} Inget dras nu.{fees}"),
         "sms.cancelled_by_guest": "{restaurant}: {greeting}Din bokning {when} är avbokad.",
-        "sms.cancelled_by_restaurant": ("{restaurant}: {greeting}Vi är verkligen ledsna, men vi kan tyvärr inte ta emot dig {when} "
-                                        "och har därför avbokat ditt bord. Du debiteras ingenting. Vi hoppas få se dig en annan gång. "
-                                        "Frågor? {contact}"),
+        "sms.cancelled_by_restaurant": ("{restaurant}: {greeting}Vi är ledsna men måste avboka ditt bord {when}. "
+                                        "Du debiteras ingenting. Frågor? {contact}"),
         "sms.reminder": "{restaurant}: {greeting}Påminnelse om ditt bord {when}, {guests}.",
         "sms.fee_charged": "{restaurant}: {greeting}{fee_label} {amount} har debiterats för bokningen {when}.",
         "sms.fee_refunded": "{restaurant}: {greeting}Vi har betalat tillbaka {refund} av avgiften för bokningen {when}.",
@@ -150,14 +149,13 @@ _TEXT = {
         "sms.confirmed": "{restaurant}: {greeting}Your table is booked {when}, {guests}.",
         "sms.changed": "{restaurant}: {greeting}Your booking is now {when}, {guests}.",
         "sms.changed_by_guest": "{restaurant}: {greeting}Your change is saved: {when}, {guests}.",
-        "sms.card_added": ("{restaurant}: {greeting}Your card is added for your booking {when}, {guests}. "
-                           "Nothing has been charged."),
+        "sms.card_added": ("{restaurant}: {greeting}Card added for {when}, {guests}. "
+                           "No charge now."),
         "sms.card_link": ("{restaurant}: {greeting}Your booking {when} is now for {guests}. "
                           "Add a card as guarantee: {link} Nothing is charged now.{fees}"),
         "sms.cancelled_by_guest": "{restaurant}: {greeting}Your booking {when} is cancelled.",
-        "sms.cancelled_by_restaurant": ("{restaurant}: {greeting}We are truly sorry, but we are unable to host you {when} "
-                                        "and have cancelled your table. You will not be charged. We hope to see you another time. "
-                                        "Questions? {contact}"),
+        "sms.cancelled_by_restaurant": ("{restaurant}: {greeting}We are sorry but must cancel your table {when}. "
+                                        "You will not be charged. Questions? {contact}"),
         "sms.reminder": "{restaurant}: {greeting}Reminder of your table {when}, {guests}.",
         "sms.fee_charged": "{restaurant}: {greeting}{fee_label} {amount} has been charged for your booking {when}.",
         "sms.fee_refunded": "{restaurant}: {greeting}We have refunded {refund} of the fee for your booking {when}.",
@@ -206,7 +204,7 @@ def _refund(item):
     """(amount text, reason) of the refund the guest is told about."""
     notice = (item.get("payment") or {}).get("refundNotice") or {}
     return money(notice.get("amount") or 0), notice.get("reason")
-_WITH_LINK = ("confirmed", "changed", "reminder", "changed_by_guest", "card_added")
+WITH_LINK = ("confirmed", "changed", "reminder", "changed_by_guest", "card_added")
 # Notices that say the booking changed: the fee sentence follows the lead.
 _CHANGED = ("changed", "changed_by_guest")
 
@@ -404,10 +402,10 @@ def guest_email(kind, item, tenant_row, location, link):
             rows.append((_t(lang, "refund.reason"), refund_reason))
     hello = _t(lang, "hello", name=first_name).replace(" !", "!").replace(" ,", ",")
     manage_label = _t(lang, "manage.reminder" if kind == "reminder" else "manage")
-    show_link = bool(link) and kind in _WITH_LINK
+    show_link = bool(link) and kind in WITH_LINK
     contact_text = _t(lang, "contact", restaurant=name, contact=contact) if contact else ""
     footer = _t(lang, "footer", restaurant=name)
-    terms = guarantee_lines(item, lang) if kind in _WITH_LINK else []
+    terms = guarantee_lines(item, lang) if kind in WITH_LINK else []
     withdraw = _withdraw_link(item) if kind == "confirmed" else None
     if withdraw:
         footer += " " + _t(lang, "withdraw", restaurant=name, link=withdraw)
@@ -500,18 +498,28 @@ def card_link_sms(item, tenant_row, location, link, snap):
 
 
 def guest_sms(kind, item, tenant_row, location, link):
+    """The SMS of a guest notice. The greeting is left out when it alone would
+    make the message one more (paid) part."""
+    first = _first_name(item.get("customerName"))
+    plain = _guest_sms(kind, item, tenant_row, location, link, "")
+    if not first:
+        return plain
+    greeted = _guest_sms(kind, item, tenant_row, location, link, _t(_lang(item), "sms.greeting", first=first))
+    return plain if sms.parts(sms.to_gsm(greeted)) > sms.parts(sms.to_gsm(plain)) else greeted
+
+
+def _guest_sms(kind, item, tenant_row, location, link, greeting):
     lang = _lang(item)
     name = restaurant_name(tenant_row, location)
     fee_label, amount = _fee(item, lang)
-    first = _first_name(item.get("customerName"))
-    greeting = _t(lang, "sms.greeting", first=first) if first else ""
+    phone = (location or {}).get("phoneNumber") or (tenant_row or {}).get("contactPhone")
     text = _t(lang, f"sms.{kind}", restaurant=name, greeting=greeting, when=when(item, lang),
               guests=_guests(item, lang),
-              contact=contact_line(tenant_row, location) or name, fee_label=fee_label, amount=amount,
+              contact=phone or contact_line(tenant_row, location) or name, fee_label=fee_label, amount=amount,
               refund=_refund(item)[0])
     if kind in _CHANGED and fee_sentence(item, lang):
         text += " " + fee_sentence(item, lang)
-    if link and kind in _WITH_LINK:
+    if link and kind in WITH_LINK:
         text += " " + _t(lang, "sms.manage", link=link)
     return text
 

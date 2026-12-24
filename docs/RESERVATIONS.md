@@ -490,6 +490,13 @@ answers a Swedish page with the restaurant's name and phone number
 restaurant as guests know it (`messages.restaurant_name`: never a tenant
 name ending in a company form such as AB, so "Restaurant 1", not
 "RADIN DJ AB Restaurant 1").
+The "Avboka" link of the booking SMS is a short link too, so the message
+fits one part: notification writes `LINK#<code>` with purpose `manage`
+{target = the manage page without its token, linkVersion, expiresAt and ttl =
+a day after the visit's end}; the code is derived from the booking
+(`manage_link.short_code`), so sending again reuses it. `GET /k/{code}`
+adds the token when the row's linkVersion still is the booking's. When the
+row cannot be written the SMS carries the long link.
 A move never texts a pending booking's link: any party change of a booking
 waiting for its card is a callback (a reserved booking that grows into a
 card size gets the card link above). The phone

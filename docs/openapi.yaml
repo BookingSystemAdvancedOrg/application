@@ -4354,7 +4354,8 @@ paths:
         read from the request. Code: 10 letters or digits. The card link of a reserved booking that grew past the
         card threshold redirects to its Stripe page while the card is still needed and the code is the booking's
         newest; "Kortet är tillagt" (200) once the card is in or the page was completed; the booking keeps its
-        table either way.
+        table either way. The cancel link of a booking SMS redirects to the booking's manage page (the manage
+        token is added in the redirect, never stored) until a day after the visit.
       security: []
       parameters:
         - name: code

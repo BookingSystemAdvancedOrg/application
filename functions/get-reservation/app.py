@@ -37,6 +37,10 @@ PURPOSE:
     and the webhook is on its way: Stripe is asked) it answers "Kortet är
     tillagt". The booking keeps its table either way.
 
+    The "Avboka" link of a booking SMS (row purpose manage) redirects to the
+    booking's manage page with the token added here (it is never stored), while
+    the row's linkVersion is the booking's and until a day after the visit.
+
     Multi-tenant: staff routes check the token's tenant (staff limited to
     their own location); the guest route resolves the tenant from the
     location. Reads are by key/partition - never Scan.
@@ -154,8 +158,7 @@ def _expired(ctx=None, cancelled=False):
     """The link no longer leads to a card page: what the guest can do now."""
     if ctx is None:
         return _html(404, "Länken har gått ut",
-                     ["Länken gäller bara en kort stund efter samtalet.",
-                      "Ring restaurangen igen så hjälper vi dig att boka bordet."])
+                     ["Länken gäller inte längre.", "Ring restaurangen så hjälper vi dig."])
     name = messages.restaurant_name(ctx.tenant, ctx.location)
     contact = messages.contact_line(ctx.tenant, ctx.location)
     call = f"Ring {name} på {contact} så hjälper vi dig att boka bordet." if contact else \
@@ -186,6 +189,8 @@ def _short(event):
         return _expired()
     now = r.now_utc()
     status = item.get("status")
+    if row.get("purpose") == short_link.MANAGE:
+        return _manage_link(ctx, row, item, now)
     if row.get("purpose") == card_link.PURPOSE:
         return _card_needed_link(ctx, row, item, code, now)
     held = isinstance(item.get("pendingExpiresAt"), str) and r.parse_iso(item["pendingExpiresAt"]) > now
@@ -198,6 +203,18 @@ def _short(event):
                      [f"Kortet är tillagt och bordet hos {messages.restaurant_name(ctx.tenant, ctx.location)} "
                       "är bokat. Bekräftelsen kommer i ett sms."])
     return _expired(ctx, cancelled=status in _CANCELLED)
+
+
+def _manage_link(ctx, row, item, now):
+    """The "Avboka" link of a booking SMS: the manage page, which itself shows
+    a cancelled or past booking."""
+    if row.get("linkVersion") == manage_link.version(item) and short_link.open_at(row, now):
+        return _redirect(f"{row['target']}#{manage_link.token_for(item)}")
+    name = messages.restaurant_name(ctx.tenant, ctx.location)
+    contact = messages.contact_line(ctx.tenant, ctx.location)
+    return _html(404, "Länken har gått ut",
+                 ["Länken till bokningen gäller inte längre.",
+                  f"Frågor? Ring {name} på {contact}." if contact else f"Frågor? Kontakta {name}."])
 
 
 def _card_needed_link(ctx, row, item, code, now):

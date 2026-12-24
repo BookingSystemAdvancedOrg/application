@@ -9,6 +9,12 @@ what lets a reminder sent days later still carry a working link.
 
     token = base64url(HMAC(key, "reservation-manage|v1|<tenant>|<location>|<reservation>|<linkVersion>"))
 
+An SMS carries a short link instead (shared/short_link.py, purpose manage):
+short_code() is derived from the same key and identity, so a booking always has
+one code per linkVersion, and the reader adds the token when it redirects.
+
+    code = 10 base62 characters of HMAC(key, "manage-short|v1|<tenant>|<location>|<reservation>|<linkVersion>")
+
 Bumping a booking's ``linkVersion`` revokes every link sent for it so far.
 Bookings made before signed links (they carry ``manageTokenHash``) keep
 working with their original random token.
@@ -25,7 +31,7 @@ import time
 
 import boto3
 
-from shared import safe_compare
+from shared import safe_compare, short_link
 
 _CACHE_SECONDS = 300
 
@@ -54,20 +60,28 @@ def reset_cache():
     _cache.update(key=None, at=0.0)
 
 
-def _version(item):
+def version(item):
     try:
         return int(item.get("linkVersion", 1))
     except (TypeError, ValueError):
         return 1
 
 
-def token_for(item):
+def _digest(purpose, item):
     message = "|".join((
-        "reservation-manage", "v1", str(item["tenantId"]), str(item["locationId"]),
-        str(item["reservationId"]), str(_version(item)),
+        purpose, "v1", str(item["tenantId"]), str(item["locationId"]),
+        str(item["reservationId"]), str(version(item)),
     )).encode("utf-8")
-    digest = hmac.new(_key(), message, hashlib.sha256).digest()
-    return base64.urlsafe_b64encode(digest).rstrip(b"=").decode("ascii")
+    return hmac.new(_key(), message, hashlib.sha256).digest()
+
+
+def token_for(item):
+    return base64.urlsafe_b64encode(_digest("reservation-manage", item)).rstrip(b"=").decode("ascii")
+
+
+def short_code(item):
+    """The code of the booking's short SMS link. Not the token, nor part of it."""
+    return short_link.code_from(_digest("manage-short", item))
 
 
 def matches(item, token):
@@ -82,15 +96,21 @@ def matches(item, token):
     return safe_compare.equal(token_for(item), token)
 
 
-def url(site_base, item, *, slug=None, cancel=False):
-    """Absolute manage link, or None when the site's address is unknown.
+def page(site_base, item, *, slug=None, cancel=False):
+    """The manage page's address without the token (it opens nothing by
+    itself), or None when the site's address is unknown.
     ``slug`` is for sites that can't tell the restaurant from their host
     (dev on *.cloudfront.net): the site reads ``?restaurang=<slug>``.
     ``cancel`` (the SMS link) adds ``steg=avboka``: the same page opens
-    straight on its cancel confirmation. The token stays in the hash."""
+    straight on its cancel confirmation."""
     if not site_base:
         return None
     params = ([f"restaurang={slug}"] if slug else []) + (["steg=avboka"] if cancel else [])
     query = "?" + "&".join(params) if params else ""
-    return (f"{site_base.rstrip('/')}/bokning/{item['locationId']}/{item['reservationId']}"
-            f"{query}#{token_for(item)}")
+    return f"{site_base.rstrip('/')}/bokning/{item['locationId']}/{item['reservationId']}{query}"
+
+
+def url(site_base, item, *, slug=None, cancel=False):
+    """The guest's manage link (page() with the token in the hash), or None."""
+    target = page(site_base, item, slug=slug, cancel=cancel)
+    return f"{target}#{token_for(item)}" if target else None

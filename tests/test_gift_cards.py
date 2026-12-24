@@ -923,6 +923,18 @@ def test_full_dashboard_refund_finishes_a_pending_refund(env):
     assert refunded(env, 50000)["result"] == "already_void"
 
 
+def test_a_payment_without_its_purchase_is_alarmed(env, caplog):
+    enable(env)
+    assert buy(env)[0] == 200
+    assert succeed(env, amount=100)["result"] == "ignored:mismatch"
+    env.res.Table(TABLE).delete_item(Key=gc.purchase_key(TENANT_A, P1))
+    assert succeed(env)["result"] == "ignored:unknown_purchase"
+    lines = [json.loads(r.getMessage()) for r in caplog.records if "PAID_GIFT_CARD_MISSING" in r.getMessage()]
+    assert [(ln["reason"], ln["orderId"], ln["tenantId"], ln["amount"]) for ln in lines] == [
+        ("mismatch", P1, TENANT_A, 100), ("no_purchase", P1, TENANT_A, 50000)]
+    assert all(ln["paymentIntent"].startswith("pi_") for ln in lines)
+
+
 # --- the same purchaseId with other content ---------------------------------------------------------
 
 @pytest.mark.parametrize("change", [{"buyerEmail": "annan@example.se"}, {"recipientName": "Sanna"},

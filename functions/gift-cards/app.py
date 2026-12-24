@@ -621,6 +621,13 @@ def _issue(tenant_id, purchase, intent):
     raise RuntimeError("could not issue a unique gift card code")
 
 
+def _paid_missing(tenant_id, purchase_id, intent, reason):
+    """A guest's money without a card: alarmed on PAID_GIFT_CARD_MISSING, a person has to act."""
+    logger.error(json.dumps({"alert": "PAID_GIFT_CARD_MISSING", "reason": reason, "tenantId": tenant_id,
+                             "orderId": purchase_id, "paymentIntent": intent.get("id"),
+                             "amount": intent.get("amount")}, default=str))
+
+
 def stripe_event(event):
     tenant_id, kind, account, obj = event.get("tenantId"), event.get("type"), event.get("account"), \
         event.get("object") or {}
@@ -630,6 +637,8 @@ def stripe_event(event):
         return "ignored:unknown_purchase"
     purchase = gc.table().get_item(Key=gc.purchase_key(tenant_id, purchase_id), ConsistentRead=True).get("Item")
     if not purchase:
+        if kind == "payment_intent.succeeded":
+            _paid_missing(tenant_id, purchase_id, obj, "no_purchase")
         return "ignored:unknown_purchase"
     # Another restaurant's connected account can never issue, refund or void this restaurant's cards.
     if not account or account != purchase.get("stripeAccountId"):
@@ -637,6 +646,7 @@ def stripe_event(event):
     if kind == "payment_intent.succeeded":
         if obj.get("id") != purchase.get("paymentIntentId") \
                 or int(obj.get("amount") or 0) != int(purchase["amountOre"]):
+            _paid_missing(tenant_id, purchase_id, obj, "mismatch")
             return "ignored:mismatch"
         return _issue(tenant_id, purchase, obj)
     if kind == "payment_intent.payment_failed":

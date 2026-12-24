@@ -42,6 +42,7 @@ class FakeStripe:
         self.calls = []
         self.fail = False
         self.known_refunds = []  # what GET /v1/refunds answers (the 24 h lookup)
+        self.intents = {}  # PaymentIntents that can no longer be cancelled: id -> what Stripe answers
 
     def __call__(self, method, path, params=None, *, account=None, idempotency_key=None):
         self.calls.append({"method": method, "path": path, "params": params, "account": account,
@@ -54,8 +55,12 @@ class FakeStripe:
         if path == "/v1/payment_intents":
             pid = f"pi_{idempotency_key[-12:]}"
             return {"id": pid, "client_secret": f"{pid}_secret", "amount": params["amount"], **offers}
+        if path.endswith("/cancel") and path.split("/")[3] in self.intents:
+            raise stripe.StripeError(400, {"code": "payment_intent_unexpected_state"})
         if method == "GET" and path.startswith("/v1/payment_intents/"):
             pid = path.rsplit("/", 1)[-1]
+            if pid in self.intents:
+                return {"id": pid, "client_secret": f"{pid}_secret", **self.intents[pid]}
             return {"id": pid, "client_secret": f"{pid}_secret", "status": "requires_payment_method", **offers}
         if path.endswith("/cancel"):
             return {"id": path.split("/")[3], "status": "canceled"}
@@ -836,6 +841,84 @@ def test_hold_expiry_releases_and_late_payment(env):
     # the first guest's payment still arrives: no seats left, so the whole payment is refunded
     assert pay(env)["result"] == "refunded:sold_out"
     assert env.stripe.refunds()[-1]["key"] == "ticket-late-01ORDERAAAAAAAAAAAAAAAAAAA"
+
+
+def order_row(e, order_id="01ORDERAAAAAAAAAAAAAAAAAAA"):
+    return e.table.get_item(Key=et.order_key(TENANT_A, order_id))["Item"]
+
+
+def test_a_paid_hold_whose_webhook_never_came_is_issued_by_the_sweep(env):
+    published(env)
+    buy(env)
+    order = order_row(env)
+    assert int(order["ttl"]) == int((NOW + timedelta(minutes=15, days=7)).timestamp())  # Stripe repeats for 3 days
+    env.stripe.intents[order["paymentIntentId"]] = {"status": "succeeded", "amount": 179000}
+    env.clock.value = NOW + timedelta(minutes=16)
+    out = env.api.handler({"job": "sweep"})
+    assert (out["issued"], out["expired"]) == (1, 0)
+    assert len(tickets(env)) == 2 and order_row(env)["status"] == "paid" and "ttl" not in order_row(env)
+    assert occ_row(env)["sold"] == 2 and occ_row(env)["held"] == 0 and env.stripe.refunds() == []
+    assert env.mail.kinds() == ["events-tickets.tickets"]
+    assert pay(env)["result"] == "already_issued" and len(tickets(env)) == 2
+    assert env.api.handler({"job": "sweep"})["issued"] == 0
+
+
+def test_a_payment_still_processing_keeps_its_hold_for_an_hour(env):
+    published(env)
+    buy(env, qty=4)
+    pid = order_row(env)["paymentIntentId"]
+    env.stripe.intents[pid] = {"status": "processing", "amount": 358000}
+    env.clock.value = NOW + timedelta(minutes=74)
+    assert env.api.handler({"job": "sweep"})["expired"] == 0
+    assert order_row(env)["status"] == "pending" and occ_row(env)["held"] == 4
+    env.clock.value = NOW + timedelta(minutes=76)
+    assert env.api.handler({"job": "sweep"})["expired"] == 1
+    assert occ_row(env)["held"] == 0 and occ_row(env)["seatsLeft"] == 4
+
+
+def test_the_sweep_keeps_the_hold_while_stripe_does_not_answer(env):
+    published(env)
+    buy(env)
+    env.clock.value = NOW + timedelta(minutes=16)
+    env.stripe.fail = True
+    out = env.api.handler({"job": "sweep"})
+    assert (out["expired"], out["failed"]) == (0, 1) and occ_row(env)["held"] == 2
+
+
+def test_a_paid_hold_for_a_cancelled_occurrence_stays_until_the_refund_went_through(env, monkeypatch):
+    published(env)
+    buy(env)
+    pid = order_row(env)["paymentIntentId"]
+    env.stripe.intents[pid] = {"status": "succeeded", "amount": 179000}
+    env.table.update_item(Key=et.occ_key(TENANT_A, E1, "20261204T1800Z"), UpdateExpression="SET #s = :c",
+                          ExpressionAttributeNames={"#s": "status"}, ExpressionAttributeValues={":c": "cancelled"})
+    env.clock.value = NOW + timedelta(minutes=16)
+
+    def refunds_down(method, path, params=None, **kw):
+        if path == "/v1/refunds":
+            raise stripe.StripeUnavailable("down")
+        return env.stripe(method, path, params, **kw)
+    monkeypatch.setattr(stripe, "request", refunds_down)
+    assert env.api.handler({"job": "sweep"})["failed"] == 1
+    assert order_row(env)["status"] == "pending"  # still found by the next sweep
+    monkeypatch.setattr(stripe, "request", env.stripe)
+    env.api.handler({"job": "sweep"})
+    assert order_row(env)["status"] == "expired" and len(env.stripe.refunds()) == 1 and tickets(env) == []
+
+
+def test_a_payment_without_its_order_is_alarmed(env, caplog):
+    published(env)
+    buy(env)
+    order = order_row(env)
+    hook = {"hook": "stripe.event", "tenantId": TENANT_A, "type": "payment_intent.succeeded", "account": ACCT_A,
+            "object": {"id": order["paymentIntentId"], "amount": 100,
+                       "metadata": {"kind": "ticket", "tenantId": TENANT_A, "orderId": order["orderId"]}}}
+    assert env.api.handler(hook)["result"] == "ignored:mismatch"
+    env.table.delete_item(Key=et.order_key(TENANT_A, order["orderId"]))
+    assert env.api.handler(hook)["result"] == "ignored:unknown_order"
+    lines = [json.loads(r.getMessage()) for r in caplog.records if "PAID_TICKET_MISSING" in r.getMessage()]
+    assert [(ln["reason"], ln["orderId"], ln["tenantId"], ln["paymentIntent"], ln["amount"]) for ln in lines] == [
+        (reason, order["orderId"], TENANT_A, order["paymentIntentId"], 100) for reason in ("mismatch", "no_order")]
 
 
 def test_late_payment_with_free_seats_is_issued(env):

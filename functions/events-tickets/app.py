@@ -1538,7 +1538,7 @@ def checkout(event):
              "qty": qty, "amountOre": amount, "refundedOre": 0, "refundedCount": 0, "buyerName": buyer_name,
              "buyerEmail": buyer, "buyerEmailHash": et.email_hash(ctx.tenant_id, buyer), "status": "pending",
              "createdAt": et.iso(at), "expiresAt": et.iso(expires),
-             "ttl": int((expires + timedelta(days=1)).timestamp()),
+             "ttl": int((expires + timedelta(days=et.HOLD_TTL_DAYS)).timestamp()),
              "GSI1PK": "HOLD", "GSI1SK": f"{et.iso(expires)}#{ctx.tenant_id}#{order_id}"}
     if claimed is not None:
         order.update({"resale": True, "resaleTransferIds": claimed})
@@ -1685,6 +1685,25 @@ def _expire_order(tenant_id, order, attempts=3):
     return False
 
 
+def _stop_payment(order):
+    """Cancels a held order's PaymentIntent so it can no longer be paid. None
+    when that worked (or there is none), else the intent as Stripe has it.
+    No idempotency key: cancelling twice is harmless, and a key would repeat
+    the first refusal for a day. StripeUnavailable propagates."""
+    if not order.get("paymentIntentId"):
+        return None
+    path = f"/v1/payment_intents/{order['paymentIntentId']}"
+    try:
+        stripe.request("POST", f"{path}/cancel", account=order["stripeAccountId"])
+        return None
+    except stripe.StripeError:
+        pass  # paid, processing or already cancelled: Stripe says which
+    try:
+        return stripe.request("GET", path, account=order["stripeAccountId"])
+    except stripe.StripeError:
+        return None
+
+
 # --- issue (webhook or free order) ----------------------------------------------------------------
 
 def _issue(tenant_id, order, intent, retry=True):
@@ -1702,10 +1721,12 @@ def _issue(tenant_id, order, intent, retry=True):
     ev = et.get(et.event_key(tenant_id, order["eventId"])) or {}
     occ = et.get(et.occ_key(tenant_id, order["eventId"], occ_start)) or {}
     if occ.get("status") != "scheduled" or ev.get("deletedAt"):
-        # Paid for an occurrence that was cancelled (or an event that was deleted) meanwhile: no tickets, the payment goes back.
+        # Paid for an occurrence that was cancelled (or an event that was deleted) meanwhile: no tickets, the
+        # payment goes back. The refund first: if it fails the order stays pending and the sweep tries again.
+        result = _refund_late(tenant_id, order, intent, "cancelled") if intent else "ignored:cancelled"
         if not late:
             _expire_order(tenant_id, order)
-        return _refund_late(tenant_id, order, intent, "cancelled") if intent else "ignored:cancelled"
+        return result
     if order.get("resale"):
         return _issue_resale(tenant_id, order, intent, ev, occ, late, at, retry=retry)
     tickets, n = [], 0
@@ -1892,11 +1913,12 @@ def _issue_resale(tenant_id, order, intent, ev, occ, late, at, retry=True):
 
 
 def _resale_failed(tenant_id, order, intent, late):
-    """A listed ticket can no longer be sold: the claims go back (a pending
-    order expires), the buyer's payment is refunded in full."""
+    """A listed ticket can no longer be sold: the buyer's payment is refunded
+    in full, the claims go back (a pending order expires)."""
+    result = _refund_late(tenant_id, order, intent, "resale_taken") if intent else "ignored:resale_taken"
     if not late:
         _expire_order(tenant_id, order)
-    return _refund_late(tenant_id, order, intent, "resale_taken") if intent else "ignored:resale_taken"
+    return result
 
 
 def _notify_seller(tenant_id, seller, count, ore, ev):
@@ -2220,6 +2242,17 @@ def cancel_transfer(event):
 
 # --- hooks ---------------------------------------------------------------------------------------
 
+def _pays_for(order, intent):
+    return intent.get("id") == order.get("paymentIntentId") and int(intent.get("amount") or 0) == int(order["amountOre"])
+
+
+def _paid_missing(tenant_id, order_id, intent, reason):
+    """A guest's money without tickets: alarmed on PAID_TICKET_MISSING, a person has to act."""
+    logger.error(json.dumps({"alert": "PAID_TICKET_MISSING", "reason": reason, "tenantId": tenant_id,
+                             "orderId": order_id, "paymentIntent": intent.get("id"), "amount": intent.get("amount")},
+                            default=str))
+
+
 def stripe_event(event):
     tenant_id, kind, account, obj = event.get("tenantId"), event.get("type"), event.get("account"), \
         event.get("object") or {}
@@ -2229,12 +2262,15 @@ def stripe_event(event):
         return "ignored:unknown_order"
     order = et.get(et.order_key(tenant_id, order_id))
     if not order:
+        if kind == "payment_intent.succeeded":
+            _paid_missing(tenant_id, order_id, obj, "no_order")
         return "ignored:unknown_order"
     # Another restaurant's connected account can never issue or void this restaurant's tickets.
     if not account or account != order.get("stripeAccountId"):
         return "ignored:account_mismatch"
     if kind == "payment_intent.succeeded":
-        if obj.get("id") != order.get("paymentIntentId") or int(obj.get("amount") or 0) != int(order["amountOre"]):
+        if not _pays_for(order, obj):
+            _paid_missing(tenant_id, order_id, obj, "mismatch")
             return "ignored:mismatch"
         return _issue(tenant_id, order, obj)
     if kind == "payment_intent.payment_failed":
@@ -2445,15 +2481,18 @@ def _hook(event):
 
 def run_sweep(context=None):
     """Every 5 minutes: expired holds are released (the PaymentIntent is
-    cancelled first so it can no longer be paid; a payment that still
-    arrives is issued if seats are free, else refunded), every refund TX
+    cancelled first so it can no longer be paid; one that is paid already
+    is issued here, whatever became of its webhook, and one Stripe is still
+    processing keeps its seats for PROCESSING_MINUTES more; a payment that
+    arrives later is issued if seats are free, else refunded), every refund TX
     row Stripe still owes is retried (whatever route created it), open
     mass refund jobs continue. Idempotent and resumable: each row is
     conditional, and the work stops JOB_MARGIN_MS before the Lambda's
     deadline (`context.get_remaining_time_in_millis`) for the next run."""
     at = et.iso(et.now())
+    give_up = et.iso(et.now() - timedelta(minutes=et.PROCESSING_MINUTES))
     time_left = _time_left(context)
-    counts = {"expired": 0, "refunds": 0, "jobs": 0, "failed": 0, "stopped": False}
+    counts = {"expired": 0, "issued": 0, "refunds": 0, "jobs": 0, "failed": 0, "stopped": False}
     for row in et.query_all(IndexName=et.GSI1, KeyConditionExpression=Key("GSI1PK").eq("HOLD")
                             & Key("GSI1SK").lt(at)):
         if not _in_time(time_left):
@@ -2464,15 +2503,21 @@ def run_sweep(context=None):
             order = et.get(et.order_key(tenant_id, order_id))
             if not order or order["status"] != "pending":
                 continue
-            if order.get("paymentIntentId"):
-                try:
-                    stripe.request("POST", f"/v1/payment_intents/{order['paymentIntentId']}/cancel",
-                                   account=order["stripeAccountId"],
-                                   idempotency_key=f"ticket-cancel-{order_id}")
-                except stripe.StripeError:
-                    pass  # already succeeded or processing: the webhook decides
+            intent = _stop_payment(order) or {}
+            if intent.get("status") == "processing" and order["expiresAt"] > give_up:
+                continue
+            if intent.get("status") == "succeeded":
+                if not _pays_for(order, intent):
+                    _paid_missing(tenant_id, order_id, intent, "mismatch")
+                elif not _issue(tenant_id, order, intent).startswith("ignored"):
+                    counts["issued"] += 1
+                    continue
             counts["expired"] += 1 if _expire_order(tenant_id, order) else 0
-        except (ClientError, BotoCoreError, stripe.StripeUnavailable) as exc:
+        except NotificationUnavailable as exc:  # issued, but the guest has no e-mail with the tickets
+            counts["failed"] += 1
+            logger.error(json.dumps({"sweep": "tickets_not_sent", "tenantId": tenant_id, "orderId": order_id,
+                                     "notification": str(exc)}))
+        except (ClientError, BotoCoreError, stripe.StripeUnavailable, RuntimeError) as exc:
             counts["failed"] += 1
             logger.warning(json.dumps({"sweep": "hold_failed", "type": type(exc).__name__}))
     for tx in et.pending_refunds():

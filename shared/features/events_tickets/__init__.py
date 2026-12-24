@@ -6,7 +6,7 @@ Table `<prefix>events-tickets` (EVENTS_TICKETS_TABLE_NAME), partition `TENANT#<t
                                     version
     EVENT#<e>#OCC#<start>           one dated occurrence: capacity, sold, held, checkedIn, revenueOre, sales window
     EVENT#<e>#TYPE#<typeId>         ticket type: priceOre (incl. VAT), vatRate, capacity?, sold, held, tier?
-    ORDER#<orderId>                 checkout; pending (ttl 15 min, GSI1 HOLD row) -> paid (GSI1 row per event)
+    ORDER#<orderId>                 checkout; pending (15 min hold, ttl 7 days after it, GSI1 HOLD row) -> paid (GSI1 row per event)
                                     | expired | refunded
     TICKET#<ticketId>               one ticket (GSI1 byOccurrence = the guest list). No code is stored: the
                                     QR is <ticketId>.<sig>, verified with the occurrence's scan key.
@@ -73,6 +73,8 @@ MAX_TYPES = 20
 MAX_PER_ORDER = 20
 TITLE_MAX, DESCRIPTION_MAX, NAME_MAX, INCLUDES_MAX, POLICY_MAX, MESSAGE_MAX = 120, 4000, 80, 300, 1000, 500
 HOLD_MINUTES = 15
+PROCESSING_MINUTES = 60  # how long past the hold a payment Stripe still processes keeps its seats
+HOLD_TTL_DAYS = 7  # an unpaid order's row outlives its hold: Stripe repeats a webhook for three days
 TRANSFER_CLOSE_HOURS = 2
 TRANSFERS_PER_TICKET_DAY = 5  # gift emails one ticket can cause per day (K20 request guard)
 REFUND_RETRY_HOURS = 24  # Stripe forgets idempotency keys after a day: older refunds are looked up first

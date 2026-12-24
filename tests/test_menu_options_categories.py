@@ -300,3 +300,48 @@ def test_a_corrupt_stored_value_is_never_silently_kept_and_can_be_cleared(app_an
 
     status, saved = _save(app, 1, {"categoryId": "mains", "name": "Lunch", "serving": None})
     assert status == 200 and saved["categories"] == [{"categoryId": "mains", "name": "Lunch"}]
+
+
+# --- "none of the 14 allergens" --------------------------------------------------------
+
+def _public_dish():
+    return json.loads(_get_menu_app().handler(
+        {"requestContext": {"http": {"method": "GET"}}, "pathParameters": {"locationId": LOCATION_ID}}, None)["body"]
+    )["items"][0]
+
+
+def _update(app, **body):
+    return app.handler(make_event(method="PUT", proxy=f"items/{ITEM_ID}", body=body), None)
+
+
+def test_allergens_none_true_false_and_missing(app_and_table):
+    app, table = app_and_table
+    put_item(table)
+    assert "allergensNone" not in _public_dish()  # an old dish: not answered
+    saved = _update(app, allergens=[], allergensNone=True)
+    assert saved["statusCode"] == 200 and response_body(saved)["allergensNone"] is True
+    assert _public_dish()["allergensNone"] is True
+    # A screen that knows nothing of the flag saves its empty list: the answer stays.
+    assert response_body(_update(app, allergens=[]))["allergensNone"] is True
+    assert "allergensNone" not in response_body(_update(app, allergensNone=False))
+    assert "allergensNone" not in get_item(table) and "allergensNone" not in _public_dish()
+
+
+def test_naming_allergens_clears_allergens_none(app_and_table):
+    app, table = app_and_table
+    put_item(table)
+    _update(app, allergensNone=True)
+    assert "allergensNone" not in response_body(_update(app, allergens=["milk"]))
+    assert "allergensNone" not in get_item(table)
+
+
+@pytest.mark.parametrize("stored, body", [
+    ({}, {"allergens": ["milk"], "allergensNone": True}),
+    ({"allergens": ["milk"]}, {"allergensNone": True}),
+    ({}, {"allergensNone": "yes"}),
+])
+def test_allergens_none_with_allergens_is_refused(app_and_table, stored, body):
+    app, table = app_and_table
+    put_item(table, {**menu_item(), **stored})
+    assert _update(app, **body)["statusCode"] == 400
+    assert "allergensNone" not in get_item(table)

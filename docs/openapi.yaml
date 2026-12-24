@@ -9460,6 +9460,8 @@ components:
                 type: array
                 items:
                   type: string
+              allergensNone:
+                type: boolean
               options:
                 type: array
                 items:
@@ -13323,6 +13325,14 @@ components:
         enum: [gluten, crustaceans, eggs, fish, peanuts, soy, milk, nuts, celery, mustard, sesame, sulphites,
                lupin, molluscs]
 
+    MenuAllergensNone:
+      type: boolean
+      nullable: true
+      description: |
+        true = the restaurant answered "none of the 14 allergens". Returned only then; a dish with neither
+        this nor allergens has not been answered. true together with allergens is 400; saving allergens
+        clears it; false or null clears it.
+
     MenuOptionGroups:
       type: array
       maxItems: 10
@@ -13424,6 +13434,8 @@ components:
           $ref: '#/components/schemas/MenuImageFocus'
         allergens:
           $ref: '#/components/schemas/MenuAllergens'
+        allergensNone:
+          $ref: '#/components/schemas/MenuAllergensNone'
         options:
           $ref: '#/components/schemas/MenuOptionGroups'
         expectedUpdatedAt:
@@ -13592,6 +13604,8 @@ components:
           type: boolean
         allergens:
           $ref: '#/components/schemas/MenuAllergens'
+        allergensNone:
+          $ref: '#/components/schemas/MenuAllergensNone'
         options:
           $ref: '#/components/schemas/MenuOptionGroups'
         alcohol:
@@ -13663,6 +13677,8 @@ components:
             returned unchanged.
         allergens:
           $ref: '#/components/schemas/MenuAllergens'
+        allergensNone:
+          $ref: '#/components/schemas/MenuAllergensNone'
         options:
           $ref: '#/components/schemas/MenuOptionGroups'
         alcohol:

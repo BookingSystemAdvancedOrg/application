@@ -120,7 +120,7 @@ def menu_view(location_id, items, categories):
             "menuItemId": item["menuItemId"], "name": name.strip(),
             "description": item.get("description") if isinstance(item.get("description"), str) else "",
             "price": price, "categoryId": category, "alcohol": alcohol,
-            "allergens": menu.options_view(item)["allergens"], "options": _options(item),
+            **{k: v for k, v in menu.options_view(item).items() if k != "options"}, "options": _options(item),
             "imageKey": item.get("imageKey"), "imageFocus": item.get("imageFocus"),
             "course": course_of(by_id.get(category) or {"categoryId": category}, station_id, alcohol, category_name),
             "stationId": station_id, "stationName": station_name,

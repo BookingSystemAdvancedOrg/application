@@ -914,3 +914,33 @@ def test_an_odd_letter_in_the_name_is_texted_in_gsm_and_mailed_as_typed(env):
     assert "Hej Zoe!" in sns.calls[0]["Message"]
     assert module.sms.is_gsm(sns.calls[0]["Message"])
     assert "Zoë" in ses.calls[0]["Message"]["Body"]["Text"]["Data"]
+
+
+# --- the restaurant's own e-mail ---
+
+def _failed_fee():
+    return record(booking(status="no_show_charge_failed", payment={"kind": "no_show", "amount": 60000, "attempt": 1},
+                          notice={"id": "e" * 32, "type": "fee_failed", "at": NOW.isoformat()}), old=booking(), seq="9")
+
+
+def test_a_throttled_restaurant_email_is_retried_when_nothing_else_went_out(env):
+    module, ses, _ = env
+    ses.fail = ["Throttling"]
+    assert run(module, _failed_fee()) == {"batchItemFailures": [{"itemIdentifier": "9"}]}
+    assert run(module, _failed_fee()) == {"batchItemFailures": []}
+    assert [c["Destination"]["ToAddresses"] for c in ses.calls] == [["soder@roma.se"]]
+
+
+def test_a_refused_restaurant_email_is_logged_not_retried(env, caplog):
+    module, ses, _ = env
+    ses.fail = ["MessageRejected"]
+    assert run(module, _failed_fee()) == {"batchItemFailures": []}
+    assert '"failed": "staff_email"' in caplog.text
+
+
+def test_a_throttled_restaurant_email_after_the_guests_is_only_logged(env, caplog):
+    module, ses, sns = env
+    ses.fail = [None, "Throttling"]
+    assert run(module, record(booking(), event_name="INSERT")) == {"batchItemFailures": []}
+    assert [c["Destination"]["ToAddresses"] for c in ses.calls] == [["anna@example.se"]]
+    assert '"failed": "staff_email"' in caplog.text

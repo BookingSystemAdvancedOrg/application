@@ -72,7 +72,8 @@ PURPOSE:
 
     Delivery: the guest email is sent first; a retryable failure there
     fails just that record (batchItemFailures) so it is retried without
-    resending anything. After the guest email went out, SMS and restaurant
+    resending anything, and so does one in the restaurant email when nothing
+    went to the guest (fee_failed). After the guest email went out, SMS and restaurant
     email failures are logged, never retried - a guest never gets the same
     email twice because of a failing SMS.
 
@@ -594,7 +595,9 @@ def _reservation(record):
             _send_email(staff_to, subject, text, None, source=source,
                         reply_to=[], tenant_id=tenant_id, location_id=location_id)
             sent.append("staff_email")
-        except Exception as exc:  # noqa: BLE001 - the guest part is done; log, don't retry
+        except Exception as exc:  # noqa: BLE001 - when the guest part is done: log, don't retry
+            if not sent and _retryable(exc):
+                raise Retry from exc
             logger.error(json.dumps({"failed": "staff_email", "reservationId": new.get("reservationId"),
                                      "code": _error_code(exc)}))
 

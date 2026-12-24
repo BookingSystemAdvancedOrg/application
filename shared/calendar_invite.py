@@ -21,7 +21,7 @@ FILENAME = "bokning.ics"
 _UID_DOMAIN = "booqy.se"
 _DEFAULT_TZ = "Europe/Stockholm"
 _TEXT = {
-    "sv": {"title": "Bord hos {restaurant}", "guests": "Bord för {guests}.", "manage": "Se eller avboka: {link}"},
+    "sv": {"title": "Bord hos {restaurant}", "guests": "Bord för {guests}.", "manage": "Ändra eller avboka: {link}"},
     "en": {"title": "Table at {restaurant}", "guests": "Table for {guests}.", "manage": "View or cancel: {link}"},
 }
 

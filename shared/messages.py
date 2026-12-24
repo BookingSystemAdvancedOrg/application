@@ -63,7 +63,7 @@ _TEXT = {
         "guests.value": "{n} personer",
         "guests.one": "1 person",
         "address": "Adress",
-        "manage": "Se eller avboka din bokning",
+        "manage": "Ändra eller avboka din bokning",
         "manage.reminder": "Kan du inte komma? Avboka här, så kan någon annan få bordet",
         "contact": "Frågor? Kontakta {restaurant}: {contact}",
         "footer": "Du får det här mejlet för att du har bokat bord hos {restaurant}.",

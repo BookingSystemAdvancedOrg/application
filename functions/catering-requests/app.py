@@ -340,7 +340,8 @@ def _list(event):
     summary = ("requestId", "status", "customerType", "customerName", "companyName", "deliveryDate",
                "deliveryTime", "fulfilment", "createdAt", "updatedAt", "currentOfferVersion", "paid",
                "validUntil", "invoiceStatus", "equipmentReturn", "guests", "reviewedAt", "restaurantSignedAt",
-               "sentToCustomerAt", "customerSignedAt", "invoiceDueDate", "countersignBy")
+               "sentToCustomerAt", "customerSignedAt", "invoiceDueDate", "countersignBy",
+               "expiresAt")
     out = []
     for item in items:
         row = {k: item.get(k) for k in summary if item.get(k) is not None}

@@ -7453,7 +7453,7 @@ paths:
         - Catering
       summary: List catering requests
       operationId: listCateringRequests
-      description: 'Newest first; ?status= filters (comma separated, e.g. requested,change_requested,customer_signed). Rows carry customerSignedAt, countersignBy, invoiceDueDate and signOrder (customer_first; absent = legacy) when set.'
+      description: 'Newest first; ?status= filters (comma separated, e.g. requested,change_requested,customer_signed). Rows carry expiresAt (answer the request by then, the same value as the detail), customerSignedAt, countersignBy, invoiceDueDate and signOrder (customer_first; absent = legacy) when set.'
       security:
         - bearerAuth: []
       x-required-groups: [staff_user, owner_user]

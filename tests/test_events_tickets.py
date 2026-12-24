@@ -781,6 +781,80 @@ def test_stripe_down_releases_the_hold(env):
     assert occ_row(env)["held"] == 0 and occ_row(env)["seatsLeft"] == 4
 
 
+# --- the guest changes a held order ---------------------------------------------------------------
+
+FIRST, SECOND = "01ORDERAAAAAAAAAAAAAAAAAAA", "01ORDERBBBBBBBBBBBBBBBBBBB"
+
+
+def two_seats(e):
+    published(e, occurrences=[{"startAt": START, "endAt": "2026-12-04T22:00:00Z", "capacity": 2}])
+    assert buy(e, qty=2)[0] == 200
+
+
+def test_changing_a_held_order_frees_its_seats_first(env):
+    two_seats(env)
+    pid = order_row(env)["paymentIntentId"]
+    assert buy(env, order_id=SECOND, qty=1)[1]["code"] == "sold_out"
+    assert buy(env, order_id=SECOND, qty=1, replacesOrderId=FIRST)[0] == 200
+    assert any(c["path"] == f"/v1/payment_intents/{pid}/cancel" and c["account"] == ACCT_A for c in env.stripe.calls)
+    assert order_row(env)["status"] == "expired"
+    assert occ_row(env)["held"] == 1 and occ_row(env)["seatsLeft"] == 1
+    # the same request sent again answers the new order and releases nothing more
+    assert buy(env, order_id=SECOND, qty=1, replacesOrderId=FIRST)[0] == 200 and occ_row(env)["held"] == 1
+
+
+def test_changing_a_held_order_frees_a_capped_type(env):
+    published(env, ticketTypes=[{"typeId": T1, "name": "Middag", "priceOre": 50000, "vatRate": 12, "capacity": 2}])
+    assert buy(env, qty=2)[0] == 200
+    assert buy(env, order_id=SECOND, qty=1)[1]["code"] == "type_sold_out"
+    assert buy(env, order_id=SECOND, qty=1, replacesOrderId=FIRST)[0] == 200
+    assert type_row(env)["held"] == 1 and type_row(env)["seatsLeft"] == 1
+
+
+@pytest.mark.parametrize("status", ["succeeded", "processing"])
+def test_an_order_that_is_paid_is_never_replaced(env, status):
+    two_seats(env)
+    env.stripe.intents[order_row(env)["paymentIntentId"]] = {"status": status, "amount": 179000}
+    assert buy(env, order_id=SECOND, qty=1, replacesOrderId=FIRST) == (
+        409, {"error": "previous_order_paid", "code": "previous_order_paid"})
+    assert order_row(env)["status"] == "pending" and occ_row(env)["held"] == 2
+    assert pay(env)["result"] == "issued"
+    assert buy(env, order_id=SECOND, qty=1, replacesOrderId=FIRST)[1]["code"] == "previous_order_paid"
+    assert occ_row(env)["sold"] == 2
+
+
+def test_an_order_is_not_replaced_while_stripe_does_not_answer(env):
+    two_seats(env)
+    env.stripe.fail = True
+    status, body = buy(env, order_id=SECOND, qty=1, replacesOrderId=FIRST)
+    assert (status, body["code"]) == (502, "stripe_unavailable")
+    assert order_row(env)["status"] == "pending" and occ_row(env)["held"] == 2
+
+
+@pytest.mark.parametrize("bad", ["01ORDERUNKNOWNAAAAAAAAAAAA", "x", 7, None, ["a"]])
+def test_an_unknown_replaced_order_is_ignored(env, bad):
+    published(env)
+    assert buy(env, replacesOrderId=bad)[0] == 200
+
+
+def test_another_restaurants_order_is_never_replaced(env):
+    two_seats(env)
+    assert create(env, claims=OWNER_B, loc=LOC_B, event_id=EB)[0] == 201
+    assert publish(env, event_id=EB, claims=OWNER_B, loc=LOC_B)[0] == 200
+    occ_b = f"{EB}-20261204T1800Z"
+    assert buy(env, order_id=SECOND, qty=1, occ=occ_b, loc=LOC_B, replacesOrderId=FIRST)[0] == 200
+    assert order_row(env)["status"] == "pending" and occ_row(env)["held"] == 2
+    assert not any(c["path"].endswith("/cancel") for c in env.stripe.calls)
+
+
+def test_a_replaced_order_needs_the_bot_check_first(env, monkeypatch):
+    two_seats(env)
+    monkeypatch.setenv("BOT_CHECK_ENFORCED", "true")
+    monkeypatch.setenv("SITE_WAF_SECRET", "site-waf-edge-secret")
+    assert buy(env, order_id=SECOND, qty=1, replacesOrderId=FIRST)[1]["code"] == "bot_check_failed"
+    assert order_row(env)["status"] == "pending" and occ_row(env)["held"] == 2
+
+
 # --- issue, webhook ------------------------------------------------------------------------------
 
 def test_webhook_issues_once_and_emails(env):

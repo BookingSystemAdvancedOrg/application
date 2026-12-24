@@ -1063,7 +1063,8 @@ paths:
               schema: *id002
         '409':
           description: sold_out, type_sold_out, sales_closed (also a resale window that has closed), no_stripe_account,
-            changed_retry, resale_taken (a listed ticket another buyer claimed or that was withdrawn)
+            changed_retry, resale_taken (a listed ticket another buyer claimed or that was withdrawn),
+            previous_order_paid (the order in replacesOrderId is paid or being paid; nothing is released)
           content:
             application/json:
               schema: *id002
@@ -1848,6 +1849,11 @@ components:
         tableIds:
           type: array
           items: *id001
+        replacesOrderId:
+          type: string
+          description: >-
+            The guest's own held order that this one replaces ("Ändra biljetterna"): its payment is cancelled and
+            its seats are free again before the new choice is checked. An unknown, expired or foreign id is ignored.
         turnstileToken:
           type: string
           deprecated: true

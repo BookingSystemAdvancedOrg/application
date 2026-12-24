@@ -1447,6 +1447,14 @@ def _guard(event):
     return request_guard.check([("ticket-ip", http.source_ip(event), *CHECKOUT_IP_LIMIT)], et.now())
 
 
+def _admit(event):
+    _guard(event)
+    try:
+        bot_check.verify(event, "ticket")
+    except ValueError:
+        raise et.EventsError(400, bot_check.FAILED)
+
+
 def _checkout_lines(body, types, settings, at_iso):
     raw = body.get("lines")
     if not isinstance(raw, list) or not raw or len(raw) > et.MAX_TYPES:
@@ -1530,7 +1538,7 @@ def checkout(event):
     location_id = http.path_id(event, "locationId")
     ctx = tenant.for_public(location_id, feature=et.FEATURE_KEY)
     body = http.body(event, allowed=("orderId", "occurrenceId", "lines", "resaleTransferIds", "buyerName",
-                                     "buyerEmail", "buyerPhone", "tableIds", "turnstileToken"))
+                                     "buyerEmail", "buyerPhone", "tableIds", "turnstileToken", "replacesOrderId"))
     order_id = body.get("orderId")
     if not et.valid_id(order_id):
         raise et.EventsError(400, "orderId is invalid", "orderId")
@@ -1555,6 +1563,11 @@ def checkout(event):
     occ = et.get(et.occ_key(ctx.tenant_id, event_id, start)) if start else None
     if not ev or ev["status"] != "published" or not occ:
         raise et.EventsError(404, "not found")
+    replaced = _replaced_order(ctx, body.get("replacesOrderId"))
+    if replaced:  # before the seats are counted: the guest's own hold must not make the new choice sold out
+        _admit(event)
+        _release_replaced(ctx.tenant_id, replaced)
+        occ = et.get({"PK": occ["PK"], "SK": occ["SK"]}) or occ
     _, types = et.event_parts(ctx.tenant_id, event_id)
     at = et.now()
     resale_ids = body.get("resaleTransferIds")
@@ -1570,11 +1583,8 @@ def checkout(event):
         raise et.EventsError(409, "sales_closed")
     if claimed is None and et.left(occ) < qty:
         raise et.EventsError(409, "sold_out")
-    _guard(event)
-    try:
-        bot_check.verify(event, "ticket")
-    except ValueError:
-        raise et.EventsError(400, bot_check.FAILED)
+    if not replaced:
+        _admit(event)
     amount = sum(ln["qty"] * ln["priceOre"] for ln in lines)
     account = orders.stripe_account(ctx.tenant, ctx.location) if amount else None
     if amount and not account:
@@ -1713,6 +1723,33 @@ def _checkout_retry(ctx, order, body):
         if methods is not None:
             out["methods"] = methods
     return http.respond(200, out)
+
+
+def _replaced_order(ctx, order_id):
+    """The order the guest is changing (`replacesOrderId`) while it still
+    matters: pending or paid, at this location. None for an unknown,
+    expired or foreign id."""
+    order = et.get(et.order_key(ctx.tenant_id, order_id)) if et.valid_id(order_id) else None
+    if not order or order.get("locationId") != ctx.location_id \
+            or order["status"] not in ("pending", "paid", "partly_refunded"):
+        return None
+    return order
+
+
+def _release_replaced(tenant_id, order):
+    """Gives the replaced order's seats back at once instead of when its hold
+    ends. An order that is paid, or being paid, keeps everything."""
+    if order["status"] != "pending":
+        raise et.EventsError(409, "previous_order_paid")
+    try:
+        intent = _stop_payment(order) or {}
+    except stripe.StripeUnavailable:
+        raise et.EventsError(502, "stripe_unavailable")
+    if intent.get("status") in ("succeeded", "processing"):
+        raise et.EventsError(409, "previous_order_paid")
+    if not _expire_order(tenant_id, order) \
+            and (et.get(et.order_key(tenant_id, order["orderId"])) or {}).get("status") in ("paid", "partly_refunded"):
+        raise et.EventsError(409, "previous_order_paid")  # paid between our read and the release
 
 
 def _expire_order(tenant_id, order, attempts=3):

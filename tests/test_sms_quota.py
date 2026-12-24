@@ -130,3 +130,45 @@ def test_a_tenant_without_the_limit_reads_its_plan_row_not_the_contract_default(
     assert sms_quota.limit_of(tenant_row(TENANT_A, planId="growth", limits={"smsPerMonth": 10})) == 10   # own value wins
     assert sms_quota.limit_of(tenant_row(TENANT_A, planId="free")) == 300     # no row (Free): the contract default
     assert sms_quota.limit_of(tenant_row(TENANT_A)) == 300                    # no plan id
+
+
+# --- the platform counter (all restaurants together, in parts) ---
+
+PLATFORM_KEY = {"PK": "PLATFORM", "SK": "SMSMONTH#2026-12"}
+
+
+def test_platform_claims_parts_up_to_the_cap(aws, monkeypatch):
+    monkeypatch.setenv("SMS_PLATFORM_PARTS_PER_MONTH", "5")
+    assert sms_quota.claim_platform(3, DEC) == (True, "2026-12")
+    assert sms_quota.claim_platform(3, DEC) == (False, None)              # 3 + 3 would pass 5
+    assert sms_quota.claim_platform(2, DEC) == (True, "2026-12")
+    assert sms_quota.claim_platform(1, DEC)[0] is False
+    assert aws.get_item(Key=PLATFORM_KEY)["Item"]["used"] == 5
+    sms_quota.release_platform(2, "2026-12")
+    assert sms_quota.claim_platform(1, DEC)[0] is True
+
+
+def test_a_message_larger_than_the_whole_cap_is_refused_in_a_new_month(aws, monkeypatch):
+    monkeypatch.setenv("SMS_PLATFORM_PARTS_PER_MONTH", "1")
+    assert sms_quota.claim_platform(2, DEC)[0] is False
+    assert "Item" not in aws.get_item(Key=PLATFORM_KEY)
+
+
+def test_the_platform_month_is_utc_like_the_aws_bill(aws, monkeypatch):
+    monkeypatch.setenv("SMS_PLATFORM_PARTS_PER_MONTH", "5")
+    assert sms_quota.claim_platform(1, datetime(2026, 12, 31, 23, 30, tzinfo=timezone.utc)) == (True, "2026-12")
+
+
+@pytest.mark.parametrize("cap", [None, "", "many"])
+def test_no_platform_cap_allows_everything_and_counts_nothing(aws, monkeypatch, cap):
+    monkeypatch.delenv("SMS_PLATFORM_PARTS_PER_MONTH", raising=False)
+    if cap is not None:
+        monkeypatch.setenv("SMS_PLATFORM_PARTS_PER_MONTH", cap)
+    assert sms_quota.claim_platform(9, DEC) == (True, None)
+    assert "Item" not in aws.get_item(Key=PLATFORM_KEY)
+
+
+def test_an_unreachable_table_never_blocks_on_the_platform_cap(aws, monkeypatch):
+    monkeypatch.setenv("SMS_PLATFORM_PARTS_PER_MONTH", "5")
+    monkeypatch.setenv("FINANCE_TABLE_NAME", "no-such-table")
+    assert sms_quota.claim_platform(1, DEC) == (True, None)

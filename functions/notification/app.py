@@ -122,7 +122,9 @@ PURPOSE:
     catering e-mails; a feature notice may carry ``fallbackEmail``), otherwise
     it is dropped (a direct notice answers {"status": "dropped", "reason":
     "sms_limit"}; with the e-mail {"status": "sent", "via": "email"}). The
-    miss is recorded (fellBack on the month's row). Orders still text both
+    miss is recorded (fellBack on the month's row). The same happens when all
+    restaurants together would pass SMS_PLATFORM_PARTS_PER_MONTH (below AWS's
+    monthly SMS spend limit), logged as smsAllowance platform_limit. Orders still text both
     messages (started, ready) within the allowance.
 
     Order SMS don't depend on tenant.notifications.sms - telling the guest
@@ -138,7 +140,8 @@ ENV_VARS:
     SMS_ALLOWED_PREFIXES (optional, comma-separated, default the Nordic codes),
     MAIL_OUTBOX_BUCKET_NAME (dev only, optional - see "Dev mail outbox"),
     SES_CONFIGURATION_SET (optional, the transactional SES configuration set),
-    REQUEST_GUARD_TABLE_NAME (optional, sent markers; unset: no marker)
+    REQUEST_GUARD_TABLE_NAME (optional, sent markers; unset: no marker),
+    SMS_PLATFORM_PARTS_PER_MONTH (optional, SMS parts of all restaurants together; unset: no cap)
 
 DEV MAIL OUTBOX:
     When MAIL_OUTBOX_BUCKET_NAME is set (infrastructure var.mail_outbox,
@@ -397,10 +400,16 @@ def _send_sms(phone, text, tenant_row, location_id=None, kind="booking", fallbac
         allowed, month = sms_quota.claim(tenant_id, sms_quota.limit_of(tenant_row))
         if not allowed:
             return _over_allowance(tenant_id, kind, month, fallback)
+        parts = sms.parts(text)
+        allowed, platform_month = sms_quota.claim_platform(parts)
+        if not allowed:
+            sms_quota.release(tenant_id, month)
+            return _over_allowance(tenant_id, kind, month, fallback, reason="platform_limit")
         try:
             _client("sns").publish(PhoneNumber=phone, Message=text, MessageAttributes=attributes)
         except Exception:
             sms_quota.release(tenant_id, month)  # a retried record must not use the slot twice
+            sms_quota.release_platform(parts, platform_month)
             raise
     # Counted in parts (what the restaurant is invoiced for) and by type, on
     # the Swedish day: the invoice's period runs from the 25th to the 24th.
@@ -421,14 +430,15 @@ def _send_sms(phone, text, tenant_row, location_id=None, kind="booking", fallbac
     return "sms"
 
 
-def _over_allowance(tenant_id, kind, month, fallback):
-    """The month's SMS allowance is used up: the guest gets the message by
+def _over_allowance(tenant_id, kind, month, fallback, reason="used_up"):
+    """The month's SMS allowance is used up (or Booqy's own at AWS, reason
+    platform_limit, which an alarm looks for in the log): the guest gets the message by
     e-mail when the caller can (fallback() is True), else it is dropped.
     A failing fallback raises like any send, so the record is retried."""
     by_email = bool(fallback()) if fallback else False
     sms_quota.record_fallback(tenant_id, month)
     outcome = "email" if by_email else "dropped"
-    logger.info(json.dumps({"smsAllowance": "used_up", "outcome": outcome, "kind": kind, "tenantId": tenant_id,
+    logger.info(json.dumps({"smsAllowance": reason, "outcome": outcome, "kind": kind, "tenantId": tenant_id,
                             "month": month}))
     return outcome
 

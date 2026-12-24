@@ -8679,15 +8679,23 @@ paths:
               additionalProperties: false
               required: [status]
               properties:
-                status: {type: string, enum: [sent, preparing, ready]}
+                status:
+                  type: string
+                  enum: [sent, preparing, ready, served]
+                  description: served (table order tickets only) stores servedAt; the status stays ready.
+                    sent and preparing take readyAt and servedAt away.
       responses:
         '200':
           description: The ticket.
           content:
             application/json:
               schema: {$ref: '#/components/schemas/StationTicket'}
+        '400':
+          description: Unknown status, or served on a ticket that is not a table order's.
         '404':
           description: Unknown or cancelled ticket.
+        '409':
+          description: not_ready (served before the ticket is ready).
 
   /locations/{locationId}/print/tickets/{sourceId}/{stationId}/print:
     parameters:
@@ -9203,6 +9211,16 @@ components:
                 - preparing
                 - ready
                 - cancelled
+              readyAt:
+                type: string
+                format: date-time
+                description: Only on ready tickets.
+              servedAt:
+                type: string
+                format: date-time
+                description: 'A ready ticket that no longer waits on the pass: marked served, or (worked out
+                  when read) a later course was sent, the tab was paid or closed, or 15 minutes passed since
+                  readyAt. Food waits while status is ready and servedAt is missing.'
         reason:
           type: string
         note:
@@ -9587,6 +9605,8 @@ components:
         stationId: {type: string}
         stationName: {type: string}
         status: {type: string, enum: [sent, preparing, ready, cancelled]}
+        readyAt: {type: string, format: date-time, description: When it was first marked ready.}
+        servedAt: {type: string, format: date-time, description: When a waiter marked a table order ticket served.}
         allergy: {type: boolean}
         notes: {type: string}
         orderId: {type: string}

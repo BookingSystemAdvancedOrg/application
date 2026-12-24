@@ -134,6 +134,10 @@ a request: they come back as `warnings` (`station_no_printer`,
   `STATE.version`: a screen that polls with `?version=N` must also load the
   full list now and then (about every 15 seconds while a tab has tickets
   that are not ready), or it never sees "Klar".
+- A ready ticket waits on the pass (status `ready`, no `servedAt`) until a
+  waiter sends `{"status": "served"}` to `PUT print/tickets/<source>/<station>`,
+  a later course is sent, the tab is paid or closed, or 15 minutes pass. The
+  last three are worked out when the tab is read, so every device agrees.
 - Tickets are made after the write. If that fails the round stays "not
   dispatched"; "Skicka igen" or a replay of the request sends it.
 

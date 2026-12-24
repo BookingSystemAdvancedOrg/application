@@ -286,7 +286,7 @@ def dispatch_move(tenant_id, location_id, tab, round_, now):
 
 
 def round_ticket_states(location_id, tab_id):
-    """{round: [{stationId, stationName, status}]} from TICKET#<tabId>r<n>#*
+    """{round: [{stationId, stationName, status, readyAt?, servedAt?}]} from TICKET#<tabId>r<n>#*
     rows (one Query on the print table, begins_with TICKET#<tabId>r)."""
     if not isinstance(tab_id, str) or not _TAB_ID.fullmatch(tab_id):
         return {}
@@ -299,9 +299,14 @@ def round_ticket_states(location_id, tab_id):
             match = _SOURCE.fullmatch(str(item.get("sourceId") or ""))
             if not match or match.group(1) != tab_id:
                 continue
-            out.setdefault(int(match.group(2)), []).append(
-                {"stationId": item.get("stationId"), "stationName": routing.station_name(item),
-                 "status": item.get("status")})
+            state = {"stationId": item.get("stationId"), "stationName": routing.station_name(item),
+                     "status": item.get("status")}
+            if state["status"] == routing.READY:
+                # A ticket marked Klar before readyAt existed: its last change.
+                state["readyAt"] = item.get("readyAt") or item.get("updatedAt")
+                if item.get("servedAt"):
+                    state["servedAt"] = item["servedAt"]
+            out.setdefault(int(match.group(2)), []).append(state)
         if "LastEvaluatedKey" not in page:
             return out
         kwargs["ExclusiveStartKey"] = page["LastEvaluatedKey"]

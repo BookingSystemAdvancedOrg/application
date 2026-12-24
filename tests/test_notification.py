@@ -906,3 +906,11 @@ def test_a_plain_bug_that_stops_a_record_keeps_its_traceback(env, caplog, monkey
         result = run(module, record(booking(), event_name="INSERT", seq="8"))
     assert result == {"batchItemFailures": [{"itemIdentifier": "8"}]}
     assert "Traceback" in caplog.text and "KeyError" in caplog.text
+
+
+def test_an_odd_letter_in_the_name_is_texted_in_gsm_and_mailed_as_typed(env):
+    module, ses, sns = env
+    run(module, record(booking(customerName="Zoë Łuk"), event_name="INSERT"))
+    assert "Hej Zoe!" in sns.calls[0]["Message"]
+    assert module.sms.is_gsm(sns.calls[0]["Message"])
+    assert "Zoë" in ses.calls[0]["Message"]["Body"]["Text"]["Data"]

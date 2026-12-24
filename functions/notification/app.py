@@ -386,7 +386,10 @@ def _send_sms(phone, text, tenant_row, location_id=None, kind="booking", fallbac
     caller's way to give the guest the same message by e-mail, returning True
     when the guest has it) is tried, and the miss is recorded
     (shared/sms_quota.py). Without a fallback, or when it returns False, the
-    message is dropped (logged without contents)."""
+    message is dropped (logged without contents). The SMS is written in the GSM
+    alphabet when it can be (sms.to_gsm); e-mails keep the exact spelling."""
+    text = sms.to_gsm(text)
+    parts = sms.parts(text)
     attributes = {"AWS.SNS.SMS.SMSType": {"DataType": "String", "StringValue": "Transactional"}}
     sender = (tenant_row.get("senderName") or "").strip()
     # Alphanumeric sender id: 1-11 letters/digits, at least one letter.
@@ -400,7 +403,6 @@ def _send_sms(phone, text, tenant_row, location_id=None, kind="booking", fallbac
         allowed, month = sms_quota.claim(tenant_id, sms_quota.limit_of(tenant_row))
         if not allowed:
             return _over_allowance(tenant_id, kind, month, fallback)
-        parts = sms.parts(text)
         allowed, platform_month = sms_quota.claim_platform(parts)
         if not allowed:
             sms_quota.release(tenant_id, month)
@@ -414,7 +416,7 @@ def _send_sms(phone, text, tenant_row, location_id=None, kind="booking", fallbac
     # Counted in parts (what the restaurant is invoiced for) and by type, on
     # the Swedish day: the invoice's period runs from the 25th to the 24th.
     finance.count(tenant_id, location_id=location_id, day=finance.billing_day(),
-                  **finance.sms_counters(sms.parts(text), kind))
+                  **finance.sms_counters(parts, kind))
     if bucket:
         entry = {"channel": "sms", "to": phone, "from": sender or None, "text": text}
         if held:

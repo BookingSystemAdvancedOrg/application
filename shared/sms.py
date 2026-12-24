@@ -9,6 +9,7 @@ euro sign) take two characters.
 
     from shared import sms
     sms.parts("Hej! Ditt bord är bokat ...")   # -> 1
+    sms.to_gsm("Zoë: 4 personer\u2026")          # -> "Zoe: 4 personer...", one part instead of UCS-2
 
 Used by the notification Lambda at send time, so the restaurant's day row
 (shared/finance.py) counts parts, which is what the invoice charges.
@@ -22,6 +23,7 @@ a link that cannot arrive.
 
 import os
 import re
+import unicodedata
 
 GSM_BASIC = set(
     "@£$¥èéùìòÇ\nØø\rÅåΔ_ΦΓΛΩΠΨΣΘΞ\x1bÆæßÉ !\"#¤%&'()*+,-./0123456789:;<=>?"
@@ -35,6 +37,31 @@ SINGLE_UCS2, MULTI_UCS2 = 70, 67
 
 def is_gsm(text):
     return all(ch in GSM_BASIC or ch in GSM_EXTENSION for ch in text)
+
+
+# Characters without a GSM base letter in Unicode's own decomposition (NFKD).
+_TO_GSM = {
+    "\u2018": "'", "\u2019": "'", "\u201a": "'", "\u201b": "'", "\u00b4": "'", "`": "'",
+    "\u201c": '"', "\u201d": '"', "\u201e": '"', "\u201f": '"',
+    "\u2010": "-", "\u2011": "-", "\u2012": "-", "\u2013": "-", "\u2014": "-", "\u2212": "-",
+    "ł": "l", "Ł": "L", "đ": "d", "Đ": "D", "ı": "i",
+}
+
+
+def to_gsm(text):
+    """The text in the GSM alphabet, so one odd letter in a name does not make
+    the whole SMS UCS-2 (70 characters a part instead of 160). Letters GSM has
+    (å, ä, ö, é, ü ...) stay. When any character has no GSM form (another
+    script, an emoji) the ORIGINAL text is returned untouched."""
+    out = []
+    for ch in unicodedata.normalize("NFC", text):
+        if not is_gsm(ch):
+            ch = _TO_GSM.get(ch) or "".join(
+                c for c in unicodedata.normalize("NFKD", ch) if not unicodedata.combining(c))
+            if not ch or not is_gsm(ch):
+                return text
+        out.append(ch)
+    return "".join(out)
 
 
 def length(text):

@@ -84,6 +84,7 @@ import hashlib
 import json
 import logging
 import os
+import random
 import time
 from datetime import timedelta
 
@@ -156,8 +157,22 @@ def _when(iso_value, location) -> str:
     return at.astimezone(et.zone(location)).strftime("%Y-%m-%d %H:%M") if at else str(iso_value)
 
 
+TXN_ATTEMPTS = 5
+
+
 def _txn(items):
-    dynamo.client().transact_write_items(TransactItems=items)
+    """One transaction, sent again (full jitter) while it only collides with
+    other guests' writes; et.Busy when it still does after TXN_ATTEMPTS."""
+    for attempt in range(TXN_ATTEMPTS):
+        try:
+            dynamo.client().transact_write_items(TransactItems=items)
+            return
+        except ClientError as exc:
+            if not et.only_conflicts(exc):
+                raise
+            if attempt == TXN_ATTEMPTS - 1:
+                raise et.Busy(exc) from exc
+        time.sleep(random.uniform(0, min(0.8, 0.05 * 2 ** attempt)))
 
 
 def _update(key, expr, values, condition=None, names=None):
@@ -1249,11 +1264,13 @@ def _check_in(ctx, occ, item, by):
     if by:
         sets += ", checkedInBy = :by"
         values[":by"] = by
-    for attempt in range(CHECK_IN_ATTEMPTS):
+    for left in reversed(range(CHECK_IN_ATTEMPTS)):
         try:
             _txn([_update(et.ticket_key(ctx.tenant_id, ticket_id), sets, values, "#s = :valid", {"#s": "status"}),
                   _update({"PK": occ["PK"], "SK": occ["SK"]}, "SET checkedIn = checkedIn + :one", {":one": 1})])
             break
+        except et.Busy:
+            left = 0  # _txn already tried again: no more rounds here
         except ClientError as exc:
             if not et.cancelled_txn(exc):
                 raise
@@ -1262,11 +1279,10 @@ def _check_in(ctx, occ, item, by):
             return _checked_in(again, client_id)
         if again.get("status") != "valid":
             return {"clientId": client_id, "status": "void"}
-        if attempt < CHECK_IN_ATTEMPTS - 1:
-            time.sleep(0.05 * 2 ** attempt)
-    else:
-        logger.warning(json.dumps({"checkIn": "busy", "ticketId": ticket_id}))
-        return {"clientId": client_id, "status": "busy"}
+        if not left:
+            logger.warning(json.dumps({"checkIn": "busy", "ticketId": ticket_id}))
+            return {"clientId": client_id, "status": "busy"}
+        time.sleep(0.05 * 2 ** (CHECK_IN_ATTEMPTS - 1 - left))
     _publish("Ticket.CheckedIn", {"tenantId": ctx.tenant_id, "locationId": occ["locationId"],
                                   "occurrenceId": occ["occurrenceId"], "ticketId": ticket_id})
     return {"clientId": client_id, "status": "ok", "at": et.iso(at), **({"by": by} if by else {})}
@@ -2656,6 +2672,8 @@ def handler(event, context=None):
         return _err(503, "service_unavailable")
     except ValueError as exc:
         return http.respond(400, {"error": str(exc)})
+    except et.Busy:
+        return _err(409, "changed_retry")
     except (BotoCoreError, ClientError) as exc:
         logger.error(json.dumps({"route": route, "aws": type(exc).__name__, "msg": str(exc)[:300]}))
         return _err(503, "service_unavailable")

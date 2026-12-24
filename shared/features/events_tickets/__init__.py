@@ -221,6 +221,24 @@ def cancelled_txn(exc: ClientError) -> bool:
     return exc.response.get("Error", {}).get("Code") == "TransactionCanceledException"
 
 
+class Busy(ClientError):
+    """The transaction kept colliding with other writes of the same rows
+    (TransactionConflict) and none of its conditions failed: nothing is
+    known to be sold out or changed, the same call works a moment later.
+    `cancelled_txn` does not match it."""
+
+    def __init__(self, exc: ClientError):
+        super().__init__({**exc.response, "Error": {"Code": "TransactionConflict",
+                                                    "Message": "still colliding with other writes"}},
+                         exc.operation_name)
+
+
+def only_conflicts(exc: ClientError) -> bool:
+    """Cancelled only because another write held one of the rows."""
+    codes = {(r or {}).get("Code") or "None" for r in exc.response.get("CancellationReasons") or []}
+    return cancelled_txn(exc) and "TransactionConflict" in codes and codes <= {"TransactionConflict", "None"}
+
+
 def ser(item) -> dict:
     from boto3.dynamodb.types import TypeSerializer
     s = TypeSerializer()

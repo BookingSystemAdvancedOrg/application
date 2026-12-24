@@ -921,6 +921,71 @@ def test_a_payment_without_its_order_is_alarmed(env, caplog):
         (reason, order["orderId"], TENANT_A, order["paymentIntentId"], 100) for reason in ("mismatch", "no_order")]
 
 
+def _conflicts(env, monkeypatch, times, code="TransactionConflict"):
+    """The next `times` transactions are cancelled because another write held a row. Returns the send count."""
+    from botocore.exceptions import ClientError
+    from shared import dynamo
+    client = dynamo.client()
+    real, left, sent = client.transact_write_items, [times], []
+
+    def write(**kwargs):
+        sent.append(kwargs)
+        if left[0]:
+            left[0] -= 1
+            raise ClientError({"Error": {"Code": "TransactionCanceledException"},
+                               "CancellationReasons": [{"Code": "None"}, {"Code": code}]}, "TransactWriteItems")
+        return real(**kwargs)
+    monkeypatch.setattr(client, "transact_write_items", write)
+    slept = []
+    monkeypatch.setattr(env.api.time, "sleep", slept.append)
+    env.slept = slept
+    return sent
+
+
+def test_a_checkout_that_collides_is_sent_again(env, monkeypatch):
+    published(env)
+    sent = _conflicts(env, monkeypatch, 4)
+    assert buy(env)[0] == 200 and occ_row(env)["held"] == 2
+    assert len(sent) == 5 and len(env.slept) == 4 and all(0 <= s <= 0.8 for s in env.slept)
+
+
+def test_a_checkout_that_keeps_colliding_is_changed_retry_never_sold_out(env, monkeypatch):
+    published(env)
+    sent = _conflicts(env, monkeypatch, 5)
+    status, body = buy(env)
+    assert (status, body["code"]) == (409, "changed_retry") and len(sent) == 5
+    assert occ_row(env)["held"] == 0 and buy(env)[0] == 200
+
+
+def test_a_late_payment_that_collides_is_never_refunded(env, monkeypatch):
+    published(env)
+    buy(env)
+    env.clock.value = NOW + timedelta(minutes=16)
+    env.api.handler({"job": "sweep"})
+    _conflicts(env, monkeypatch, 5)
+    with pytest.raises(et.Busy):  # a FunctionError: stripe-webhook answers 500 and Stripe sends it again
+        pay(env)
+    assert env.stripe.refunds() == [] and tickets(env) == []
+    assert pay(env)["result"] == "issued" and env.stripe.refunds() == []
+
+
+def test_a_failed_condition_is_not_sent_again(env, monkeypatch):
+    published(env)
+    sent = _conflicts(env, monkeypatch, 1, code="ConditionalCheckFailed")
+    assert buy(env)[1]["code"] == "type_sold_out"
+    assert len(sent) == 1 and env.slept == []
+
+
+def test_check_in_and_transaction_retries_do_not_multiply(env, monkeypatch):
+    sold(env)
+    env.clock.value = datetime(2026, 12, 4, 18, 10, tzinfo=timezone.utc)
+    _, send = _scans(env)
+    sent = _conflicts(env, monkeypatch, 5)
+    status, out = send()
+    assert (status, out["code"]) == (503, "check_in_busy")
+    assert len(sent) == 5 + 1  # the first scan's tries, then the other guest's
+
+
 def test_late_payment_with_free_seats_is_issued(env):
     published(env)
     buy(env)

@@ -2,13 +2,17 @@
 text only where one can arrive, and the callback summary to the restaurant."""
 
 import json
+from datetime import timedelta
 
 import pytest
+from botocore.exceptions import ClientError
 
+from shared import tenant
 from shared.agent_model import Turn
 from shared.features.phone_agent import copy
 from test_phone_agent_calls import Phone, live  # noqa: F401 (fixture)
-from test_phone_agent_support import CALLER, env
+from tenant_support import LOCATION_TABLE_DEFAULT as LOCATION_TABLE, TENANT_TABLE
+from test_phone_agent_support import CALLER, LOC_A, TENANT_A, env, load
 from test_phone_agent_v2 import TOMORROW, _ex
 
 assert env and live
@@ -65,3 +69,92 @@ def test_the_prompt_promises_a_text_only_when_one_can_arrive(live, caller, expec
     assert expected in system
     assert (copy.PHONE_KNOWN in system) is (caller == CALLER)
     assert "confirmation comes by text" not in copy.PHONE_NO_TEXT + copy.PHONE_HIDDEN
+
+
+# --- callback summary -------------------------------------------------------------------------------
+
+def _mails(e):
+    return [c["notice"] for c in e.lam.calls if c.get("notice", {}).get("kind") == "phone-agent.callback-summary"]
+
+
+def _location_email(e, email):
+    update = ("SET email = :e", {":e": email}) if email else ("REMOVE email", {})
+    e.res.Table(LOCATION_TABLE).update_item(Key={"PK": f"TENANT#{TENANT_A}", "SK": f"LOCATION#{LOC_A}"},
+                                            UpdateExpression=update[0],
+                                            **({"ExpressionAttributeValues": update[1]} if update[1] else {}))
+    tenant.reset_caches()
+
+
+def _callback(e, talk, **request):
+    return e.live.add_callback_for(talk.row())(**{"name": "Anna", "phone": CALLER, "topic": "booking sent",
+                                                   "preferred": "after 3", **request})
+
+
+def test_one_mail_per_callback_at_the_end_with_the_corrections(live, monkeypatch):
+    monkeypatch.setenv("ADMIN_DASHBOARD_URL", "https://admin.example/")
+    _location_email(live, "bistro@example.se")
+    phone = Phone(live)
+    _callback(live, phone)
+    _callback(live, phone, phone="+46702222222", topic="other allergy")
+    assert not _mails(live)                                      # not before the call ends
+    phone.hang_up()
+    phone.event("call_ended")
+    (mail,) = _mails(live)
+    assert (mail["channel"], mail["to"], mail["subject"]) == ("email", "bistro@example.se", "Ring tillbaka")
+    assert mail["tenantId"] == TENANT_A and mail["locationId"] == LOC_A
+    for part in ("Anna", "+46702222222", "Bokning", "Övrigt: allergy", "after 3",
+                 "https://admin.example/bokningar"):
+        assert part in mail["text"], part
+
+
+def test_a_call_without_a_callback_sends_nothing(live):
+    _location_email(live, "bistro@example.se")
+    phone = Phone(live)
+    phone.hang_up()
+    assert not _mails(live)
+
+
+def test_the_tenants_reply_address_is_used_and_no_address_is_an_error(live, caplog):
+    _location_email(live, None)
+    live.res.Table(TENANT_TABLE).update_item(Key={"PK": f"TENANT#{TENANT_A}", "SK": "PROFILE"},
+                                             UpdateExpression="SET replyToEmail = :e",
+                                             ExpressionAttributeValues={":e": "hej@example.se"})
+    tenant.reset_caches()
+    phone = Phone(live)
+    _callback(live, phone)
+    phone.hang_up()
+    assert [m["to"] for m in _mails(live)] == ["hej@example.se"]
+
+    live.res.Table(TENANT_TABLE).update_item(Key={"PK": f"TENANT#{TENANT_A}", "SK": "PROFILE"},
+                                             UpdateExpression="REMOVE replyToEmail")
+    tenant.reset_caches()
+    live.lam.calls.clear()
+    second = Phone(live, "ref-2")
+    _callback(live, second)
+    second.hang_up()
+    assert not _mails(live) and second.row()["status"] == "processed"
+    assert any(r.levelname == "ERROR" and "callback_summary" in r.message for r in caplog.records)
+
+
+def test_a_failed_mail_invoke_does_not_break_the_call(live, caplog):
+    _location_email(live, "bistro@example.se")
+    phone = Phone(live)
+    _callback(live, phone)
+
+    def down(**kwargs):
+        raise ClientError({"Error": {"Code": "ServiceException"}}, "Invoke")
+
+    live.lam.invoke = down
+    status, _ = phone.hang_up()
+    assert status == 200 and phone.row()["status"] == "processed"
+    assert "callback_summary" in caplog.text
+
+
+def test_the_sweep_mails_a_callback_of_a_call_without_an_end_webhook(live):
+    _location_email(live, "bistro@example.se")
+    phone = Phone(live)
+    _callback(live, phone)
+    jobs = load("phone-agent-jobs")
+    jobs._clients.update({"voice": live.voice, "lambda": live.lam})
+    jobs.sweep(live.clock.value + timedelta(minutes=10))
+    assert [m["to"] for m in _mails(live)] == ["bistro@example.se"]

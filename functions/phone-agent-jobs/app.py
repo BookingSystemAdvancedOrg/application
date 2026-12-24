@@ -8,7 +8,8 @@ PURPOSE:
     ADR-L decision 5 and "Privacy and GDPR". The sweep ends calls that ran
     past their location's max length (+60 s) and processes ended calls
     older than 2 minutes that no end webhook processed (metering is
-    idempotent, so a call processed twice is metered once). The nightly job
+    idempotent, so a call processed twice is metered once), and e-mails the
+    restaurant the callbacks of the calls it processes. The nightly job
     closes callbacks open for 30 days, removes caller numbers and names from
     call rows and callbacks after 24 months (the contact rule; turns expire
     by TTL) and releases numbers whose 30-day grace after disable is over.
@@ -18,13 +19,15 @@ PURPOSE:
     index is the upgrade when the table grows; see docs/features/phone-agent.md.)
 
 ENV_VARS:
-    ENVIRONMENT, PHONE_AGENT_TABLE_NAME, TENANT_TABLE_NAME, EVENT_BUS_NAME, TELEPHONY_CLIENT, VOICE_CLIENT
+    ENVIRONMENT, PHONE_AGENT_TABLE_NAME, TENANT_TABLE_NAME, EVENT_BUS_NAME, TELEPHONY_CLIENT, VOICE_CLIENT,
+    NOTIFICATION_FUNCTION_NAME, ADMIN_DASHBOARD_URL (the callback e-mail)
 """
 
 import json
 import logging
 from datetime import timedelta
 
+import boto3
 from boto3.dynamodb.conditions import Attr
 
 from shared import telephony, tenant, voice_provider
@@ -63,6 +66,12 @@ def _check_cap(tenant_id, end):
     calls.check_cap(row, pa.get_config(tenant_id), end, warn=None)
 
 
+def _lambda():
+    if "lambda" not in _clients:
+        _clients["lambda"] = boto3.client("lambda")
+    return _clients["lambda"]
+
+
 def sweep(at=None):
     at = at or pa.now()
     rows = _scan(Attr("SK").begins_with("CALL#") & Attr("status").is_in(list(calls.OPEN) + ["ended"]))
@@ -86,7 +95,8 @@ def sweep(at=None):
         elif at - (pa.parse_iso(call.get("endedAt")) or at) < STUCK_ENDED:
             continue
         state = json.loads(call.get("toolState") or "{}")
-        calls.process(call, state=state, at=at, notify_cap=_check_cap)
+        calls.process(call, state=state, at=at, notify_cap=_check_cap,
+                      notify_callback=lambda c: calls.email_callbacks(c, _lambda))
         processed += 1
     return {"ended": ended, "processed": processed}
 

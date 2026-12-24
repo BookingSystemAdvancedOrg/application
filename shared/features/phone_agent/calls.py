@@ -21,9 +21,9 @@ import re
 from datetime import datetime, timedelta
 
 from boto3.dynamodb.types import TypeSerializer
-from botocore.exceptions import ClientError
+from botocore.exceptions import BotoCoreError, ClientError
 
-from shared import dynamo, events
+from shared import dynamo, events, tenant
 from shared.features import phone_agent as pa
 from shared.features.phone_agent import copy
 from shared.features.phone_agent.metrics import metric
@@ -31,6 +31,10 @@ from shared.features.phone_agent.metrics import metric
 logger = logging.getLogger(__name__)
 _ser = TypeSerializer()
 OPEN = ("ringing", "answered", "disclosed", "talking", "transferring")
+# A call's callback rows: a second one only when staff closed the first during the call.
+CALLBACK_SUFFIXES = ("-cb", "-cb2", "-cb3")
+_TOPICS = {"booking": "Bokning", "largeParty": "Stort sällskap", "guarantee": "Kortgaranti", "language": "Språk",
+           "other": "Övrigt"}
 
 
 def publish(detail_type, detail):
@@ -248,7 +252,50 @@ def _typed(item):
     return {k: _ser.serialize(v) for k, v in item.items()}
 
 
-def process(call, *, state=None, at=None, notify_cap=None):
+def _topic_sv(topic):
+    """"largeParty 12 people; other cake" in the restaurant's words (the tags are the tool's)."""
+    parts = []
+    for part in str(topic or "").split("; "):
+        tag, rest = (re.split(r"[\s:,]+", part, maxsplit=1) + [""])[:2]
+        word = _TOPICS.get(tag)
+        parts.append(part if not word else f"{word}: {rest}" if rest else word)
+    return "; ".join(parts)
+
+
+def email_callbacks(call, client):
+    """phone-agent.callback-summary: one e-mail to the restaurant per callback
+    of the call that is still open, read after the call so corrections are in.
+    A failure is only logged: the task is in Bokningar either way."""
+    tenant_id, call_id = call["tenantId"], call["callId"]
+    try:
+        for suffix in CALLBACK_SUFFIXES:
+            row = pa.table().get_item(Key=pa.callback_key(tenant_id, call_id + suffix),
+                                      ConsistentRead=True).get("Item")
+            if not row:
+                return
+            if row.get("status") != "open":
+                continue
+            location = tenant.get_location(tenant_id, call["locationId"]) or {}
+            to = location.get("email") or (tenant.get_tenant(tenant_id) or {}).get("replyToEmail")
+            if not to:
+                logger.error(json.dumps({"notice": "callback_summary", "failed": "no_address", "tenantId": tenant_id,
+                                         "locationId": call["locationId"]}))
+                return
+            base = (os.environ.get("ADMIN_DASHBOARD_URL") or "").rstrip("/")
+            lines = ["Någon vill bli uppringd.", "",
+                     f"Namn: {row.get('name') or '-'}", f"Nummer: {row.get('phone') or '-'}",
+                     f"Ärende: {_topic_sv(row.get('topic'))}", f"Önskad tid: {row.get('preferredTime') or '-'}", "",
+                     f"Öppna Bokningar: {base}/bokningar" if base else "Uppgiften finns under Bokningar i Booqy."]
+            notice = {"version": 1, "kind": "phone-agent.callback-summary", "tenantId": tenant_id,
+                      "locationId": call["locationId"], "channel": "email", "to": to, "subject": "Ring tillbaka",
+                      "text": "\n".join(lines), "replyTo": None}
+            client().invoke(FunctionName=os.environ["NOTIFICATION_FUNCTION_NAME"], InvocationType="Event",
+                            Payload=json.dumps({"notice": notice}).encode("utf-8"))
+    except (BotoCoreError, ClientError, KeyError) as exc:
+        logger.warning(json.dumps({"notice": "callback_summary", "invoke": "failed", "type": type(exc).__name__}))
+
+
+def process(call, *, state=None, at=None, notify_cap=None, notify_callback=None):
     """ended -> processed, once: minutes metered into the period's usage row
     in one transaction with the call's `metered` flag; outcome, summary and
     counterOffer from the tool state; PhoneCall.Ended (and the cap events)."""
@@ -315,6 +362,8 @@ def process(call, *, state=None, at=None, notify_cap=None):
                                 "counterOffer": counter})   # guaranteePending is on the call row, not in the contract
     if notify_cap:
         notify_cap(call["tenantId"], end)
+    if notify_callback:
+        notify_callback(call)
     return done
 
 

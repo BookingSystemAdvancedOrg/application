@@ -200,9 +200,9 @@ class NotificationUnavailable(RuntimeError):
     path fails the hook and Stripe retries (the replay sends it)."""
 
 
-def _notify(tenant_id, location_id, kind, to, subject, text):
+def _notify(tenant_id, location_id, kind, to, subject, text, reply_to="location"):
     notice = {"version": 1, "kind": kind, "tenantId": tenant_id, "locationId": location_id, "channel": "email",
-              "to": to, "subject": subject, "text": text, "replyTo": "location"}
+              "to": to, "subject": subject, "text": text, "replyTo": reply_to}
     try:
         resp = _client("lambda").invoke(FunctionName=os.environ["NOTIFICATION_FUNCTION_NAME"],
                                         InvocationType="Event", Payload=json.dumps({"notice": notice}).encode("utf-8"))
@@ -1087,14 +1087,44 @@ def _existing_stripe_refund(tenant_id, tx, ticket_id, amount):
     return None
 
 
+def _refund_key(base, refused):
+    """Stripe repeats its stored answer for a used key, a refusal too: one key per refused attempt."""
+    return f"{base}-r{refused}" if refused else base
+
+
+def _check_refund(refund):
+    """A refund Stripe created but could not carry out moved no money: a refusal."""
+    if (refund or {}).get("status") in ("failed", "canceled"):
+        raise stripe.StripeError(400, {"message": "refund failed", "code": "refund_failed"})
+
+
+def _new_key_needed(exc):
+    """Stripe said no. (409: the same key is running right now, its answer still counts.)"""
+    return isinstance(exc, stripe.StripeError) and exc.status != 409
+
+
+def _refund_refused(key, refused, refund):
+    """The next try gets a new key: `stripeRefused` is set from the count this
+    attempt used, so two runs at once never move it two steps.
+    `refusedRefundIds`: Stripe's refund.failed for these is no news, the
+    refund is still owed and tried again."""
+    expr, values = "SET stripeRefused = :n", {":n": refused + 1}
+    if (refund or {}).get("id"):
+        expr += " ADD refusedRefundIds :ids"
+        values[":ids"] = {refund["id"]}
+    et.table().update_item(Key=key, UpdateExpression=expr, ConditionExpression="attribute_exists(PK)",
+                           ExpressionAttributeValues=values)
+
+
 def _stripe_refund(tenant_id, tx):
     amount = -int(tx["amountOre"])
     if amount <= 0 or tx.get("stripeRefundId"):
         return
     ticket_id = tx["ticketIds"][0]
     created = et.parse_iso(tx.get("at"))
+    refused = int(tx.get("stripeRefused") or 0)
+    result = None
     try:
-        result = None
         if created and et.now() - created > timedelta(hours=et.REFUND_RETRY_HOURS):
             result = _existing_stripe_refund(tenant_id, tx, ticket_id, amount)
         if result is None:
@@ -1106,9 +1136,12 @@ def _stripe_refund(tenant_id, tx):
                 account=tx["stripeAccountId"],
                 # a resale refund is keyed by its listing (ADR-K 8): the same ticket may be refunded
                 # once by the owner and once by a resale, never twice for the same reason
-                idempotency_key=tx.get("stripeKey") or f"ticket-refund-{ticket_id}")
+                idempotency_key=_refund_key(tx.get("stripeKey") or f"ticket-refund-{ticket_id}", refused))
+        _check_refund(result)
     except (stripe.StripeError, stripe.StripeUnavailable) as exc:
         logger.warning(json.dumps({"event": "ticket.refund", "stripe": "failed", "txId": tx["txId"]}))
+        if _new_key_needed(exc):
+            _refund_refused(et.tx_key(tenant_id, tx["txId"]), refused, result)
         # 402 (e.g. balance_insufficient on the connected account) can succeed later, like an outage
         _refund_attempt_failed(tenant_id, tx,
                                refused=isinstance(exc, stripe.StripeError) and getattr(exc, "status", None) != 402)
@@ -1303,7 +1336,8 @@ def list_orders(event, ctx):
     out = []
     for o in page:
         view = {k: et.plain(o[k]) for k in ("orderId", "occurrenceId", "qty", "amountOre", "refundedOre", "status",
-                                             "buyerName", "buyerEmail", "createdAt", "paidAt") if o.get(k) is not None}
+                                             "buyerName", "buyerEmail", "createdAt", "paidAt", "refundFailed")
+                if o.get(k) is not None}
         view["resale"] = bool(o.get("resale"))
         view["tickets"] = [et.ticket_view(t) for t in et.tickets_of_order(ctx.tenant_id, o)]
         out.append(view)
@@ -1953,15 +1987,24 @@ def _notify_seller(tenant_id, seller, count, ore, ev):
 
 def _refund_late(tenant_id, order, intent, reason="sold_out"):
     """Paid after the hold expired and the seats are gone: the whole payment back."""
+    key, refused, result = et.order_key(tenant_id, order["orderId"]), int(order.get("stripeRefused") or 0), None
     try:
-        stripe.request("POST", "/v1/refunds", {"payment_intent": intent["id"],
-                                               "metadata": {"kind": "ticket", "tenantId": tenant_id,
-                                                            "orderId": order["orderId"]}},
-                       account=order["stripeAccountId"], idempotency_key=f"ticket-late-{order['orderId']}")
+        result = stripe.request("POST", "/v1/refunds", {"payment_intent": intent["id"],
+                                                        "metadata": {"kind": "ticket", "tenantId": tenant_id,
+                                                                     "orderId": order["orderId"]}},
+                                account=order["stripeAccountId"],
+                                idempotency_key=_refund_key(f"ticket-late-{order['orderId']}", refused))
+        _check_refund(result)
     except (stripe.StripeError, stripe.StripeUnavailable) as exc:
+        if _new_key_needed(exc):
+            _refund_refused(key, refused, result)
         raise RuntimeError("late payment refund failed") from exc
-    et.table().update_item(Key=et.order_key(tenant_id, order["orderId"]), UpdateExpression="SET lateRefundAt = :at",
-                           ExpressionAttributeValues={":at": et.iso(et.now())})
+    at = et.now()
+    et.table().update_item(Key=key, UpdateExpression="SET lateRefundAt = :at, #ttl = :ttl",
+                           ExpressionAttributeNames={"#ttl": "ttl"},
+                           ExpressionAttributeValues={
+                               ":at": et.iso(at),
+                               ":ttl": int((at + timedelta(days=et.LATE_REFUND_TTL_DAYS)).timestamp())})
     return f"refunded:{reason}"
 
 
@@ -2269,6 +2312,68 @@ def _paid_missing(tenant_id, order_id, intent, reason):
                             default=str))
 
 
+def _refund_failed(tenant_id, order, refund):
+    """refund.failed: a refund Stripe took and could not carry out (Swish, a
+    closed card). The money is back on the restaurant's Stripe balance and the
+    guest is still owed: flagged on the order and mailed to the restaurant,
+    once per refund id. The tickets stay refunded."""
+    meta, refund_id = refund.get("metadata") or {}, str(refund.get("id") or "")
+    tx = None
+    if meta.get("transferId"):
+        tx = et.get(et.tx_key(tenant_id, f"resale-refund-{meta['transferId']}"))
+    elif meta.get("ticketId"):
+        ticket = et.get(et.ticket_key(tenant_id, meta["ticketId"])) or {}
+        tx = et.get(et.tx_key(tenant_id, ticket["refundTxId"])) if ticket.get("refundTxId") else None
+    if refund_id in ((tx or order).get("refusedRefundIds") or ()):
+        return "ignored:tried_again"
+    done = tx.get("stripeRefundId") if tx else order["status"] not in ("pending", "expired") or order.get("lateRefundAt")
+    if not done:
+        # Stripe was faster than our own write: its next delivery finds which refund counts.
+        raise RuntimeError("the refund is not recorded yet")
+    if tx and done not in (refund_id, "unknown", "external", "none"):
+        return "ignored:replaced"
+    key, amount = et.order_key(tenant_id, order["orderId"]), int(refund.get("amount") or 0)
+    try:
+        et.table().update_item(
+            Key=key, UpdateExpression="SET refundFailed = :f ADD refundFailedIds :ids",
+            ConditionExpression="attribute_exists(PK) AND (attribute_not_exists(refundFailedIds) "
+                                "OR NOT contains(refundFailedIds, :id))",
+            ExpressionAttributeValues={":f": {"refundId": refund_id, "amountOre": amount, "at": et.iso(et.now())},
+                                       ":ids": {refund_id}, ":id": refund_id})
+    except ClientError as exc:
+        if not dynamo.conditional_failed(exc):
+            raise
+        return "already_flagged"
+    logger.error(json.dumps({"event": "ticket.refund_failed", "tenantId": tenant_id, "orderId": order["orderId"],
+                             "refundId": refund_id, "amountOre": amount}))
+    try:
+        _notify_refund_failed(tenant_id, order, amount)
+    except NotificationUnavailable:  # not mailed: Stripe's next delivery does it all again
+        et.table().update_item(Key=key, UpdateExpression="DELETE refundFailedIds :ids",
+                               ExpressionAttributeValues={":ids": {refund_id}})
+        raise
+    return "flagged:refund_failed"
+
+
+def _notify_refund_failed(tenant_id, order, amount):
+    location = tenant.get_location(tenant_id, order["locationId"]) or {}
+    to = location.get("email") or (tenant.get_tenant(tenant_id) or {}).get("replyToEmail")
+    if not to:
+        logger.error(json.dumps({"event": "ticket.refund_failed", "failed": "staff_email", "reason": "no_address",
+                                 "tenantId": tenant_id, "orderId": order["orderId"]}))
+        return
+    ev = et.get(et.event_key(tenant_id, order["eventId"])) or {}
+    title = ev.get("title") or "evenemanget"
+    start = et.from_compact(et.split_occurrence(order["eventId"], order["occurrenceId"]) or "")
+    guest = ", ".join(order[k] for k in ("buyerName", "buyerEmail", "buyerPhone") if order.get(k))
+    _notify(tenant_id, order["locationId"], "events-tickets.refund-failed", to,
+            f"Återbetalningen kom inte fram: biljetter till {title}",
+            f"Återbetalningen på {_kr(amount)} för biljetter till {title}"
+            + (f" ({_when(et.iso(start), location)})" if start else "") + " kom inte fram till gästen.\n"
+            "Pengarna är tillbaka på ert Stripe-saldo. Betala tillbaka till gästen på annat sätt, "
+            "till exempel med Swish eller kontant.\n" + (f"\nGäst: {guest}\n" if guest else ""), reply_to=None)
+
+
 def stripe_event(event):
     tenant_id, kind, account, obj = event.get("tenantId"), event.get("type"), event.get("account"), \
         event.get("object") or {}
@@ -2280,6 +2385,9 @@ def stripe_event(event):
     if not order:
         if kind == "payment_intent.succeeded":
             _paid_missing(tenant_id, order_id, obj, "no_order")
+        elif kind == "refund.failed":
+            logger.error(json.dumps({"event": "ticket.refund_failed", "reason": "no_order", "tenantId": tenant_id,
+                                     "orderId": order_id, "refundId": obj.get("id"), "amountOre": obj.get("amount")}))
         return "ignored:unknown_order"
     # Another restaurant's connected account can never issue or void this restaurant's tickets.
     if not account or account != order.get("stripeAccountId"):
@@ -2289,6 +2397,8 @@ def stripe_event(event):
             _paid_missing(tenant_id, order_id, obj, "mismatch")
             return "ignored:mismatch"
         return _issue(tenant_id, order, obj)
+    if kind == "refund.failed":
+        return _refund_failed(tenant_id, order, obj)
     if kind == "payment_intent.payment_failed":
         return "ignored:payment_failed"  # the hold stays until it expires; the guest may try again
     if kind in ("charge.refunded", "charge.dispute.closed"):

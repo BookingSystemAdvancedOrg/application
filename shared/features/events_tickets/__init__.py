@@ -81,6 +81,7 @@ REFUND_RETRY_HOURS = 24  # Stripe forgets idempotency keys after a day: older re
 SERIES_MAX_DAYS = 366
 CONTACT_MONTHS = 24
 BOOKKEEPING_YEARS = 7
+LATE_REFUND_TTL_DAYS = 60  # a refunded late order stays this long: its refund can still fail (Swish, a closed card)
 JOB_TTL_DAYS = 7
 PAGE = 50
 

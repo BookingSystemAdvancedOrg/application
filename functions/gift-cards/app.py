@@ -61,6 +61,7 @@ logger.setLevel(logging.INFO)
 CHECKOUT_IP_LIMIT = (10, 600)
 BALANCE_IP_LIMIT = (20, 600)
 CODE_SEND_GRACE_SECONDS = 120
+REFUND_RECORD_SECONDS = 600  # by then a refund Stripe took is on its TX, or the answer was lost
 _clients = {}
 
 
@@ -107,6 +108,18 @@ class NotificationUnavailable(RuntimeError):
     still fails the hook and Stripe retries; E10 answers 502 notification_unavailable."""
 
 
+def _notify(tenant_id, location_id, kind, to, subject, text, reply_to="location"):
+    notice = {"version": 1, "kind": kind, "tenantId": tenant_id, "locationId": location_id, "channel": "email",
+              "to": to, "subject": subject, "text": text, "replyTo": reply_to}
+    try:
+        resp = _client("lambda").invoke(FunctionName=os.environ["NOTIFICATION_FUNCTION_NAME"],
+                                        InvocationType="Event", Payload=json.dumps({"notice": notice}).encode("utf-8"))
+    except (BotoCoreError, ClientError) as exc:
+        raise NotificationUnavailable(f"notification invoke failed ({type(exc).__name__})") from exc
+    if (resp or {}).get("StatusCode") != 202:
+        raise NotificationUnavailable(f"notification invoke returned {(resp or {}).get('StatusCode')}")
+
+
 def _send_code(card, code, location, *, kind, to):
     name = (location.get("name") or "restaurangen").strip()
     who = f"Hej {card['recipientName']}!" if card.get("recipientName") else "Hej!"
@@ -115,16 +128,7 @@ def _send_code(card, code, location, *, kind, to):
             + (f"Meddelande: {card['message']}\n\n" if card.get("message") else "")
             + "Ange koden när du beställer på hemsidan. "
               "Spara mejlet: den som har koden kan använda presentkortet.\n")
-    notice = {"version": 1, "kind": kind, "tenantId": card["tenantId"], "locationId": card.get("soldAtLocationId"),
-              "channel": "email", "to": to, "subject": f"Presentkort till {name}", "text": text,
-              "replyTo": "location"}
-    try:
-        resp = _client("lambda").invoke(FunctionName=os.environ["NOTIFICATION_FUNCTION_NAME"],
-                                        InvocationType="Event", Payload=json.dumps({"notice": notice}).encode("utf-8"))
-    except (BotoCoreError, ClientError) as exc:
-        raise NotificationUnavailable(f"notification invoke failed ({type(exc).__name__})") from exc
-    if (resp or {}).get("StatusCode") != 202:
-        raise NotificationUnavailable(f"notification invoke returned {(resp or {}).get('StatusCode')}")
+    _notify(card["tenantId"], card.get("soldAtLocationId"), kind, to, f"Presentkort till {name}", text)
     # Stamped only once notification has the email: a webhook replay resends when it is missing.
     try:
         gc.table().update_item(Key=gc.card_key(card["tenantId"], card["cardId"]),
@@ -460,6 +464,7 @@ def _stripe_refund(tenant_id, card, tx, *, retry=False):
         return
     card_id, tx_id = card["cardId"], tx["txId"]
     amount = gc.refund_amount(card, tx)
+    result = {}
     try:
         if retry:
             found = stripe.request("GET", "/v1/refunds", {"payment_intent": card["paymentIntentId"], "limit": 100},
@@ -489,9 +494,12 @@ def _stripe_refund(tenant_id, card, tx, *, retry=False):
         logger.warning(json.dumps({"event": "giftcard.refund", "stripe": "failed", "cardId": card_id, "txId": tx_id,
                                    "code": getattr(exc, "code", None)}))
         if isinstance(exc, stripe.StripeError) and exc.status != 409:  # 409: the same key is running right now
+            # refusedRefundIds: Stripe's refund.failed for these is no news, the refund is still owed (refundPending)
+            ids = {":ids": {result["id"]}} if result.get("id") else {}
             gc.table().update_item(Key=gc.tx_key(tenant_id, card_id, tx_id),
-                                   UpdateExpression="ADD stripeRefused :one",
-                                   ConditionExpression="attribute_exists(PK)", ExpressionAttributeValues={":one": 1})
+                                   UpdateExpression="ADD stripeRefused :one" + (", refusedRefundIds :ids" if ids else ""),
+                                   ConditionExpression="attribute_exists(PK)",
+                                   ExpressionAttributeValues={":one": 1, **ids})
         raise gc.GiftCardError(502, "stripe_unavailable")
     refund_id = result.get("id")
     if not refund_id:
@@ -628,9 +636,76 @@ def _paid_missing(tenant_id, purchase_id, intent, reason):
                              "amount": intent.get("amount")}, default=str))
 
 
+def _refund_failed(tenant_id, account, refund):
+    """refund.failed: a refund Stripe took and could not carry out (Swish, a
+    closed card). The money is back on the restaurant's Stripe balance and the
+    guest is still owed: flagged on the card and mailed to the restaurant,
+    once per refund id. The card stays void."""
+    meta, refund_id = refund.get("metadata") or {}, str(refund.get("id") or "")
+    # Our own refunds carry cardId and txId, one made in the Stripe Dashboard only the payment's purchaseId.
+    purchase_id = meta.get("purchaseId")
+    card_id = meta.get("cardId") or (gc.card_id_for(purchase_id) if gc.valid_id(purchase_id) else None)
+    card = gc.get_card(tenant_id, card_id) if meta.get("tenantId") == tenant_id else None
+    if not card:
+        return "ignored:unknown_card"
+    if not account or account != card.get("stripeAccountId"):
+        return "ignored:account_mismatch"
+    tx = gc.get_tx(tenant_id, card_id, meta["txId"]) if gc.valid_id(meta.get("txId")) else None
+    if tx:
+        if refund_id in (tx.get("refusedRefundIds") or ()):
+            return "ignored:still_owed"
+        done = tx.get("stripeRefundId")
+        if not done:
+            created = int(refund.get("created") or 0)
+            if gc.now().timestamp() - created > REFUND_RECORD_SECONDS:
+                return "ignored:still_owed"  # its answer was lost: the card shows refundPending, the owner sends it again
+            raise RuntimeError("the refund is not recorded yet")  # Stripe was faster than our own write: again later
+        if done not in (refund_id, "missing"):
+            return "ignored:replaced"
+    key, amount = gc.card_key(tenant_id, card_id), int(refund.get("amount") or 0)
+    try:
+        gc.table().update_item(
+            Key=key, UpdateExpression="SET refundFailed = :f ADD refundFailedIds :ids",
+            ConditionExpression="attribute_exists(PK) AND (attribute_not_exists(refundFailedIds) "
+                                "OR NOT contains(refundFailedIds, :id))",
+            ExpressionAttributeValues={":f": {"refundId": refund_id, "amountOre": amount, "at": gc.iso(gc.now())},
+                                       ":ids": {refund_id}, ":id": refund_id})
+    except ClientError as exc:
+        if not dynamo.conditional_failed(exc):
+            raise
+        return "already_flagged"
+    logger.error(json.dumps({"event": "giftcard.refund_failed", "tenantId": tenant_id, "cardId": card_id,
+                             "refundId": refund_id, "amountOre": amount}))
+    try:
+        _notify_refund_failed(tenant_id, card, amount)
+    except NotificationUnavailable:  # not mailed: Stripe's next delivery does it all again
+        gc.table().update_item(Key=key, UpdateExpression="DELETE refundFailedIds :ids",
+                               ExpressionAttributeValues={":ids": {refund_id}})
+        raise
+    return "flagged:refund_failed"
+
+
+def _notify_refund_failed(tenant_id, card, amount):
+    location = tenant.get_location(tenant_id, card["soldAtLocationId"]) or {}
+    to = location.get("email") or (tenant.get_tenant(tenant_id) or {}).get("replyToEmail")
+    if not to:
+        logger.error(json.dumps({"event": "giftcard.refund_failed", "failed": "staff_email", "reason": "no_address",
+                                 "tenantId": tenant_id, "cardId": card["cardId"]}))
+        return
+    _notify(tenant_id, card["soldAtLocationId"], "gift-cards.refund-failed", to,
+            f"Återbetalningen kom inte fram: presentkort som slutar på {card['last4']}",
+            f"Återbetalningen på {_kr(amount)} för presentkortet som slutar på {card['last4']} "
+            f"(köpt {_date(card.get('purchasedAt'))}) kom inte fram till köparen.\n"
+            "Pengarna är tillbaka på ert Stripe-saldo. Betala tillbaka till köparen på annat sätt, "
+            "till exempel med Swish eller kontant.\n"
+            + (f"\nKöpare: {card['buyerEmail']}\n" if card.get("buyerEmail") else ""), reply_to=None)
+
+
 def stripe_event(event):
     tenant_id, kind, account, obj = event.get("tenantId"), event.get("type"), event.get("account"), \
         event.get("object") or {}
+    if kind == "refund.failed":
+        return _refund_failed(tenant_id, account, obj)
     meta = obj.get("metadata") or {}
     purchase_id = meta.get("purchaseId")
     if not gc.valid_id(purchase_id) or meta.get("tenantId") != tenant_id:

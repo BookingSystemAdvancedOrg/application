@@ -1716,6 +1716,15 @@ components:
               resale:
                 type: boolean
                 description: A resale order (listed tickets bought from other guests, no new seats).
+              refundFailed:
+                type: object
+                description: >-
+                  The latest refund of this order that Stripe could not carry out (refund.failed). The restaurant
+                  pays the guest back another way. Absent when none.
+                properties:
+                  refundId: *id001
+                  amountOre: *id005
+                  at: *id001
               tickets:
                 type: array
                 items: *id013

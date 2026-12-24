@@ -935,6 +935,73 @@ def test_a_payment_without_its_purchase_is_alarmed(env, caplog):
     assert all(ln["paymentIntent"].startswith("pi_") for ln in lines)
 
 
+def refund_failed(e, refund_id, account=ACCT_A, created=NOW, **meta):
+    return e.api.handler({"hook": "stripe.event", "hookVersion": 1, "tenantId": TENANT_A, "type": "refund.failed",
+                          "account": account, "object": {
+                              "id": refund_id, "amount": 50000, "status": "failed",
+                              "created": int(created.timestamp()),
+                              "metadata": {"kind": "giftcard", "tenantId": TENANT_A, **meta}}})
+
+
+def failure_mails(e):
+    return [c["notice"] for c in e.mail.calls if c["notice"]["kind"] == "gift-cards.refund-failed"]
+
+
+def location_mail():
+    env_table = boto3.resource("dynamodb", region_name=REGION).Table("test-location")
+    env_table.put_item(Item=location_row(TENANT_A, LOC_A, timezone="Europe/Stockholm", email="kassan@resta.example"))
+    shared_tenant.reset_caches()
+
+
+def test_a_refund_that_came_back_is_flagged_and_mailed_once(env, caplog):
+    location_mail()
+    _, card_id = issue(env)
+    assert refund_card(env, card_id)[0] == 200 and "refundFailed" not in detail(env, card_id)
+    refund_id = gc.get_tx(TENANT_A, card_id, R1)["stripeRefundId"]
+    meta = {"cardId": card_id, "txId": R1}
+    assert refund_failed(env, refund_id, account=ACCT_B, **meta)["result"] == "ignored:account_mismatch"
+    assert refund_failed(env, refund_id, **meta)["result"] == "flagged:refund_failed"
+    assert refund_failed(env, refund_id, **meta)["result"] == "already_flagged"
+    (mail,) = failure_mails(env)
+    assert mail["to"] == "kassan@resta.example" and "500 kr" in mail["text"] and "Swish" in mail["text"]
+    card = detail(env, card_id)
+    assert card["refundFailed"] == {"refundId": refund_id, "amountOre": 50000, "at": gc.iso(NOW)}
+    assert card["status"] == "void" and card["balanceOre"] == 0  # never credited again
+    assert any(r.levelname == "ERROR" and "giftcard.refund_failed" in r.getMessage() for r in caplog.records)
+
+
+def test_a_dashboard_refund_that_came_back_is_found_by_the_purchase(env):
+    location_mail()
+    _, card_id = issue(env)
+    refunded(env, 50000)
+    assert refund_failed(env, "re_dash", purchaseId=P1)["result"] == "flagged:refund_failed"
+    assert len(failure_mails(env)) == 1 and detail(env, card_id)["refundFailed"]["refundId"] == "re_dash"
+    assert refund_failed(env, "re_x", purchaseId=P2)["result"] == "ignored:unknown_card"
+
+
+def test_a_refund_stripe_answers_as_failed_stays_owed_and_is_not_mailed(env, monkeypatch):
+    location_mail()
+    _, card_id = issue(env)
+    monkeypatch.setattr(stripe, "request", lambda *a, **kw: {**env.stripe(*a, **kw), "id": "re_no", "status": "failed"})
+    assert refund_card(env, card_id)[0] == 502
+    assert refund_failed(env, "re_no", cardId=card_id, txId=R1)["result"] == "ignored:still_owed"
+    monkeypatch.setattr(stripe, "request", env.stripe)
+    assert detail(env, card_id)["refundPending"] is True and failure_mails(env) == []
+    assert refund_card(env, card_id, R2)[0] == 200
+    assert [key for _, key in money(env)] == [f"giftcard-refund-{R1}", f"giftcard-refund-{R1}-r1"]
+    assert refund_failed(env, "re_older", cardId=card_id, txId=R1)["result"] == "ignored:replaced"
+
+
+def test_a_refund_that_fails_before_we_recorded_it_is_delivered_again(env):
+    _, card_id = issue(env)
+    env.stripe.fail = True
+    refund_card(env, card_id)
+    with pytest.raises(RuntimeError):
+        refund_failed(env, "re_fast", cardId=card_id, txId=R1)
+    env.clock.value = NOW + timedelta(hours=1)  # the answer was lost: the owner still sees refundPending
+    assert refund_failed(env, "re_fast", cardId=card_id, txId=R1)["result"] == "ignored:still_owed"
+
+
 # --- the same purchaseId with other content ---------------------------------------------------------
 
 @pytest.mark.parametrize("change", [{"buyerEmail": "annan@example.se"}, {"recipientName": "Sanna"},

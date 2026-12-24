@@ -12,8 +12,10 @@ Errors:
     StripeError        -- Stripe answered 4xx: a real decision (card declined,
                           authentication required, invalid request). Carries
                           type / code / decline_code / param.
-    StripeUnavailable  -- network error, timeout, 429 or 5xx: nothing is known
-                          about the outcome; retry with the SAME idempotency key.
+    StripeUnavailable  -- network error, timeout, 429, 5xx or 409
+                          idempotency_key_in_use (the same call is still
+                          running): nothing is known about the outcome; retry
+                          with the SAME idempotency key.
 """
 
 import hashlib
@@ -140,9 +142,10 @@ def request(method, path, params=None, *, account=None, idempotency_key=None, ti
             body = json.loads(exc.read() or b"{}")
         except ValueError:
             body = {}
-        if exc.code == 429 or exc.code >= 500:
+        error = StripeError(exc.code, body.get("error") if isinstance(body, dict) else None)
+        if exc.code == 429 or exc.code >= 500 or (exc.code == 409 and error.code == "idempotency_key_in_use"):
             raise StripeUnavailable(f"stripe {exc.code}") from None
-        raise StripeError(exc.code, body.get("error")) from None
+        raise error from None
     except (urllib.error.URLError, TimeoutError, OSError, ValueError) as exc:
         raise StripeUnavailable(str(exc)) from None
 

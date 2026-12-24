@@ -1,0 +1,147 @@
+"""A booking fee is taken at most once and its record ends at what Stripe did:
+two staff charging at once, a late "failed" answer after the money was taken,
+and the webhook that repairs a fee recorded as failed."""
+
+import io
+import json
+import urllib.error
+from datetime import timedelta
+
+import pytest
+
+from shared import guarantee, stripe_client
+from shared import reservations as r
+from test_guarantee import (ACCOUNT, LOC_A, START, body_of, confirmed_booking, g, hook, staff_payment,  # noqa: F401
+                            staff_status, stored, stripe_event)
+from test_reservations import env  # noqa: F401 (fixture used by g)
+
+IN_USE = {"type": "idempotency_error", "code": "idempotency_key_in_use"}
+
+
+def no_show(g):
+    """A booking marked no-show without a charge yet: (rid, the item)."""
+    rid, _ = confirmed_booking(g)
+    g["clock"].value = START + timedelta(minutes=30)
+    assert staff_status(g, rid, "no_show", chargeFee=False)["statusCode"] == 200
+    return rid, r.load(LOC_A, rid)
+
+
+def charge(g, item):
+    return guarantee.run_charge(item, guarantee.KIND_NO_SHOW, g["clock"].value, "staff", amount=60000)
+
+
+def failing(g, monkeypatch, error):
+    fake = g["stripe"]
+
+    def request(method, path, *args, **kwargs):
+        if path == "/v1/payment_intents":
+            raise error
+        return fake(method, path, *args, **kwargs)
+    monkeypatch.setattr(stripe_client, "request", request)
+
+
+def http_error(monkeypatch, code, error):
+    monkeypatch.setattr(stripe_client, "_api_key", lambda: "sk_test_x")
+
+    def opener(req, timeout):
+        raise urllib.error.HTTPError(req.full_url, code, "x", {}, io.BytesIO(json.dumps({"error": error}).encode()))
+    monkeypatch.setattr(stripe_client.urllib.request, "urlopen", opener)
+
+
+def test_a_key_in_use_is_an_unknown_outcome_other_conflicts_are_answers(monkeypatch):
+    http_error(monkeypatch, 409, IN_USE)
+    with pytest.raises(stripe_client.StripeUnavailable):
+        stripe_client.request("POST", "/v1/payment_intents", {"amount": 1}, idempotency_key="k")
+    http_error(monkeypatch, 409, {"type": "invalid_request_error", "code": "resource_already_exists"})
+    with pytest.raises(stripe_client.StripeError):
+        stripe_client.request("POST", "/v1/payment_intents", {"amount": 1}, idempotency_key="k")
+
+
+@pytest.mark.parametrize("error", [
+    stripe_client.StripeUnavailable("stripe 409"),
+    # The same key sent with other parameters (a charge started by an older release): it exists at Stripe.
+    stripe_client.StripeError(400, {"type": "idempotency_error"}),
+])
+def test_an_unknown_outcome_leaves_the_fee_pending(g, monkeypatch, error):
+    rid, item = no_show(g)
+    failing(g, monkeypatch, error)
+    assert charge(g, item)["payment"]["status"] == "pending"
+    assert stored(g, rid)["payment"]["status"] == "pending" and stored(g, rid)["status"] == "no_show"
+    monkeypatch.setattr(stripe_client, "request", g["stripe"])
+    assert body_of(staff_payment(g, rid, action="charge"))["status"] == "no_show_charged"
+    assert g["stripe"].keys("/v1/payment_intents") == [f"no_show-{rid}-1"]
+
+
+@pytest.mark.parametrize("late", ["decline", "processing", "succeeded"])
+def test_a_late_answer_never_overwrites_a_taken_fee(g, monkeypatch, late):
+    rid, item = no_show(g)
+    started = guarantee.begin_charge_update(item, guarantee.KIND_NO_SHOW, g["clock"].value, "staff", 60000)
+    guarantee.record_outcome(started, guarantee.KIND_NO_SHOW, "succeeded", "pi_taken", None, g["clock"].value, "stripe")
+    before = stored(g, rid)
+    monkeypatch.setattr(guarantee, "begin_charge_update", lambda *a: started)
+    g["stripe"].charge = late
+    done = charge(g, item)
+    assert done["status"] == "no_show_charged" and done["payment"]["paymentIntentId"] == "pi_taken"
+    assert stored(g, rid) == before  # nor a second receipt to the guest
+
+
+def test_two_parallel_charges_make_one_stripe_charge(g, monkeypatch):
+    rid, item = no_show(g)
+    fake, second = g["stripe"], []
+
+    def request(method, path, *args, **kwargs):
+        if path == "/v1/payment_intents" and not second:
+            second.append(None)
+            second[0] = charge(g, item)  # the other member of staff, while the first call is at Stripe
+            return {"id": second[0]["payment"]["paymentIntentId"], "status": "succeeded"}  # same key, same answer
+        return fake(method, path, *args, **kwargs)
+    monkeypatch.setattr(stripe_client, "request", request)
+    first = charge(g, item)
+    assert first["status"] == second[0]["status"] == "no_show_charged"
+    assert first["payment"]["paymentIntentId"] == second[0]["payment"]["paymentIntentId"]
+    assert fake.keys("/v1/payment_intents") == [f"no_show-{rid}-1"]
+    assert [h["action"] for h in stored(g, rid)["history"]].count("fee") == 1
+
+
+def test_a_charge_started_from_an_old_screen_answers_the_charged_booking(g):
+    rid, item = no_show(g)
+    charge(g, item)
+    assert charge(g, item)["status"] == "no_show_charged"
+    assert len(g["stripe"].keys("/v1/payment_intents")) == 1
+
+
+def _succeeded(g, rid, **metadata):
+    return stripe_event("payment_intent.succeeded", {"id": "pi_taken", "metadata": {
+        "reservationId": rid, "locationId": LOC_A, "feeKind": "no_show", "attempt": "1", **metadata}})
+
+
+def test_the_webhook_repairs_a_fee_recorded_as_failed(g, hook):
+    rid, item = no_show(g)
+    g["stripe"].charge = "decline"
+    assert charge(g, item)["status"] == "no_show_charge_failed"
+    (call,) = [c for c in g["stripe"].calls if c["path"] == "/v1/payment_intents"]
+    assert call["params"]["metadata"]["attempt"] == "1"
+
+    assert body_of(hook(_succeeded(g, rid, attempt="2")))["result"] == "other_attempt"
+    assert body_of(hook(_succeeded(g, rid, feeKind="late_cancel")))["result"] == "ignored"
+    assert body_of(hook(_succeeded(g, rid, attempt=None)))["result"] == "already_settled"
+    assert stored(g, rid)["status"] == "no_show_charge_failed"
+
+    assert body_of(hook(_succeeded(g, rid)))["result"] == "recorded"
+    done = stored(g, rid)
+    assert done["status"] == "no_show_charged" and done["notice"]["type"] == "fee_charged"
+    assert done["payment"]["status"] == "succeeded" and done["payment"]["paymentIntentId"] == "pi_taken"
+    assert "error" not in done["payment"]
+    assert body_of(hook(_succeeded(g, rid)))["result"] == "already_settled"
+
+
+def test_a_late_event_of_an_older_attempt_does_not_settle_the_new_one(g, hook):
+    rid, item = no_show(g)
+    g["stripe"].charge = "decline"
+    charge(g, item)
+    g["stripe"].charge = "unavailable"
+    assert charge(g, r.load(LOC_A, rid))["payment"]["attempt"] == 2
+    failed = {"id": "pi_declined", "metadata": {"reservationId": rid, "locationId": LOC_A, "feeKind": "no_show",
+                                                "attempt": "1"}}
+    assert body_of(hook(stripe_event("payment_intent.payment_failed", failed)))["result"] == "other_attempt"
+    assert stored(g, rid)["payment"]["status"] == "pending"

@@ -23,7 +23,9 @@ PURPOSE:
                                      (shared/card_link.py)
       payment_intent.succeeded       a fee whose result was unknown
       payment_intent.payment_failed  (Stripe unreachable / processing) ->
-                                     *_charged / *_charge_failed
+                                     *_charged / *_charge_failed; succeeded
+                                     also repairs a fee recorded as failed
+                                     when metadata.attempt is its attempt
       charge.refunded                payment.refundedAmount brought up to
                                      Stripe's amount_refunded: completes an
                                      owner refund whose answer was lost (with
@@ -157,9 +159,14 @@ def _payment_settled(obj, account, now, succeeded):
     kind = (obj.get("metadata") or {}).get("feeKind")
     if not item or kind not in (guarantee.KIND_NO_SHOW, guarantee.KIND_LATE_CANCEL) or payment.get("kind") != kind:
         return "ignored"
-    if payment.get("status") not in (guarantee.PAY_PENDING, guarantee.PAY_PROCESSING):
+    attempt = (obj.get("metadata") or {}).get("attempt")  # none on a charge from before it was sent
+    if payment.get("status") == guarantee.PAY_FAILED and succeeded and attempt:
+        if attempt != str(payment.get("attempt")):
+            return "other_attempt"
+    elif payment.get("status") not in (guarantee.PAY_PENDING, guarantee.PAY_PROCESSING):
         return "already_settled"
-    if payment.get("paymentIntentId") not in (None, obj.get("id")):
+    elif payment.get("paymentIntentId") not in (None, obj.get("id")) or \
+            attempt not in (None, str(payment.get("attempt"))):
         return "other_attempt"
     if succeeded:
         status, error = guarantee.PAY_SUCCEEDED, None

@@ -448,7 +448,7 @@ def test_staff_list_has_the_reply_deadline_of_the_detail(env):
     event = {"routeKey": "GET /locations/{locationId}/catering/requests", "pathParameters": {"locationId": LOC_A}}
     listed = lambda: body_of(env.m["requests"].handler(with_tenant_claims(dict(event)), None))["requests"][0]
     assert listed()["expiresAt"] == body_of(staff(env, "GET", request_id=rid))["expiresAt"] == "2026-10-04T10:00:00Z"
-    c.requests_table().update_item(
+    env.res.Table(c.requests_table()).update_item(
         Key={"PK": f"LOCATION#{LOC_A}", "SK": f"REQUEST#{rid}"}, UpdateExpression="REMOVE expiresAt")
     assert "expiresAt" not in listed()
 

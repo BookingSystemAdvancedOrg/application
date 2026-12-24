@@ -108,7 +108,9 @@ confirmation of a booking made with a card link by SMS (`guaranteeLink` on
 the item: the link SMS promised it; Nordic numbers only). `notifications.reminderHours`
 (default 24, 0 = off) sets the reminder; bookings made or moved to a new time
 (`timeChangedAt`) inside that window get none (the guest was just told), and
-nothing within 1 h of the start. A reminder is claimed with one conditional update (`reminderSentAt`),
+nothing within 1 h of the start. Reminders go out 09:00-21:00 local time: one
+due in the night waits until 09:00, or goes before 21:00 the evening before
+when the booking starts before 10:00. A reminder is claimed with one conditional update (`reminderSentAt`),
 so overlapping runs never send twice; a move clears it. Restaurant emails go
 to the location's email unless `notifications.staffEmails` is false.
 

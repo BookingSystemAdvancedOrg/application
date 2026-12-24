@@ -3773,21 +3773,23 @@ paths:
     get:
       tags:
         - Account
-      summary: Booqy's unpaid invoices to the restaurant
+      summary: Booqy's invoices to the restaurant
       operationId: getTenantBilling
       description: |
         Owner only. The restaurant as Booqy's customer (the platform Stripe
         account, never the restaurant's own connected account): the billing
         summary and the unpaid invoices (open, or uncollectible after
         Stripe's last card attempt), oldest due first, each with its
-        Stripe payment page. 503 when Stripe cannot be reached.
+        Stripe payment page; `paid` is the latest 12 paid ones, newest
+        first, with their Stripe receipt page. 503 when Stripe cannot be
+        reached.
       security:
         - bearerAuth: []
       x-required-groups:
         - owner_user
       responses:
         '200':
-          description: The summary and the unpaid invoices.
+          description: The summary, the unpaid and the latest paid invoices.
           headers:
             Cache-Control:
               $ref: '#/components/headers/CacheControlNoStore'
@@ -3796,10 +3798,22 @@ paths:
               schema:
                 type: object
                 additionalProperties: false
-                required: [billing, invoices]
+                required: [billing, invoices, paid]
                 properties:
                   billing:
                     $ref: '#/components/schemas/TenantBillingSummary'
+                  paid:
+                    type: array
+                    maxItems: 12
+                    items:
+                      type: object
+                      additionalProperties: false
+                      properties:
+                        number: {type: string, nullable: true}
+                        amountSek: {type: number, description: The invoice total incl. VAT.}
+                        date: {type: string, format: date, nullable: true, description: The day it was paid.}
+                        url: {type: string, nullable: true}
+                        description: {type: string, nullable: true}
                   invoices:
                     type: array
                     items:
@@ -10940,6 +10954,9 @@ components:
       type: object
       additionalProperties: false
       properties:
+        priceSek:
+          type: integer
+          description: Monthly price in SEK ex VAT, the customer's own or the plan's. Absent on Free or when unknown.
         customer:
           type: boolean
           description: Booqy has created the billing customer (the agreement has started).

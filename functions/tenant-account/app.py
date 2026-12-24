@@ -69,6 +69,7 @@ Full details: infrastructure docs/handoff/BACKEND.md section 6.2
 import base64
 import binascii
 import json
+import logging
 import math
 import os
 import re
@@ -89,6 +90,7 @@ from shared import super_access, super_context
 
 ENVIRONMENT = os.environ["ENVIRONMENT"]
 TENANT_TABLE_NAME = os.environ["TENANT_TABLE_NAME"]
+_logger = logging.getLogger(__name__)
 
 _STRIPE_API = "https://api.stripe.com"
 _ROUTES = {
@@ -271,11 +273,32 @@ def _public_tenant(ctx, row):
     return _as_support(ctx, shown) if ctx.super else shown
 
 
+_PAID_SHOWN = 12
+
+
 def _days_until_due(name, default):
     try:
         return int(os.environ.get(name) or default)
     except ValueError:
         return default
+
+
+def _price_sek(row):
+    """The customer's own monthly price, else the plan's (PLAN#<planId>, the
+    console's catalogue). None on Free or when there is no price to tell."""
+    plan_id = row.get("planId")
+    if not plan_id or plan_id == "free":
+        return None
+    billing = row.get("billing") if isinstance(row.get("billing"), dict) else {}
+    price = billing.get("priceSek")
+    if price is None:
+        try:
+            plan = table(TENANT_TABLE_NAME).get_item(Key={"PK": f"PLAN#{plan_id}", "SK": "PLAN"}).get("Item") or {}
+        except (BotoCoreError, ClientError):
+            _logger.warning("plan price not read", exc_info=True)
+            return None
+        price = plan.get("priceSek")
+    return None if price is None else int(price)
 
 
 def _billing_summary(row, invoices=None):
@@ -284,13 +307,16 @@ def _billing_summary(row, invoices=None):
     from the config: BILLING_DAYS_UNTIL_DUE_NO_CARD without a card,
     BILLING_DAYS_UNTIL_DUE when Booqy agreed to invoice). Past due: a failed
     card payment, or (with `invoices`, GET /tenant/billing) an open invoice
-    past its due date. Never the card number."""
+    past its due date. Never the card number. priceSek: the monthly price
+    ex VAT, absent on Free."""
     billing = row.get("billing") if isinstance(row.get("billing"), dict) else {}
     pref = billing.get("collectionPreference")
     if pref not in ("card", "invoice"):
         pref = "invoice" if billing.get("collectionMethod") == "send_invoice" and billing.get("collectionMethodChosen") else "card"
     has_card = bool(billing.get("defaultPaymentMethod"))
+    price = _price_sek(row)
     return {
+        **({"priceSek": price} if price is not None else {}),
         "customer": bool(billing.get("customerId")),
         "hasCard": has_card,
         "cardBrand": billing.get("cardBrand") if has_card else None,
@@ -614,14 +640,14 @@ def _stripe_v1(method, path, params=None, idempotency_key=None):
 def _open_invoices(ctx, row):
     customer = _billing_customer(row)
     if not customer:
-        return http.respond(HTTPStatus.OK.value, {"billing": _billing_summary(row), "invoices": []})
+        return http.respond(HTTPStatus.OK.value, {"billing": _billing_summary(row), "invoices": [], "paid": []})
     # An uncollectible invoice (Stripe gave up on the card) is still owed.
     unpaid = [inv for status in ("open", "uncollectible") for inv in _stripe_v1(
         "GET", "/v1/invoices", {"customer": customer, "status": status, "limit": 20}).get("data") or []]
     now = datetime.now(timezone.utc).timestamp()
     invoices = []
     for inv in unpaid:
-        if not isinstance(inv, dict) or (inv.get("metadata") or {}).get("tenantId") not in (None, ctx.tenant_id):
+        if not _own_invoice(ctx, inv):
             continue
         due = inv.get("due_date")
         if not isinstance(due, int) and inv.get("collection_method") == "charge_automatically":
@@ -637,7 +663,31 @@ def _open_invoices(ctx, row):
             "description": inv.get("description"),
         })
     invoices.sort(key=lambda i: i["dueDate"] or "")
-    return http.respond(HTTPStatus.OK.value, {"billing": _billing_summary(row, invoices), "invoices": invoices})
+    return http.respond(HTTPStatus.OK.value, {"billing": _billing_summary(row, invoices), "invoices": invoices,
+                                              "paid": _paid_invoices(ctx, customer)})
+
+
+def _own_invoice(ctx, inv):
+    return isinstance(inv, dict) and (inv.get("metadata") or {}).get("tenantId") in (None, ctx.tenant_id)
+
+
+def _paid_invoices(ctx, customer):
+    """The latest paid invoices (receipts), newest first."""
+    data = _stripe_v1("GET", "/v1/invoices",
+                      {"customer": customer, "status": "paid", "limit": _PAID_SHOWN}).get("data") or []
+    out = []
+    for inv in data:
+        if not _own_invoice(ctx, inv):
+            continue
+        paid = (inv.get("status_transitions") or {}).get("paid_at") or inv.get("created")
+        out.append({
+            "number": inv.get("number"),
+            "amountSek": round((inv.get("total") or 0) / 100, 2),
+            "date": datetime.fromtimestamp(paid, timezone.utc).date().isoformat() if isinstance(paid, int) else None,
+            "url": inv.get("hosted_invoice_url"),
+            "description": inv.get("description"),
+        })
+    return out
 
 
 def _card_session(ctx, row):

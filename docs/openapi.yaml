@@ -701,6 +701,45 @@ paths:
         '503':
           $ref: '#/components/responses/UserServiceUnavailable'
 
+  /users/{cognitoSub}/resend-invite:
+    parameters:
+      - $ref: '#/components/parameters/CognitoSub'
+    post:
+      tags:
+        - Users
+      summary: Send the invitation email again
+      operationId: resendUserInvite
+      description: |
+        Sends a new temporary password to a user who has never logged in
+        (Cognito `MessageAction: RESEND`). Same tenant, role and location
+        rules as the other user routes: owners may resend to staff, staff
+        granted Personal only to staff of their own location, and another
+        tenant's user is 404. At most one resend per user every five minutes.
+      security:
+        - bearerAuth: []
+      x-required-groups:
+        - owner_user
+      responses:
+        '204':
+          description: Sent.
+          headers:
+            Cache-Control:
+              $ref: '#/components/headers/CacheControlNoStore'
+        '400':
+          $ref: '#/components/responses/NoStoreBadRequest'
+        '401':
+          $ref: '#/components/responses/GatewayUnauthorized'
+        '403':
+          $ref: '#/components/responses/NoStoreForbidden'
+        '404':
+          $ref: '#/components/responses/UserNotFound'
+        '409':
+          $ref: '#/components/responses/NoStoreConflict'
+        '429':
+          $ref: '#/components/responses/NoStoreTooManyRequests'
+        '503':
+          $ref: '#/components/responses/UserServiceUnavailable'
+
   /users/{cognitoSub}/deactivate:
     parameters:
       - $ref: '#/components/parameters/CognitoSub'
@@ -12320,6 +12359,12 @@ components:
             One-hour presigned link to the user's optional profile picture
             (256x256 WebP), or null (show initials). Only on GET /list-users
             and GET /users/{cognitoSub}.
+        invited:
+          type: boolean
+          description: >-
+            true while the invited person has not logged in yet. Only on GET
+            /list-users; absent after the first login or when it cannot be
+            looked up.
 
     UserList:
       type: object

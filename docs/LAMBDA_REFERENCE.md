@@ -839,7 +839,7 @@ A missing state item, a state item with no pending transition, or a different au
 ## Auth & Users
 
 ### 16. `manage-auth`
-**Trigger:** API Gateway - `ANY /auth/{proxy+}` - Auth: `NONE`
+**Trigger:** API Gateway - `ANY /auth/{proxy+}`, `POST /auth/login` and `POST /auth/refresh` (the explicit routes carry no `proxy`; the route key says which) - Auth: `NONE`
 **Purpose:** Handles the staff login flow itself (sign-in, MFA/challenge responses, token refresh - whatever sub-paths the front-end needs) and "forgot password". Necessarily `NONE`-auth: you can't require a valid JWT to obtain one. Only staff/owner accounts exist in Cognito - customers never authenticate.
 
 **Forgot password:** `POST /auth/forgot-password {username}` runs Cognito `ForgotPassword` and always answers `202 {"status": "sent"}` - also for an address without an account, an account still on its invitation's temporary password, a disabled account or one without a verified email - so the form can't reveal which addresses have accounts (the reason is logged, never the address). Cognito emails a 6-digit code; when the user pool sends through SES its custom message trigger (infrastructure `compute/lambda/cognito-custom-message`) turns it into a link to the admin app's `/aterstall-losenord#code=…&email=…`. `POST /auth/reset-password {username, code, newPassword}` runs `ConfirmForgotPassword`: `200 {"status": "reset"}`, or `400` `invalid code` / `code expired` / `password does not meet requirements`, `403 account_disabled`, `429 too many attempts`. A broken reset email (trigger or SES error) is a `502`, never hidden. Per IP address: 5 reset emails and 10 new-password attempts per 15 minutes (`shared/request_guard.py`, `429` with `Retry-After`), on top of Cognito's per-account limits.
@@ -1211,7 +1211,7 @@ code. Staff: their own location only, no amounts; `PROFILE.insights.staffAccess`
 | 13 | `list-layout-version` | API GW `GET /locations/{locationId}/layout/versions`; `DELETE /locations/{locationId}/layout/versions/{versionId}`; `GET /locations/{locationId}/layout/active` | JWT on versions/archive; NONE on active |
 | 14 | `activate-layout-version` | API GW `POST /locations/{locationId}/layout/versions/{versionId}/activate`; `PUT`/`DELETE /locations/{locationId}/layout/pending-activation` | JWT |
 | 15 | `expire-layout-version` | EventBridge Scheduler (one-time, per-version cutover) | n/a |
-| 16 | `manage-auth` | API GW `ANY /auth/{proxy+}` | NONE |
+| 16 | `manage-auth` | API GW `ANY /auth/{proxy+}`; `POST /auth/login`; `POST /auth/refresh` | NONE |
 | 17 | `manage-user` | API GW `GET /list-users`; `ANY /users/{proxy+}` | JWT |
 | 18 | `stripe-webhook` | API GW `POST /webhooks/stripe/reservation` | Stripe signature, not JWT |
 | 19 | `no-show-check` | EventBridge Scheduler (one-time, per-reservation) | n/a |

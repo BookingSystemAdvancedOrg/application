@@ -74,6 +74,29 @@ def test_unknown_route_returns_404(app):
     assert json.loads(response["body"]) == err("not found")
 
 
+def explicit_route_event(name, **kwargs):
+    """`POST /auth/login` as its own API route: no proxy path parameter."""
+    event = make_event(**kwargs)
+    del event["pathParameters"]
+    event["routeKey"] = f"POST /auth/{name}"
+    return event
+
+
+@pytest.mark.parametrize(("name", "error"), [("login", "username is required"),
+                                             ("refresh", "refreshToken is required")])
+def test_explicit_routes_answer_like_the_proxy_route(app, name, error):
+    explicit = app.handler(explicit_route_event(name), None)
+
+    assert explicit["statusCode"] == 400
+    assert json.loads(explicit["body"])["error"] == error
+    assert explicit == app.handler(make_event(proxy=name), None)
+
+
+@pytest.mark.parametrize("name", ["unknown", "logout", "{proxy+}"])
+def test_other_routes_without_a_proxy_path_stay_unknown(app, name):
+    assert app.handler(explicit_route_event(name), None)["statusCode"] == 404
+
+
 def test_non_post_method_returns_405(app):
     response = app.handler(make_event(method="GET"), None)
 

@@ -129,6 +129,7 @@ Reservation table:
 | `LOCATION#<l>` / `RESERVATION#<date>#<id>` | the booking: times (`bookedFor`/`endsAt` UTC, local `date`/`startTime`/`endTime`, `timezone`), `tableIds`, `tableLabels` (Table names), `seats`, `partySize`, `layoutVersion`, guest fields, `source` (online/phone/walk_in/staff), `status`, `linkVersion` (`manageTokenHash` on older bookings), `notice`, `reminderSentAt`, `termsAcceptedAt`, `history[]`, `version`, `tenantId`, `ttl`; a phone booking with a card link also `guaranteeLink` {url, page, by, sends, textedAt} (Phone bookings) |
 | `LOCATION#<l>` / `RID#<id>` | pointer: id -> `date` (read a booking by id; moves update it) |
 | (booking) | also `cardNeeded`, `cardLink` {code, url, sessionId, expiresAt, partySize, sends, textedAt, smsFailed?, smsUnconfirmed?, doneAt?, earlier?}, `cardLinkSends`, `changeHold` {holdId, expiresAt} |
+| `LOCATION#<l>` / `REQUEST#<requestId>` | a staff post seen once: `reservationId`, `bodyHash`, `ttl` 24 h (the same post again answers with that booking; another body `409 request_reused`) |
 | `LOCATION#<l>` / `RESERVATION#<date>#<hold>` | a change hold (`held`, `changeOf`, `baseVersion`, `claimedTableIds`, `cardRequired`, `appliedAt` once applied) |
 
 Slot Occupancy table:

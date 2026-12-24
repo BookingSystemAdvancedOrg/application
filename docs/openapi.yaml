@@ -10263,6 +10263,13 @@ components:
             only where the function is configured with PHONE_AGENT_TABLE_NAME (and read access to that
             table); without it the card the policy asks for is asked.
             `waived`: book without the card the policy asks for (staff decision, history guarantee_waived).
+        requestId:
+          type: string
+          pattern: '^[0-9a-f]{32}$'
+          description: >-
+            Optional, one per booking form. The same post again within 24 hours answers 201 with the booking
+            the first one made (no second message or card link); the same id with another body is 409
+            `request_reused`. After 502 `sms_failed` the id is free again.
 
     PartyChange:
       type: object

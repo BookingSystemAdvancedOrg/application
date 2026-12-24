@@ -196,9 +196,11 @@ AWS RESOURCE ACCESS:
 Full details: docs/RESERVATIONS.md
 """
 
+import hashlib
 import json
 import logging
 import os
+import re
 from datetime import timedelta
 
 import boto3
@@ -206,7 +208,7 @@ from botocore.config import Config
 from botocore.exceptions import BotoCoreError, ClientError, ConnectionClosedError, ReadTimeoutError
 from zoneinfo import ZoneInfo
 
-from shared import availability, booking_rules, consent, guarantee, http, manage_link, marketing
+from shared import availability, booking_rules, consent, dynamo, guarantee, http, manage_link, marketing
 from shared import bot_check, guest_change, messages, payment_domains, request_guard, short_link, site, sms
 from shared import table_names, tenant
 from shared import reservations as r
@@ -235,8 +237,12 @@ _ONLINE_FIELDS = {
 }
 _MANUAL_FIELDS = (_ONLINE_FIELDS - {"acceptTerms", "marketingOptIn", "turnstileToken", "holdId",
                                     "attribution", "marketingConsent"}) | {
-    "source", "notifyGuest", "guarantee",
+    "source", "notifyGuest", "guarantee", "requestId",
 }
+# A staff booking's requestId: the same post again (a lost answer, a double
+# click) gets the booking the first one made, for this long.
+_REQUEST_ID = re.compile(r"[0-9a-f]{32}")
+REQUEST_TTL = timedelta(hours=24)
 # Where a phone guest lands after the Stripe page when the site's address is unknown.
 FALLBACK_RETURN_URL = "https://booqy.se"
 # Online booking attempts: (max attempts, window seconds) per client.
@@ -348,8 +354,19 @@ def _create(event, *, staff, lambda_context=None):
         "party_size": party_size, "guest": guest, "source": source, "notify": notify,
     }
     if staff:
-        return _book(ctx, location_id, now, staff=True, guarantee_mode=mode, lambda_context=lambda_context,
-                     **booking)
+        request = _request_row(ctx, location_id, data, now)
+        replay = _replayed_request(request)
+        if replay:
+            return replay
+        try:
+            return _book(ctx, location_id, now, staff=True, guarantee_mode=mode, lambda_context=lambda_context,
+                         request=request, **booking)
+        except r.Conflict:
+            # The same post in parallel took the table: its booking is the answer.
+            replay = _replayed_request(request)
+            if replay:
+                return replay
+            raise
     if data.get("holdId") is not None:
         # The tables are already the guest's (held); the bot check was done
         # when they were held - only the per-guest limits apply here. As in
@@ -380,6 +397,41 @@ def _create(event, *, staff, lambda_context=None):
         request_guard.refund(counted)
         raise
     return _with_consent(ctx, location_id, guest, ticked, response)
+
+
+def _request_row(ctx, location_id, data, now):
+    """The row that remembers a staff post by its requestId (None without
+    one): the booking it made and a hash of the body, never the body."""
+    request_id = data.get("requestId")
+    if request_id is None:
+        return None
+    if not isinstance(request_id, str) or not _REQUEST_ID.fullmatch(request_id):
+        raise ValueError("requestId must be 32 lowercase hex characters")
+    body = json.dumps(data, sort_keys=True, ensure_ascii=False).encode("utf-8")
+    return {"PK": r.location_pk(location_id), "SK": f"REQUEST#{request_id}", "tenantId": ctx.tenant_id,
+            "bodyHash": hashlib.sha256(body).hexdigest(), "ttl": int((now + REQUEST_TTL).timestamp())}
+
+
+def _request_key(request):
+    return {"PK": request["PK"], "SK": request["SK"]}
+
+
+def _replayed_request(request):
+    """The answer of the post that already used this requestId, else None.
+    Sends nothing and writes nothing."""
+    if request is None:
+        return None
+    stored = dynamo.table(r.reservation_table()).get_item(
+        Key=_request_key(request), ConsistentRead=True).get("Item")
+    if not stored:
+        return None
+    if (stored["tenantId"], stored["bodyHash"]) != (request["tenantId"], request["bodyHash"]):
+        raise r.InvalidState("request_reused")
+    item = r.load(stored["PK"].split("#", 1)[1], stored["reservationId"])
+    body = r.staff_view(item)
+    if any(entry.get("cardSkipped") == "too_soon" for entry in item.get("history") or []):
+        body["guaranteeSkipped"] = "too_soon"
+    return http.respond(201, body)
 
 
 def _with_consent(ctx, location_id, guest, ticked, response):
@@ -613,7 +665,7 @@ def _phone_card(ctx, item, now, ends_at, *, by):
 
 
 def _book(ctx, location_id, now, *, staff, date_str, start_time, table_ids,
-          party_size, guest, source, notify, guarantee_mode=None, lambda_context=None):
+          party_size, guest, source, notify, guarantee_mode=None, lambda_context=None, request=None):
     versions, context, slot, seats = _checked_slot(
         ctx, location_id, now, staff=staff, source=source, date_str=date_str,
         start_time=start_time, table_ids=table_ids, party_size=party_size)
@@ -708,6 +760,9 @@ def _book(ctx, location_id, now, *, staff, date_str, start_time, table_ids,
             ]
             + ([guarantee.marker_put(item)] if setup or checkout else [])
             + ([short_put] if short_put else [])
+            + ([{"Put": {"TableName": r.reservation_table(),
+                         "Item": r.serialize({**request, "reservationId": reservation_id}),
+                         "ConditionExpression": "attribute_not_exists(PK)"}}] if request else [])
         )
     except Exception:
         # Nothing was booked or texted: the SMS counters are given back.
@@ -724,7 +779,7 @@ def _book(ctx, location_id, now, *, staff, date_str, start_time, table_ids,
         if result != "sent":
             if not maybe_sent:
                 request_guard.refund(counted)
-            booked = _release_unsent(item, now, actor, lambda_context)
+            booked = _release_unsent(item, now, actor, lambda_context, request)
             if booked is None:
                 raise LinkSmsFailed()
             return http.respond(201, r.staff_view(booked))   # the card came in that same instant
@@ -819,7 +874,7 @@ def _send_link(ctx, item, text, lambda_context):
     return result, maybe_sent
 
 
-def _release_unsent(item, now, actor, lambda_context):
+def _release_unsent(item, now, actor, lambda_context, request=None):
     """The card link SMS of a new booking did not go out: release it
     (expired, tables free, marker gone, history link_failed, no notice),
     then close its card page and delete its Stripe Customer (the guest's
@@ -828,11 +883,14 @@ def _release_unsent(item, now, actor, lambda_context):
     None. When it cannot be released (a DynamoDB error, or it kept changing
     while still pending) it is logged as an error and left to the expiry
     sweep with its card page open: a booking that still holds tables keeps
-    a working link (the resend), never a dead one."""
+    a working link (the resend), never a dead one. The ``request`` row goes
+    with it: the same post again is a new try, not a replay."""
+    forget = [{"Delete": {"TableName": r.reservation_table(), "Key": r.serialize(_request_key(request))}}] \
+        if request else []
     current, released, reason = item, False, None
     for _ in range(2):
         try:
-            r.transact(guarantee.expire_items(current, now, action="link_failed", actor=actor))
+            r.transact(guarantee.expire_items(current, now, action="link_failed", actor=actor) + forget)
             released = True
             break
         except r.Conflict:

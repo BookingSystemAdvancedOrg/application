@@ -50,10 +50,21 @@ PURPOSE:
     older than 24 h (e.g. a replayed DLQ batch) are dropped, not sent late.
     With REQUEST_GUARD_TABLE_NAME set, a sent marker (sent#<sha256 of
     table, item key and notice id>, TTL 2 days) is claimed with a
-    conditional put before sending; a record whose marker exists already
-    went out (stream retry, dlq-replay of a whole failed range) and is
-    skipped. A record that raises gives its marker back. Table unset or
-    unreachable: sent without the check.
+    conditional put before sending: state "sending" with leaseUntil = when
+    this run must have ended, then state "sent" once the record is done. A
+    record whose marker says sent (or has no state: written before the
+    leases) already went out (stream retry, dlq-replay of a whole failed
+    range) and is skipped. One left on "sending" by a run that was killed is
+    sent again when its lease has expired; while the lease runs the record is
+    returned as failed and redelivered. A record that raises gives its marker
+    back. Table unset or unreachable: sent without the check.
+    So nothing is lost, and the price is a rare duplicate: when SES or SNS
+    took the message but the answer never arrived (timeout), or the run was
+    killed between the send and "sent".
+
+    Every SES, SNS and S3 call ends within about 17 s (2 tries of 2 s connect
+    and 6 s read), and with less than 18 s left no further record is started:
+    it is returned as failed and the next run begins with it.
 
     A failing record ends the batch: Lambda redelivers from the first
     reported sequence number, so later records are left for that
@@ -173,6 +184,7 @@ AWS RESOURCE ACCESS:
 import hashlib
 import json
 import logging
+import math
 import os
 import re
 import uuid
@@ -183,6 +195,7 @@ from email.utils import formataddr, parseaddr
 
 import boto3
 from boto3.dynamodb.types import TypeDeserializer
+from botocore.config import Config
 from botocore.exceptions import BotoCoreError, ClientError
 
 from shared import catering, catering_messages, finance, manage_link, messages
@@ -195,6 +208,10 @@ logger.setLevel(logging.INFO)
 _deserializer = TypeDeserializer()
 _STALE_AFTER = timedelta(hours=24)
 _SENT_MARKER_TTL = timedelta(days=2)  # sent markers in the guard table
+_SENDING, _SENT = "sending", "sent"
+_CLIENT_CONFIG = Config(connect_timeout=2, read_timeout=6, retries={"mode": "standard", "total_max_attempts": 2})
+_START_SECONDS = 18  # with less time left, a record waits for the next run
+_FULL_RUN_SECONDS = 28  # the Lambda timeout, when there is no context to ask
 _SENDER_ID = re.compile(r"[A-Za-z0-9 ]{1,11}")
 _RETRYABLE = {
     "Throttling", "ThrottlingException", "TooManyRequestsException", "ServiceUnavailable",
@@ -203,11 +220,12 @@ _RETRYABLE = {
 }
 _STAFF_NOTICES = {"confirmed", "cancelled_by_guest"}
 _clients = {}
+_run = {"leaseUntil": 0}  # when this run has surely ended (epoch seconds), set by handler()
 
 
 def _client(name):
     if name not in _clients:
-        _clients[name] = boto3.client(name)
+        _clients[name] = boto3.client(name, config=_CLIENT_CONFIG)
     return _clients[name]
 
 
@@ -730,19 +748,41 @@ def _owner_not_notified(kind, new, tenant_id, reason):
                              "requestId": new.get("requestId"), "tenantId": tenant_id, "reason": reason}))
 
 
+def _marker(key, state):
+    return {"PK": key, "state": state, "ttl": int((_now() + _SENT_MARKER_TTL).timestamp())}
+
+
 def _put_marker(table_name, key):
-    """True when the sent marker was written (first claim), False when it
-    exists already. Any other AWS error propagates."""
+    """True when the marker was claimed (new, or left behind by a run that was
+    killed), False when the message already went out. Raises Retry while
+    another run holds it. Any other AWS error propagates."""
     try:
         dynamo.table(table_name).put_item(
-            Item={"PK": key, "ttl": int((_now() + _SENT_MARKER_TTL).timestamp())},
-            ConditionExpression="attribute_not_exists(PK)",
+            Item={**_marker(key, _SENDING), "leaseUntil": _run["leaseUntil"]},
+            ConditionExpression="attribute_not_exists(PK) OR (#state = :sending AND leaseUntil < :now)",
+            ExpressionAttributeNames={"#state": "state"},
+            ExpressionAttributeValues={":sending": _SENDING, ":now": int(_now().timestamp())},
+            ReturnValuesOnConditionCheckFailure="ALL_OLD",
         )
     except ClientError as exc:
-        if dynamo.conditional_failed(exc):
-            return False
-        raise
+        if not dynamo.conditional_failed(exc):
+            raise
+        # The row in an error is not deserialized: {"state": {"S": "sending"}}.
+        if _image(exc.response.get("Item")).get("state") == _SENDING:
+            raise Retry from exc
+        return False
     return True
+
+
+def _mark_sent(key):
+    """The claimed message went out. Best effort: a marker left on "sending" can
+    at worst give a duplicate when the record is replayed."""
+    if not key:
+        return
+    try:
+        dynamo.table(os.environ["REQUEST_GUARD_TABLE_NAME"]).put_item(Item=_marker(key, _SENT))
+    except (BotoCoreError, ClientError) as exc:
+        logger.warning(json.dumps({"sentMarker": "sent_not_written", "code": _error_code(exc)}))
 
 
 def _claim_step(record_marker, name):
@@ -831,6 +871,7 @@ def _catering(record):
             # so the owner alert below still fires.
             if send() != "dropped":
                 sent.append(name)
+            _mark_sent(step)
             unguarded = unguarded or step is None
         except (BotoCoreError, ClientError) as exc:
             _release(step)
@@ -870,7 +911,7 @@ def _marker_key(table_name, record):
 def _claim(table_name, record):
     """Claims the record's notice before anything is sent: the key when
     claimed, False when it was already sent (a stream retry or a DLQ replay
-    of a range that partly went out), None when there is nothing to guard
+    of a range that partly went out), Retry while another run is sending it, None when there is nothing to guard
     with (no REQUEST_GUARD_TABLE_NAME, no notice id, or the table can't be
     reached: then it is sent, as before the markers)."""
     name = os.environ.get("REQUEST_GUARD_TABLE_NAME")
@@ -975,12 +1016,23 @@ def _direct_notice(notice):
     return {"status": "sent"}
 
 
+def _seconds_left(context):
+    remaining = getattr(context, "get_remaining_time_in_millis", None)
+    return remaining() / 1000 if callable(remaining) else _FULL_RUN_SECONDS
+
+
+def _redeliver_from(sequence):
+    return {"batchItemFailures": [{"itemIdentifier": sequence}] if sequence else []}
+
+
 def handler(event, context):
     if isinstance(event, dict) and "notice" in event:
         return _direct_notice(event["notice"])
     reservation_table = os.environ.get("RESERVATION_TABLE_NAME")
     catering_table = os.environ.get("CATERING_REQUESTS_TABLE_NAME")
     order_table = os.environ.get("ORDER_TABLE_NAME")
+    _run["leaseUntil"] = math.ceil(_now().timestamp() + _seconds_left(context)) + 1
+    started = False
     for record in event.get("Records") or []:
         sequence = (record.get("dynamodb") or {}).get("SequenceNumber")
         table_name = _table_name_of(record.get("eventSourceARN"))
@@ -994,7 +1046,16 @@ def handler(event, context):
             send = _catering
         else:
             continue
-        marker = _claim(table_name, record)
+        # The first record always starts, whatever the Lambda timeout is set to.
+        if started and _seconds_left(context) < _START_SECONDS:
+            logger.info(json.dumps({"retry": sequence, "reason": "time"}))
+            return _redeliver_from(sequence)
+        started = True
+        try:
+            marker = _claim(table_name, record)
+        except Retry:
+            logger.warning(json.dumps({"retry": sequence, "reason": "in_progress"}))
+            return _redeliver_from(sequence)
         if marker is False:
             logger.info(json.dumps({"skip": "already_sent", "sequence": sequence}))
             continue
@@ -1017,5 +1078,6 @@ def handler(event, context):
             # Stop here: Lambda redelivers the batch from the first reported
             # sequence number, so every later record comes again. Sending them
             # now would send them twice.
-            return {"batchItemFailures": [{"itemIdentifier": sequence}] if sequence else []}
+            return _redeliver_from(sequence)
+        _mark_sent(marker)
     return {"batchItemFailures": []}

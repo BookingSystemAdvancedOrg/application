@@ -2,7 +2,7 @@
 
 from datetime import datetime, timezone
 
-from test_reservations import body_of, edit, env, free_tables_at, guest_booking, set_status, stored_item  # noqa: F401
+from test_reservations import RESERVATION_TABLE, body_of, edit, env, guest_booking, set_status, stored_item  # noqa: F401
 
 
 def seated(env):
@@ -33,5 +33,6 @@ def test_a_seated_online_guest_keeps_date_and_time(env):
 
 def test_a_guest_who_left_does_not_change_table(env):
     rid = seated(env)
-    assert set_status(env, rid, "left")["statusCode"] == 200
+    # As closing the order does (shared/departure.py leave).
+    env["res"].Table(RESERVATION_TABLE).put_item(Item={**stored_item(env, rid), "leftAt": "2026-09-20T16:05:00Z"})
     assert body_of(edit(env, rid, {"tableIds": ["table-c"]}))["error"] == "guest_left"

@@ -19,8 +19,8 @@ def suggested(env):
 
 
 def test_a_table_booked_until_2030_is_suggested_at_21(env):
-    for table in ("table-a", "table-b", "table-c"):
-        assert guest_booking(env, tables=(table,), start="18:30")["statusCode"] == 201
+    for table, party in (("table-a", 2), ("table-b", 4), ("table-c", 6)):
+        assert guest_booking(env, tables=(table,), start="18:30", party=party)["statusCode"] == 201
     walk_in(env)
     at(env, 20, 25)
     assert suggested(env) == []

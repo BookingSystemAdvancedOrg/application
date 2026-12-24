@@ -13,7 +13,7 @@ from shared import guarantee, stripe_client
 from shared import reservations as r
 from test_guarantee import (ACCOUNT, LOC_A, START, body_of, confirmed_booking, g, hook, staff_payment,  # noqa: F401
                             staff_status, stored, stripe_event)
-from test_reservations import env  # noqa: F401 (fixture used by g)
+from test_reservations import env, load  # noqa: F401 (env: fixture used by g)
 
 IN_USE = {"type": "idempotency_error", "code": "idempotency_key_in_use"}
 
@@ -145,3 +145,61 @@ def test_a_late_event_of_an_older_attempt_does_not_settle_the_new_one(g, hook):
                                                 "attempt": "1"}}
     assert body_of(hook(stripe_event("payment_intent.payment_failed", failed)))["result"] == "other_attempt"
     assert stored(g, rid)["payment"]["status"] == "pending"
+
+
+# --- a fee Stripe could not answer for is retried by the 15 minute job --------------------------
+
+def markers_of_fees():
+    from boto3.dynamodb.conditions import Key
+    return r.dynamo.table(r.reservation_table()).query(
+        KeyConditionExpression=Key("PK").eq(r.location_pk(LOC_A)) & Key("SK").begins_with("FEE#"))["Items"]
+
+
+@pytest.fixture
+def waiting(g):
+    rid, item = no_show(g)
+    g["stripe"].charge = "unavailable"
+    charge(g, item)
+    assert [m["reservationId"] for m in markers_of_fees()] == [rid]
+    return rid
+
+
+def test_a_waiting_fee_is_charged_by_the_next_run_with_the_same_key(g, waiting):
+    now = g["clock"].value
+    guarantee.retry_fees(LOC_A, now + timedelta(minutes=15))
+    assert stored(g, waiting)["payment"]["status"] == "pending" and len(markers_of_fees()) == 1
+    g["stripe"].charge = "succeeded"
+    guarantee.retry_fees(LOC_A, now + timedelta(minutes=30))
+    assert stored(g, waiting)["status"] == "no_show_charged" and markers_of_fees() == []
+    assert set(g["stripe"].keys("/v1/payment_intents")) == {f"no_show-{waiting}-1"}
+
+
+def test_a_fee_still_waiting_after_a_day_is_failed_and_the_restaurant_told(g, waiting):
+    now = g["clock"].value
+    for hours in (6, 12, 18, 24):  # Stripe forgets the key after 24 h: never sent again after that
+        guarantee.retry_fees(LOC_A, now + timedelta(hours=hours))
+    item = stored(g, waiting)
+    assert item["status"] == "no_show_charge_failed" and item["notice"]["type"] == "fee_failed"
+    assert item["payment"]["error"] == "stripe_unavailable" and markers_of_fees() == []
+    assert len(g["stripe"].keys("/v1/payment_intents")) == 4
+
+
+def test_a_fee_settled_meanwhile_is_not_charged_again(g, hook, waiting):
+    assert body_of(hook(_succeeded(g, waiting)))["result"] == "recorded"
+    guarantee.retry_fees(LOC_A, g["clock"].value + timedelta(minutes=15))
+    assert markers_of_fees() == [] and len(g["stripe"].keys("/v1/payment_intents")) == 1
+
+
+def test_a_guest_who_came_after_all_is_not_charged(g, waiting):
+    assert staff_status(g, waiting, "arrived")["statusCode"] == 200
+    g["stripe"].charge = "succeeded"
+    guarantee.retry_fees(LOC_A, g["clock"].value + timedelta(minutes=15))
+    assert stored(g, waiting)["status"] == "arrived" and markers_of_fees() == []
+    assert len(g["stripe"].keys("/v1/payment_intents")) == 1
+
+
+def test_the_reminder_job_retries_waiting_fees(g, waiting, monkeypatch):
+    monkeypatch.setenv("STRIPE_SECRET_ARN", "arn:stripe")
+    g["stripe"].charge = "succeeded"
+    load("reservation-reminders", "fee_reminders").handler({}, None)
+    assert stored(g, waiting)["status"] == "no_show_charged"

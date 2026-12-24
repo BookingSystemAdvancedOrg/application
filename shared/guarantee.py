@@ -37,6 +37,7 @@ status, amount, attempt, paymentIntentId, error, chargedAt, refundedAmount}.
 from datetime import timedelta
 from decimal import Decimal
 
+from boto3.dynamodb.conditions import Key
 from botocore.exceptions import ClientError
 
 from shared import dynamo, payment_methods, refunds, retention, sms
@@ -66,6 +67,9 @@ PHONE_LINK_MIN_LEAD = timedelta(minutes=15)
 # of the window are left.
 MAX_LINK_SMS = 3
 RESEND_MIN_MINUTES = 3
+# A fee Stripe could not answer for is sent again with the same idempotency
+# key for this long; Stripe forgets a key after 24 hours.
+FEE_RETRY = timedelta(hours=23)
 
 # payment.status
 PAY_PENDING = "pending"          # charge started / outcome unknown - retry is safe
@@ -690,7 +694,7 @@ def begin_charge_update(item, kind, now, actor, amount=None):
     if amount <= 0:
         raise r.InvalidState("no_fee")
     payment = {"kind": kind, "status": PAY_PENDING, "amount": amount, "attempt": max(attempt, 1),
-               "startedAt": r.iso(now), "startedBy": actor}
+               "startedAt": (previous.get("startedAt") if unsettled else None) or r.iso(now), "startedBy": actor}
     if unsettled and previous.get("paymentIntentId"):
         payment["paymentIntentId"] = previous["paymentIntentId"]
     allowed = [_BASE_STATUS[kind], _FINAL_STATUS[(kind, False)]]
@@ -762,7 +766,8 @@ def _keep_receipt(item):
 
 def run_charge(item, kind, now, actor, amount=None):
     """begin -> Stripe -> record. A Stripe outage leaves payment.status
-    pending (staff can retry; the same attempt key can't double-charge). When
+    pending (retry_fees tries again every 15 minutes, staff can too; the same
+    attempt key can't double-charge). When
     someone else settled the fee meanwhile (another member of staff, the
     webhook) the booking as it is now is returned."""
     try:
@@ -775,6 +780,10 @@ def run_charge(item, kind, now, actor, amount=None):
     try:
         pay_status, intent_id, error = charge(item, kind)
     except stripe.StripeUnavailable:
+        dynamo.table(r.reservation_table()).put_item(Item={
+            "PK": r.location_pk(item["locationId"]), "SK": f"FEE#{item['reservationId']}",
+            "reservationId": item["reservationId"], "tenantId": item["tenantId"],
+            "ttl": int((now + timedelta(days=7)).timestamp())})
         return item
     try:
         return record_outcome(item, kind, pay_status, intent_id, error, now, actor)
@@ -782,6 +791,37 @@ def run_charge(item, kind, now, actor, amount=None):
         if not dynamo.conditional_failed(exc):
             raise
         return r.load(item["locationId"], item["reservationId"])
+
+
+def retry_fees(location_id, now):
+    """Charges the location's fees that Stripe could not answer for (their
+    FEE# marker rows), called by reservation-reminders. After FEE_RETRY the
+    fee is recorded as failed: the restaurant is told and can charge again."""
+    table = dynamo.table(r.reservation_table())
+    markers = table.query(KeyConditionExpression=Key("PK").eq(r.location_pk(location_id))
+                          & Key("SK").begins_with("FEE#")).get("Items") or []
+    for marker in markers:
+        try:
+            item = r.load(location_id, marker["reservationId"])
+        except r.NotFound:
+            item = {}
+        payment = item.get("payment") or {}
+        kind = payment.get("kind")
+        # A guest who came after all (arrived) is not charged.
+        if payment.get("status") == PAY_PENDING and item["status"] in (
+                _BASE_STATUS[kind], _FINAL_STATUS[(kind, False)]):
+            if now - r.parse_iso(payment["startedAt"]) < FEE_RETRY:
+                item = run_charge(item, kind, now, "system", int(payment["amount"]))
+                if item["payment"]["status"] == PAY_PENDING:
+                    return  # Stripe still does not answer: the next run goes on
+            else:
+                try:
+                    record_outcome(item, kind, PAY_FAILED, payment.get("paymentIntentId"),
+                                   "stripe_unavailable", now, "system")
+                except ClientError as exc:
+                    if not dynamo.conditional_failed(exc):
+                        raise  # else settled in the same instant: its own write wins
+        table.delete_item(Key={"PK": marker["PK"], "SK": marker["SK"]})
 
 
 # --- refunds (shared/refunds.py rules) -------------------------------------------------------

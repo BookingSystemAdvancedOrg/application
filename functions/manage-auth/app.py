@@ -187,8 +187,6 @@ LOGIN_LIMITS = (
 # Wrong authenticator codes per user, on every route that takes one.
 MFA_CODE_LIMIT = (5, 15 * 60)
 TOTP = "SOFTWARE_TOKEN_MFA"
-# Cognito's own limits; outside them the call fails as if the service were down.
-SESSION_MIN, SESSION_MAX = 20, 4096
 # The name the authenticator app shows, so a dev login is not taken for the real one.
 TOTP_ISSUER = "Booqy" if ENVIRONMENT == "prod" else f"Booqy {ENVIRONMENT}"
 _JWT_PATTERN = re.compile(r"[A-Za-z0-9_=-]+\.[A-Za-z0-9_=-]+\.[A-Za-z0-9_=-]+")
@@ -440,11 +438,14 @@ def _cognito_auth_response(response, challenge_username=None, cookie_mode=False)
             or challenge_username
         )
 
+        session = response.get("Session")
+        if response["ChallengeName"] == TOTP:
+            session = _signed_session(challenge_username, session)
         response_body = {
             "status": "challenge",
             "challengeName": response["ChallengeName"],
             "challengeParameters": challenge_parameters,
-            "session": response.get("Session"),
+            "session": session,
         }
 
         if challenge_username:
@@ -532,11 +533,8 @@ def handle_challenge(body, cookie_mode=False):
 
     if challenge_name == TOTP:
         code = _totp_code(responses, "SOFTWARE_TOKEN_MFA_CODE")
-        # Cognito takes the email too, but the wrong codes are counted per user
-        # id: two names would give twice the guesses.
-        if "@" in username:
-            raise ValueError("username must be the challengeUsername from the login answer")
-        if not SESSION_MIN <= len(session) <= SESSION_MAX:
+        session = _login_session(username, session)
+        if session is None:
             return _auth_error_response(HTTPStatus.UNAUTHORIZED.value, "session expired")
         counted = _count_code(username)
         try:
@@ -786,6 +784,22 @@ def _totp_code(source, field):
     if not _CODE_PATTERN.fullmatch(code):
         raise ValueError(f"{field} must be the 6 digits from the authenticator app")
     return code
+
+
+def _signed_session(username, session):
+    """The login session for the code step, tied to the user it was made for:
+    only someone who passed the password step has one, so nobody else can use
+    up a user's tries, and one user is always counted under one name."""
+    mac = hmac.new(COGNITO_CLIENT_SECRET.encode("utf-8"),
+                   f"two-step:{username}:{session}".encode("utf-8"), hashlib.sha256)
+    return f"{session}.{mac.hexdigest()}"
+
+
+def _login_session(username, signed):
+    """Cognito's session out of a signed one; None when we didn't make it."""
+    session = signed.rpartition(".")[0]
+    expected = _signed_session(username, session)
+    return session if hmac.compare_digest(expected.encode("utf-8"), signed.encode("utf-8")) else None
 
 
 def _count_code(username):

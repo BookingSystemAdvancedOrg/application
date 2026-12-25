@@ -464,7 +464,7 @@ def test_challenge_can_return_another_challenge(app):
         "status": "challenge",
         "challengeName": "SOFTWARE_TOKEN_MFA",
         "challengeParameters": {},
-        "session": "next-session",
+        "session": app._signed_session("staff-user-id", "next-session"),
         "challengeUsername": "staff-user-id",
     }
 

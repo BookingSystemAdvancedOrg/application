@@ -1078,7 +1078,7 @@
     "collect payment",
     "who has paid"
    ],
-   "answer": "Finance, Payments shows who has paid for a month, with reminders and fees. Unpaid invoices get weekly reminders by themselves, the statutory late fee after the grace period and interest when paid; past due too long means suspension until paid. Send reminder sends one at once.",
+   "answer": "Finance, Payments shows who has paid for a month, with reminders and fees. An unpaid invoice gets a reminder by itself 3, 7 and 14 days after the due date and a final notice after 30. The late fee comes after 7 days, interest once it is paid. No customer is suspended automatically. Send reminder sends one at once.",
    "steps": [
     "Open Finance and press Payments.",
     "Pick the month and press the Overdue chip.",

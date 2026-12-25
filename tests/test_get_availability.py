@@ -2903,11 +2903,12 @@ def test_a_closed_evening_takes_the_hours_past_midnight(app_and_tables, monkeypa
     starts, closed = _online(app_and_tables, monkeypatch, day="2026-09-10", now=CLOSURE_NOW, hours=hours, special=special)
     # 00:00 is the night before running past midnight: not touched
     assert starts == ["00:00"] + half_hours("18:00", "20:00")
-    assert closed == half_hours("20:30", "21:30")  # a booking ends by 23:59 on its own date
+    # 22:00 is the last start: its two hours run to midnight, stored as 23:59.
+    assert closed == half_hours("20:30", "22:00")
     # the hours after midnight belong to the closed night: nothing bookable before the next evening
     after, after_closed = _online(app_and_tables, monkeypatch, day="2026-09-11", now=CLOSURE_NOW, hours=hours,
                                   special=special)
-    assert "00:00" not in after and after[0] == "18:00" and after[-1] == "21:30"
+    assert "00:00" not in after and after[0] == "18:00" and after[-1] == "22:00"
     assert after_closed == ["00:00"]
 
 

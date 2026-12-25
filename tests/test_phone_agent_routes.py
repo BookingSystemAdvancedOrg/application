@@ -108,6 +108,11 @@ def test_counter_offer_toggles_default_on(env):
     assert body["counterOffers"] == {"nearbyTables": False, "phoneOnlyTables": True}
 
 
+def test_an_older_caller_may_still_send_the_removed_guarantee_setting(env):
+    status, body = call(env, "PUT", L, body={"enabled": False, "mode": "always", "version": 0, "phoneGuarantee": "skip"})
+    assert status == 200 and "phoneGuarantee" not in body
+
+
 def test_kill_switch(env):
     enable(env)
     status, body = call(env, "POST", L + "/kill-switch", as_=STAFF_A, body={"on": True, "version": 1})

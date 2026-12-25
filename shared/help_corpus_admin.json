@@ -1298,9 +1298,9 @@
    "answer": "En betalning som kommer in efter beställningens dag ligger under Betalda för sent. Maten lagas inte, så gästen ska få pengarna tillbaka.",
    "steps": [
     "Öppna Beställningar, fliken Beställningar.",
-    "Ägaren trycker Avbryt under Betalda för sent. Gästen får pengarna tillbaka.",
+    "Tryck Avbryt under Betalda för sent. Gästen får pengarna tillbaka.",
     "Kom återbetalningen inte fram betalar ni gästen på annat sätt.",
-    "Ägaren trycker Klart när gästen har fått pengarna."
+    "Tryck Klart när gästen har fått pengarna."
    ],
    "actions": [
     {

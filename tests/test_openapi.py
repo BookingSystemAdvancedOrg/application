@@ -313,6 +313,7 @@ STAFF_OPERATIONS = frozenset(
         ("/locations/{locationId}/orders", "get"),
         ("/locations/{locationId}/orders/{orderId}", "get"),
         ("/locations/{locationId}/orders/{orderId}/status", "put"),
+        ("/locations/{locationId}/orders/{orderId}/repaid", "post"),
         ("/locations/{locationId}/orders/pause", "put"),
         ("/locations/{locationId}/table-orders", "get"),
         ("/locations/{locationId}/table-orders", "post"),

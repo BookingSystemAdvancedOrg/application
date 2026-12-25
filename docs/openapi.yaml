@@ -130,6 +130,11 @@ paths:
         Use the returned `challengeUsername` as `username` when it is present.
         Do not include `USERNAME` or `SECRET_HASH` in `responses`; the Lambda
         supplies both values.
+
+        `SOFTWARE_TOKEN_MFA` comes for a user who turned on two-step login.
+        Errors: `invalid code` (the session still works, try again), `code
+        already used` (400), `session expired` (401, sign in again). At most 5
+        wrong codes per user per 15 minutes.
       security: []
       x-required-groups: []
       requestBody:
@@ -165,7 +170,237 @@ paths:
         '403':
           $ref: '#/components/responses/AuthForbidden'
         '429':
-          $ref: '#/components/responses/AuthTooManyRequests'
+          $ref: '#/components/responses/TwoStepTooManyRequests'
+        '502':
+          $ref: '#/components/responses/AuthBadGateway'
+
+  /auth/mfa/status:
+    post:
+      tags:
+        - Authentication
+      summary: Is two-step login on for the caller
+      operationId: authTwoStepStatus
+      description: |
+        Two-step login is optional and off until the user turns it on. All
+        `/auth/mfa/*` routes work on the caller's own account: Cognito checks the
+        access token. Booqy support accounts are refused.
+      security:
+        - bearerAuth: []
+      x-required-groups:
+        - staff_user
+        - owner_user
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+            example: {}
+      responses:
+        '200':
+          description: The state.
+          headers:
+            Cache-Control:
+              $ref: '#/components/headers/CacheControlNoStore'
+          content:
+            application/json:
+              schema:
+                type: object
+                required:
+                  - enabled
+                properties:
+                  enabled:
+                    type: boolean
+              example: {enabled: false}
+        '400':
+          $ref: '#/components/responses/AuthBadRequest'
+        '401':
+          $ref: '#/components/responses/AuthUnauthorized'
+        '403':
+          $ref: '#/components/responses/AuthForbidden'
+        '502':
+          $ref: '#/components/responses/AuthBadGateway'
+
+  /auth/mfa/start:
+    post:
+      tags:
+        - Authentication
+      summary: Get a key for the authenticator app
+      operationId: authTwoStepStart
+      description: |
+        Returns a new key to show as a QR code (drawn in the browser, never sent to
+        another service) and as text. Nothing is on before `/auth/mfa/verify`.
+      security:
+        - bearerAuth: []
+      x-required-groups:
+        - staff_user
+        - owner_user
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+            example: {}
+      responses:
+        '200':
+          description: The key. Never cached or logged.
+          headers:
+            Cache-Control:
+              $ref: '#/components/headers/CacheControlNoStore'
+          content:
+            application/json:
+              schema:
+                type: object
+                required:
+                  - secret
+                  - otpauthUri
+                properties:
+                  secret:
+                    type: string
+                  otpauthUri:
+                    type: string
+              example: {secret: JBSWY3DPEHPK3PXP, otpauthUri: 'otpauth://totp/Booqy:owner%40example.com?secret=JBSWY3DPEHPK3PXP&issuer=Booqy'}
+        '400':
+          $ref: '#/components/responses/AuthBadRequest'
+        '401':
+          $ref: '#/components/responses/AuthUnauthorized'
+        '403':
+          $ref: '#/components/responses/AuthForbidden'
+        '409':
+          description: Two-step login is already on. The running second step is never replaced.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+              example:
+                error: two_step_already_on
+        '429':
+          $ref: '#/components/responses/TwoStepTooManyRequests'
+        '502':
+          $ref: '#/components/responses/AuthBadGateway'
+
+  /auth/mfa/verify:
+    post:
+      tags:
+        - Authentication
+      summary: Turn two-step login on with a first code
+      operationId: authTwoStepVerify
+      description: |
+        The password is asked for too, so nobody else can tie an account that is
+        left signed in to their own phone. Errors: `wrong password`, `invalid
+        code`, `code already used` (400; wait for the next code).
+      security:
+        - bearerAuth: []
+      x-required-groups:
+        - staff_user
+        - owner_user
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required:
+                - password
+                - code
+              properties:
+                password:
+                  type: string
+                  format: password
+                code:
+                  type: string
+                  description: The 6 digits from the authenticator app (spaces allowed).
+            example: {password: 'Example123!', code: '123456'}
+      responses:
+        '200':
+          description: Two-step login is on.
+          headers:
+            Cache-Control:
+              $ref: '#/components/headers/CacheControlNoStore'
+          content:
+            application/json:
+              schema:
+                type: object
+                required:
+                  - enabled
+                properties:
+                  enabled:
+                    type: boolean
+              example: {enabled: true}
+        '400':
+          $ref: '#/components/responses/AuthBadRequest'
+        '401':
+          $ref: '#/components/responses/AuthUnauthorized'
+        '403':
+          $ref: '#/components/responses/AuthForbidden'
+        '409':
+          description: Two-step login is already on. The running second step is never replaced.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+              example:
+                error: two_step_already_on
+        '429':
+          $ref: '#/components/responses/TwoStepTooManyRequests'
+        '502':
+          $ref: '#/components/responses/AuthBadGateway'
+
+  /auth/mfa/off:
+    post:
+      tags:
+        - Authentication
+      summary: Turn two-step login off
+      operationId: authTwoStepOff
+      description: |
+        Needs the password and a current code. Errors: `wrong password`,
+        `invalid code`, `code already used` (400).
+      security:
+        - bearerAuth: []
+      x-required-groups:
+        - staff_user
+        - owner_user
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required:
+                - password
+                - code
+              properties:
+                password:
+                  type: string
+                code:
+                  type: string
+                  description: The 6 digits from the authenticator app (spaces allowed).
+            example: {password: Example123!, code: '123456'}
+      responses:
+        '200':
+          description: Two-step login is off.
+          headers:
+            Cache-Control:
+              $ref: '#/components/headers/CacheControlNoStore'
+          content:
+            application/json:
+              schema:
+                type: object
+                required:
+                  - enabled
+                properties:
+                  enabled:
+                    type: boolean
+              example: {enabled: false}
+        '400':
+          $ref: '#/components/responses/AuthBadRequest'
+        '401':
+          $ref: '#/components/responses/AuthUnauthorized'
+        '403':
+          $ref: '#/components/responses/AuthForbidden'
+        '429':
+          $ref: '#/components/responses/TwoStepTooManyRequests'
         '502':
           $ref: '#/components/responses/AuthBadGateway'
 
@@ -5171,8 +5406,14 @@ paths:
         follow the item onto its station's kitchen ticket. Prices and VAT are taken from the menu,
         never from the request. Alcohol can't be ordered for pickup. A dish
         that is switched off, outside its schedule or outside its serving
-        periods (its own, else its category's) at the time of the request answers 400
-        `menu_item_unavailable`.
+        periods (its own, else its category's) at the time of the request (at
+        `pickupAt` when sent) answers 400 `menu_item_unavailable`.
+
+        `pickupAt` (optional) is a time later today from the location's
+        `pickupTimes` (GET .../ordering). It can be ordered while closed or
+        paused right now; a time that cannot be kept answers 409
+        `pickup_time_unavailable`. Without it the order is for as soon as
+        possible.
 
         The order is created `pending_payment` and the answer carries a
         Stripe Checkout URL (the restaurant's own Stripe account). After
@@ -5183,7 +5424,7 @@ paths:
 
         409 when ordering isn't possible now: `ordering_disabled`,
         `ordering_no_payments`, `ordering_paused`, `ordering_closed`,
-        `ordering_pickup_off`, `ordering_no_site`.
+        `ordering_pickup_off`, `ordering_no_site`, `pickup_time_unavailable`.
 
         `requestId` makes the call safe to repeat: the same order posted
         again gets the first answer (`chargedAmount: 0` when nothing is left
@@ -9705,8 +9946,11 @@ components:
         sourceId: {type: string, description: "orderId of the order (online pickup, or a past QR table order)"}
         stationId: {type: string}
         stationName: {type: string}
-        status: {type: string, enum: [sent, preparing, ready, cancelled]}
-        readyAt: {type: string, format: date-time, description: When it was first marked ready.}
+        status:
+          type: string
+          enum: [sent, preparing, ready, cancelled]
+          description: A ticket still open when its order is completed turns ready, one of a cancelled order cancelled.
+        readyAt: {type: string, format: date-time, description: When it was first ready.}
         servedAt: {type: string, format: date-time, description: When a waiter marked a table order ticket served.}
         allergy: {type: boolean}
         notes: {type: string}
@@ -9715,6 +9959,8 @@ components:
         mode: {type: string, enum: [pickup, table]}
         tableLabel: {type: string}
         placedAt: {type: string, format: date-time}
+        pickupAt: {type: string, format: date-time, description: The guest's chosen time (an order for later the same day).}
+        kitchenAt: {type: string, format: date-time, description: When the ticket of an order for later came to the kitchen.}
         entries:
           type: array
           items:
@@ -11561,6 +11807,15 @@ components:
         pausedUntil:
           type: string
           format: date-time
+        pickupTimes:
+          type: array
+          description: |
+            GET .../ordering only: the times later today the guest can
+            choose (`pickupAt`), 15 minute steps, also while closed or
+            paused right now. Empty when there are none.
+          items:
+            type: string
+            format: date-time
 
     OrderCreateRequest:
       type: object
@@ -11588,6 +11843,13 @@ components:
           type: string
           deprecated: true
           description: From an old table QR code; any value answers 410 `table_ordering_off`.
+        pickupAt:
+          type: string
+          format: date-time
+          nullable: true
+          description: |
+            Collect later today, one of the location's `pickupTimes`. Absent
+            or null = as soon as possible.
         items:
           type: array
           minItems: 1
@@ -11884,9 +12146,22 @@ components:
         confirmedAt:
           type: string
           format: date-time
+        pickupAt:
+          type: string
+          format: date-time
+          description: The guest's chosen time later the same day. Absent = as soon as possible.
+        kitchenAt:
+          type: string
+          format: date-time
+          description: |
+            Staff only, with `pickupAt`: when the kitchen starts (pickupAt
+            less prepMinutes). The kitchen ticket shows and prints then.
         readyEstimate:
           type: string
           format: date-time
+          description: |
+            `pickupAt` while it can be kept, else the payment or start plus
+            prepMinutes.
         readyAt:
           type: string
           format: date-time
@@ -11894,6 +12169,20 @@ components:
           type: string
         paidWith:
           $ref: '#/components/schemas/PaidWith'
+        giftCard:
+          type: object
+          description: >-
+            Paid (partly) with a gift card: debitedOre of totalAmount came
+            from the card ending in last4, the payment method in paidWith
+            paid the rest. Absent without a gift card and on a failed order.
+          properties:
+            last4: {type: string}
+            debitedOre: {type: integer, description: öre}
+            refundedOre:
+              type: integer
+              description: >-
+                Put back on the gift card when the order was cancelled (öre);
+                0 when the card was void (refundIssue is then true).
         refundIssue:
           type: boolean
           description: >-
@@ -15738,6 +16027,23 @@ components:
             $ref: '#/components/schemas/ErrorResponse'
           example:
             error: too many authentication attempts
+    TwoStepTooManyRequests:
+      description: |
+        Five wrong authenticator codes (or passwords, when turning it off) for
+        this user within 15 minutes, or Cognito throttled the attempt.
+      headers:
+        Cache-Control:
+          $ref: '#/components/headers/CacheControlNoStore'
+        Retry-After:
+          description: Seconds until the user's limit ends (only for that limit).
+          schema:
+            type: integer
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorResponse'
+          example:
+            error: too many attempts
     LoginTooManyRequests:
       description: |
         Too many failed sign-ins from this IP address (30 per 5 minutes, 100

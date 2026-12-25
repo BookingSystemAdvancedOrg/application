@@ -1345,6 +1345,8 @@
    "keywords": [
     "desktop app",
     "download app",
+    "phone app",
+    "home screen",
     "download",
     "install",
     "mac app",
@@ -1355,7 +1357,7 @@
     "appimage",
     "app"
    ],
-   "answer": "Booqy Console is also an app in its own window, with the same sign-in and features. Settings, You, App (Download app in the menu) suggests the file for your computer and lists the rest for Mac, Windows and Linux. It isn't signed yet, so the computer warns once: Opening it the first time explains what to press.",
+   "answer": "Booqy Console is also an app in its own window, with the same sign-in and features. Settings, You, App (Download app in the menu) suggests the file for your computer and lists the rest for Mac, Windows and Linux. It isn't signed yet, so the computer warns once: Opening it the first time explains what to press. On a phone or tablet, Install app in the menu shows how to add it to your home screen, step by step.",
    "steps": [
     "Press Download app in the menu, or open Settings and press App under You.",
     "Press the recommended download, or pick the file for your computer from the list.",
@@ -1389,7 +1391,7 @@
     "jump to page",
     "go to page"
    ],
-   "answer": "Cmd K (Ctrl K on Windows and Linux) or the Search field opens the command palette: actions, every page and your recent pages. Arrows choose, Enter opens, Esc closes.",
+   "answer": "Cmd K (Ctrl K on Windows and Linux) or the Search field finds customers (by name, address, email or organisation number), actions, pages and settings. On a phone it is the magnifier at the top. Arrows choose, Enter opens, Esc closes.",
    "steps": [],
    "kind": "guide"
   },
@@ -1860,9 +1862,33 @@
    "route": "/tenants/:tenantId",
    "title": "Create card link",
    "where": "a customer's page, Billing tab",
-   "text": "An agreement can be started for an active customer.",
+   "text": "",
    "highlight": [
     "text:Create card link"
+   ],
+   "audience": "all"
+  },
+  {
+   "id": "components-BillingTab:billing:convert-to-subscription:heading",
+   "kind": "element",
+   "route": "/tenants/:tenantId",
+   "title": "Convert to subscription?",
+   "where": "a customer's page, Billing tab",
+   "text": "",
+   "highlight": [
+    "text:Convert to subscription?"
+   ],
+   "audience": "all"
+  },
+  {
+   "id": "components-BillingTab:billing:end-the-agreement-today:heading",
+   "kind": "element",
+   "route": "/tenants/:tenantId",
+   "title": "End the agreement today?",
+   "where": "a customer's page, Billing tab",
+   "text": "",
+   "highlight": [
+    "text:End the agreement today?"
    ],
    "audience": "all"
   },
@@ -1923,33 +1949,20 @@
    "where": "Settings, You, App",
    "text": "",
    "highlight": [
-    "text:App on your phone"
+    "help:settings:desktop-app"
    ],
    "audience": "all"
   },
   {
-   "id": "components-DesktopAppCard:the-app-is-installed-open-booqy-console-from-your-home-screen:heading",
+   "id": "components-DesktopAppCard:the-app-is-installed:heading",
    "kind": "element",
    "route": "/settings",
    "hash": "desktop-app",
-   "title": "The app is installed. Open Booqy Console from your home screen.",
+   "title": "The app is installed.",
    "where": "Settings, You, App",
    "text": "",
    "highlight": [
-    "text:The app is installed. Open Booqy Console from your home screen."
-   ],
-   "audience": "all"
-  },
-  {
-   "id": "components-DesktopAppCard:share:heading",
-   "kind": "element",
-   "route": "/settings",
-   "hash": "desktop-app",
-   "title": "Share",
-   "where": "Settings, You, App",
-   "text": "",
-   "highlight": [
-    "text:Share"
+    "help:settings:desktop-app"
    ],
    "audience": "all"
   },
@@ -1963,32 +1976,6 @@
    "text": "",
    "highlight": [
     "text:Add to Home Screen"
-   ],
-   "audience": "all"
-  },
-  {
-   "id": "components-DesktopAppCard:add:heading",
-   "kind": "element",
-   "route": "/settings",
-   "hash": "desktop-app",
-   "title": "Add",
-   "where": "Settings, You, App",
-   "text": "",
-   "highlight": [
-    "text:Add"
-   ],
-   "audience": "all"
-  },
-  {
-   "id": "components-DesktopAppCard:install-app:heading",
-   "kind": "element",
-   "route": "/settings",
-   "hash": "desktop-app",
-   "title": "Install app",
-   "where": "Settings, You, App",
-   "text": "",
-   "highlight": [
-    "text:Install app"
    ],
    "audience": "all"
   },
@@ -2348,6 +2335,18 @@
    "audience": "all"
   },
   {
+   "id": "components-FilterSheet:done:button",
+   "kind": "element",
+   "route": "/finance",
+   "title": "Done",
+   "where": "Finance",
+   "text": "",
+   "highlight": [
+    "text:Done"
+   ],
+   "audience": "all"
+  },
+  {
    "id": "components-PaymentsView:payments:outstanding:kpi",
    "kind": "element",
    "route": "/finance",
@@ -2420,11 +2419,11 @@
    "audience": "all"
   },
   {
-   "id": "components-UsersTab:users:sign-in-accounts:heading",
+   "id": "components-UsersTab:sign-in-accounts:heading",
    "kind": "element",
    "route": "/tenants/:tenantId",
    "title": "Sign-in accounts",
-   "where": "a customer's page, Users tab",
+   "where": "a customer's page",
    "text": "",
    "highlight": [
     "help:card:sign-in-accounts"
@@ -2432,23 +2431,23 @@
    "audience": "all"
   },
   {
-   "id": "components-UsersTab:users:invite-a-user:heading",
+   "id": "components-UsersTab:invite-user:heading",
    "kind": "element",
    "route": "/tenants/:tenantId",
-   "title": "Invite a user",
-   "where": "a customer's page, Users tab",
+   "title": "Invite user",
+   "where": "a customer's page",
    "text": "",
    "highlight": [
-    "help:card:invite-a-user"
+    "text:Invite user"
    ],
    "audience": "all"
   },
   {
-   "id": "components-UsersTab:users:role:field",
+   "id": "components-UsersTab:role:field",
    "kind": "element",
    "route": "/tenants/:tenantId",
    "title": "Role",
-   "where": "a customer's page, Users tab",
+   "where": "a customer's page",
    "text": "",
    "highlight": [
     "text:Role"
@@ -2456,11 +2455,11 @@
    "audience": "all"
   },
   {
-   "id": "components-UsersTab:users:name:field",
+   "id": "components-UsersTab:name:field",
    "kind": "element",
    "route": "/tenants/:tenantId",
    "title": "Name",
-   "where": "a customer's page, Users tab",
+   "where": "a customer's page",
    "text": "",
    "highlight": [
     "text:Name"
@@ -2468,11 +2467,11 @@
    "audience": "all"
   },
   {
-   "id": "components-UsersTab:users:business-email:field",
+   "id": "components-UsersTab:business-email:field",
    "kind": "element",
    "route": "/tenants/:tenantId",
    "title": "Business email",
-   "where": "a customer's page, Users tab",
+   "where": "a customer's page",
    "text": "",
    "highlight": [
     "text:Business email"
@@ -2480,11 +2479,11 @@
    "audience": "all"
   },
   {
-   "id": "components-UsersTab:users:mobile-number:field",
+   "id": "components-UsersTab:mobile-number:field",
    "kind": "element",
    "route": "/tenants/:tenantId",
    "title": "Mobile number",
-   "where": "a customer's page, Users tab",
+   "where": "a customer's page",
    "text": "",
    "highlight": [
     "text:Mobile number"
@@ -2492,11 +2491,11 @@
    "audience": "all"
   },
   {
-   "id": "components-UsersTab:users:location:field",
+   "id": "components-UsersTab:location:field",
    "kind": "element",
    "route": "/tenants/:tenantId",
    "title": "Location",
-   "where": "a customer's page, Users tab",
+   "where": "a customer's page",
    "text": "",
    "highlight": [
     "text:Location"
@@ -2504,11 +2503,11 @@
    "audience": "all"
   },
   {
-   "id": "components-UsersTab:users:cancel:button",
+   "id": "components-UsersTab:cancel:button",
    "kind": "element",
    "route": "/tenants/:tenantId",
    "title": "Cancel",
-   "where": "a customer's page, Users tab",
+   "where": "a customer's page",
    "text": "",
    "highlight": [
     "text:Cancel"
@@ -2784,14 +2783,14 @@
    "audience": "all"
   },
   {
-   "id": "pages-CostsPage:to-pay:heading",
+   "id": "pages-CostsPage:invoices:heading",
    "kind": "element",
    "route": "/costs",
-   "title": "To pay",
+   "title": "Invoices",
    "where": "AWS costs",
    "text": "",
    "highlight": [
-    "help:card:to-pay"
+    "help:card:invoices"
    ],
    "audience": "all"
   },
@@ -2816,18 +2815,6 @@
    "text": "",
    "highlight": [
     "text:Finance"
-   ],
-   "audience": "all"
-  },
-  {
-   "id": "pages-FinancePage:import-from-stripe:button",
-   "kind": "element",
-   "route": "/finance",
-   "title": "Import from Stripe",
-   "where": "Finance",
-   "text": "",
-   "highlight": [
-    "text:Import from Stripe"
    ],
    "audience": "all"
   },
@@ -2976,6 +2963,18 @@
    "audience": "all"
   },
   {
+   "id": "pages-FinancePage:what-the-aws-cost-is-for:heading",
+   "kind": "element",
+   "route": "/finance",
+   "title": "What the AWS cost is for",
+   "where": "Finance",
+   "text": "Not loaded yet",
+   "highlight": [
+    "help:card:what-the-aws-cost-is-for"
+   ],
+   "audience": "all"
+  },
+  {
    "id": "pages-FinancePage:best-margin:heading",
    "kind": "element",
    "route": "/finance",
@@ -3120,6 +3119,18 @@
    "audience": "all"
   },
   {
+   "id": "pages-MailPage:sent:resume-sending:button",
+   "kind": "element",
+   "route": "/mail",
+   "title": "Resume sending",
+   "where": "Mail, Sent tab",
+   "text": "",
+   "highlight": [
+    "text:Resume sending"
+   ],
+   "audience": "all"
+  },
+  {
    "id": "pages-MailPage:brand-template:brand-template:heading",
    "kind": "element",
    "route": "/mail",
@@ -3245,7 +3256,7 @@
    "route": "/tenants/new",
    "title": "Slug",
    "where": "New customer",
-   "text": "10 digits, the dash is added for you",
+   "text": "",
    "highlight": [
     "text:Slug"
    ],
@@ -3257,7 +3268,7 @@
    "route": "/tenants/new",
    "title": "Legal name",
    "where": "New customer",
-   "text": "10 digits, the dash is added for you",
+   "text": "",
    "highlight": [
     "text:Legal name"
    ],
@@ -3269,7 +3280,7 @@
    "route": "/tenants/new",
    "title": "Org. number",
    "where": "New customer",
-   "text": "10 digits, the dash is added for you",
+   "text": "",
    "highlight": [
     "text:Org. number"
    ],
@@ -3281,7 +3292,7 @@
    "route": "/tenants/new",
    "title": "VAT number",
    "where": "New customer",
-   "text": "SE + org. number + 01, filled in from the org. number",
+   "text": "",
    "highlight": [
     "text:VAT number"
    ],
@@ -3329,7 +3340,7 @@
    "route": "/tenants/new",
    "title": "Owner full name",
    "where": "New customer",
-   "text": "Used to sign in",
+   "text": "",
    "highlight": [
     "text:Owner full name"
    ],
@@ -3341,7 +3352,7 @@
    "route": "/tenants/new",
    "title": "Owner business email",
    "where": "New customer",
-   "text": "Used to sign in",
+   "text": "",
    "highlight": [
     "text:Owner business email"
    ],
@@ -3356,66 +3367,6 @@
    "text": "",
    "highlight": [
     "text:Owner phone"
-   ],
-   "audience": "all"
-  },
-  {
-   "id": "pages-NewTenantPage:contact-email:field",
-   "kind": "element",
-   "route": "/tenants/new",
-   "title": "Contact email",
-   "where": "New customer",
-   "text": "Where your invoices to them go",
-   "highlight": [
-    "text:Contact email"
-   ],
-   "audience": "all"
-  },
-  {
-   "id": "pages-NewTenantPage:contact-phone:field",
-   "kind": "element",
-   "route": "/tenants/new",
-   "title": "Contact phone",
-   "where": "New customer",
-   "text": "Where your invoices to them go",
-   "highlight": [
-    "text:Contact phone"
-   ],
-   "audience": "all"
-  },
-  {
-   "id": "pages-NewTenantPage:billing-email:field",
-   "kind": "element",
-   "route": "/tenants/new",
-   "title": "Billing email",
-   "where": "New customer",
-   "text": "Where your invoices to them go",
-   "highlight": [
-    "text:Billing email"
-   ],
-   "audience": "all"
-  },
-  {
-   "id": "pages-NewTenantPage:sender-name:field",
-   "kind": "element",
-   "route": "/tenants/new",
-   "title": "Sender name",
-   "where": "New customer",
-   "text": "Email From name and SMS sender, max 11 chars",
-   "highlight": [
-    "text:Sender name"
-   ],
-   "audience": "all"
-  },
-  {
-   "id": "pages-NewTenantPage:reply-to-email:field",
-   "kind": "element",
-   "route": "/tenants/new",
-   "title": "Reply-to email",
-   "where": "New customer",
-   "text": "Where guests' replies go",
-   "highlight": [
-    "text:Reply-to email"
    ],
    "audience": "all"
   },
@@ -3449,7 +3400,7 @@
    "route": "/tenants/new",
    "title": "Agreement starts (optional)",
    "where": "New customer",
-   "text": "Empty = today",
+   "text": "Start later on the Billing tab.",
    "highlight": [
     "text:Agreement starts (optional)"
    ],
@@ -3504,6 +3455,66 @@
    "audience": "all"
   },
   {
+   "id": "pages-NewTenantPage:contact-email:field",
+   "kind": "element",
+   "route": "/tenants/new",
+   "title": "Contact email",
+   "where": "New customer",
+   "text": "",
+   "highlight": [
+    "text:Contact email"
+   ],
+   "audience": "all"
+  },
+  {
+   "id": "pages-NewTenantPage:contact-phone:field",
+   "kind": "element",
+   "route": "/tenants/new",
+   "title": "Contact phone",
+   "where": "New customer",
+   "text": "",
+   "highlight": [
+    "text:Contact phone"
+   ],
+   "audience": "all"
+  },
+  {
+   "id": "pages-NewTenantPage:billing-email:field",
+   "kind": "element",
+   "route": "/tenants/new",
+   "title": "Billing email",
+   "where": "New customer",
+   "text": "",
+   "highlight": [
+    "text:Billing email"
+   ],
+   "audience": "all"
+  },
+  {
+   "id": "pages-NewTenantPage:sender-name:field",
+   "kind": "element",
+   "route": "/tenants/new",
+   "title": "Sender name",
+   "where": "New customer",
+   "text": "",
+   "highlight": [
+    "text:Sender name"
+   ],
+   "audience": "all"
+  },
+  {
+   "id": "pages-NewTenantPage:reply-to-email:field",
+   "kind": "element",
+   "route": "/tenants/new",
+   "title": "Reply-to email",
+   "where": "New customer",
+   "text": "",
+   "highlight": [
+    "text:Reply-to email"
+   ],
+   "audience": "all"
+  },
+  {
    "id": "pages-NewTenantPage:notes-only-visible-here:field",
    "kind": "element",
    "route": "/tenants/new",
@@ -3536,6 +3547,18 @@
    "text": "",
    "highlight": [
     "text:Operators"
+   ],
+   "audience": "all"
+  },
+  {
+   "id": "pages-OperatorsPage:activity:heading",
+   "kind": "element",
+   "route": "/operators",
+   "title": "Activity",
+   "where": "Operators",
+   "text": "",
+   "highlight": [
+    "help:card:activity"
    ],
    "audience": "all"
   },
@@ -3808,6 +3831,18 @@
    "audience": "all"
   },
   {
+   "id": "pages-TenantPage:at-a-glance:heading",
+   "kind": "element",
+   "route": "/tenants/:tenantId",
+   "title": "At a glance",
+   "where": "a customer's page",
+   "text": "",
+   "highlight": [
+    "help:card:at-a-glance"
+   ],
+   "audience": "all"
+  },
+  {
    "id": "pages-TenantPage:company:heading",
    "kind": "element",
    "route": "/tenants/:tenantId",
@@ -3868,18 +3903,6 @@
    "audience": "all"
   },
   {
-   "id": "pages-TenantPage:at-a-glance:heading",
-   "kind": "element",
-   "route": "/tenants/:tenantId",
-   "title": "At a glance",
-   "where": "a customer's page",
-   "text": "",
-   "highlight": [
-    "help:card:at-a-glance"
-   ],
-   "audience": "all"
-  },
-  {
    "id": "pages-TenantPage:plan:button",
    "kind": "element",
    "route": "/tenants/:tenantId",
@@ -3900,18 +3923,6 @@
    "text": "",
    "highlight": [
     "text:Raise limit and add"
-   ],
-   "audience": "all"
-  },
-  {
-   "id": "pages-TenantPage:name:field",
-   "kind": "element",
-   "route": "/tenants/:tenantId",
-   "title": "Name",
-   "where": "a customer's page",
-   "text": "",
-   "highlight": [
-    "text:Name"
    ],
    "audience": "all"
   },
@@ -3960,18 +3971,6 @@
    "text": "Only for a different company. Empty = the customer's account.",
    "highlight": [
     "text:Separate Stripe account"
-   ],
-   "audience": "all"
-  },
-  {
-   "id": "pages-TenantPage:cancel:button",
-   "kind": "element",
-   "route": "/tenants/:tenantId",
-   "title": "Cancel",
-   "where": "a customer's page",
-   "text": "",
-   "highlight": [
-    "text:Cancel"
    ],
    "audience": "all"
   },
@@ -4144,23 +4143,35 @@
    "audience": "all"
   },
   {
-   "id": "pages-TenantPage:activity:activity-latest-25:heading",
+   "id": "pages-TenantPage:activity:activity:heading",
    "kind": "element",
    "route": "/tenants/:tenantId",
-   "title": "Activity (latest 25)",
+   "title": "Activity",
    "where": "a customer's page, Activity tab",
-   "text": "Nothing yet.",
+   "text": "",
    "highlight": [
-    "help:card:activity-latest-25"
+    "help:card:activity"
    ],
    "audience": "all"
   },
   {
-   "id": "pages-TenantPage:suspend-or-offboard:resume-customer:button",
+   "id": "pages-TenantPage:run-offboarding-again:button",
+   "kind": "element",
+   "route": "/tenants/:tenantId",
+   "title": "Run offboarding again",
+   "where": "a customer's page",
+   "text": "",
+   "highlight": [
+    "text:Run offboarding again"
+   ],
+   "audience": "all"
+  },
+  {
+   "id": "pages-TenantPage:resume-customer:button",
    "kind": "element",
    "route": "/tenants/:tenantId",
    "title": "Resume customer",
-   "where": "a customer's page, Suspend or offboard tab",
+   "where": "a customer's page",
    "text": "",
    "highlight": [
     "text:Resume customer"
@@ -4168,11 +4179,11 @@
    "audience": "all"
   },
   {
-   "id": "pages-TenantPage:suspend-or-offboard:re-apply-suspension:button",
+   "id": "pages-TenantPage:re-apply-suspension:button",
    "kind": "element",
    "route": "/tenants/:tenantId",
    "title": "Re-apply suspension",
-   "where": "a customer's page, Suspend or offboard tab",
+   "where": "a customer's page",
    "text": "",
    "highlight": [
     "text:Re-apply suspension"
@@ -4180,11 +4191,11 @@
    "audience": "all"
   },
   {
-   "id": "pages-TenantPage:suspend-or-offboard:reason-kept-in-the-activity-log:field",
+   "id": "pages-TenantPage:reason-kept-in-the-activity-log:field",
    "kind": "element",
    "route": "/tenants/:tenantId",
    "title": "Reason (kept in the activity log)",
-   "where": "a customer's page, Suspend or offboard tab",
+   "where": "a customer's page",
    "text": "",
    "highlight": [
     "text:Reason (kept in the activity log)"
@@ -4192,11 +4203,11 @@
    "audience": "all"
   },
   {
-   "id": "pages-TenantPage:suspend-or-offboard:suspend-customer:button",
+   "id": "pages-TenantPage:suspend-customer:button",
    "kind": "element",
    "route": "/tenants/:tenantId",
    "title": "Suspend customer",
-   "where": "a customer's page, Suspend or offboard tab",
+   "where": "a customer's page",
    "text": "",
    "highlight": [
     "text:Suspend customer"
@@ -4204,11 +4215,11 @@
    "audience": "all"
   },
   {
-   "id": "pages-TenantPage:suspend-or-offboard:offboard-customer:heading",
+   "id": "pages-TenantPage:offboard-customer:heading",
    "kind": "element",
    "route": "/tenants/:tenantId",
    "title": "Offboard customer",
-   "where": "a customer's page, Suspend or offboard tab",
+   "where": "a customer's page",
    "text": "",
    "highlight": [
     "help:card:offboard-customer"
@@ -4216,11 +4227,11 @@
    "audience": "all"
   },
   {
-   "id": "pages-TenantPage:suspend-or-offboard:restore-customer:heading",
+   "id": "pages-TenantPage:restore-customer:heading",
    "kind": "element",
    "route": "/tenants/:tenantId",
    "title": "Restore customer",
-   "where": "a customer's page, Suspend or offboard tab",
+   "where": "a customer's page",
    "text": "",
    "highlight": [
     "help:card:restore-customer"
@@ -4228,11 +4239,11 @@
    "audience": "all"
   },
   {
-   "id": "pages-TenantPage:suspend-or-offboard:customer-deleted:heading",
+   "id": "pages-TenantPage:customer-deleted:heading",
    "kind": "element",
    "route": "/tenants/:tenantId",
    "title": "Customer deleted",
-   "where": "a customer's page, Suspend or offboard tab",
+   "where": "a customer's page",
    "text": "",
    "highlight": [
     "help:card:customer-deleted"
@@ -4240,11 +4251,11 @@
    "audience": "all"
   },
   {
-   "id": "pages-TenantPage:suspend-or-offboard:delete-customer:heading",
+   "id": "pages-TenantPage:delete-customer:heading",
    "kind": "element",
    "route": "/tenants/:tenantId",
    "title": "Delete customer",
-   "where": "a customer's page, Suspend or offboard tab",
+   "where": "a customer's page",
    "text": "",
    "highlight": [
     "help:card:delete-customer"
@@ -4512,18 +4523,6 @@
    "text": "",
    "highlight": [
     "text:Website"
-   ],
-   "audience": "all"
-  },
-  {
-   "id": "pages-WebsitePage:export-daily-csv:button",
-   "kind": "element",
-   "route": "/website",
-   "title": "Export daily (CSV)",
-   "where": "Website",
-   "text": "",
-   "highlight": [
-    "text:Export daily (CSV)"
    ],
    "audience": "all"
   }

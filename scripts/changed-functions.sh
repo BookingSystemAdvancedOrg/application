@@ -10,10 +10,11 @@
 # the push happened to touch it. The pipeline tags every image it pushes
 # with the commit it was built from, so the image behind the "live" alias
 # says which commit is live, and git says whether functions/<name>/,
-# shared/ or requirements.txt differ between that commit and HEAD. That
-# also covers a push whose release failed, a redeploy of an older commit
-# and a configuration release from the infrastructure repo (the image keeps
-# its commit tag in ECR).
+# requirements.txt or a file under shared/ that the function reaches
+# (scripts/function_deps.py, at HEAD or at the live commit) differ between
+# that commit and HEAD. That also covers a push whose release failed, a
+# redeploy of an older commit and a configuration release from the
+# infrastructure repo (the image keeps its commit tag in ECR).
 #
 # Released regardless (always the safe side):
 #   - --all or RELEASE_ALL=true: the "all" input of a manual run, and every
@@ -24,9 +25,11 @@
 #     by hand
 #   - the live commit is not in this clone (shallow clone, rewritten history)
 #   - the function, its alias or its image cannot be read
+#   - shared/ changed and: a file there that is not Python changed, or the
+#     function's list of shared files is empty or cannot be made
 #
-# Needs git with the full history (actions/checkout fetch-depth: 0), jq, and
-# AWS credentials for the environment (lambda:GetFunction on the alias,
+# Needs git with the full history (actions/checkout fetch-depth: 0), jq,
+# python3 and AWS credentials for the environment (lambda:GetFunction on the alias,
 # ecr:DescribeImages). Environment: ENVIRONMENT (dev|prod), RELEASE_ALL
 # (true|false), ALIAS (default live), PARALLEL (lookups at a time, 8).
 set -euo pipefail
@@ -36,9 +39,7 @@ RELEASE_ALL="${RELEASE_ALL:-false}"
 OUTPUT="functions.txt"
 ALIAS="${ALIAS:-live}"
 PARALLEL="${PARALLEL:-8}"
-# Paths outside functions/<name>/ that every image contains: a change here
-# releases every function.
-SHARED_PATHS="shared requirements.txt"
+DEPS="$(cd "$(dirname "$0")" && pwd)/function_deps.py"
 
 while [ $# -gt 0 ]; do
   case "$1" in
@@ -96,13 +97,50 @@ decide() {
     return 0
   fi
   rc=0
-  # shellcheck disable=SC2086
-  git diff --quiet "$base" HEAD -- "functions/$fn" $SHARED_PATHS || rc=$?
+  git diff --quiet "$base" HEAD -- "functions/$fn" requirements.txt || rc=$?
   case "$rc" in
-    0) echo "$fn skip v$version same-as-${base:0:7}" ;;
+    0) shared_verdict "$fn" "$base" "$version" ;;
     1) echo "$fn release v$version changed-since-${base:0:7}" ;;
     *) echo "$fn release v$version git-diff-failed" ;;
   esac
+}
+
+# The function's own files are as they were at $base: does it need shared/?
+shared_verdict() {
+  local fn="$1" base="$2" version="$3" changed data head old tmp hit
+  local unused="$fn skip v$version unused-shared-change-since-${base:0:7}"
+  if ! changed=$(git diff --name-only --no-renames "$base" HEAD -- shared); then
+    echo "$fn release v$version git-diff-failed"
+    return 0
+  fi
+  if [ -z "$changed" ]; then
+    echo "$fn skip v$version same-as-${base:0:7}"
+    return 0
+  fi
+  if ! grep -q '^COPY shared' "functions/$fn/Dockerfile"; then
+    echo "$unused"
+    return 0
+  fi
+  data=$(grep -v '\.py$' <<<"$changed" | head -n 1) || true
+  if [ -n "$data" ]; then
+    echo "$fn release v$version shared-data-changed:$data"
+    return 0
+  fi
+  # The list at HEAD plus the list at the live commit.
+  tmp=$(mktemp -d)
+  if head=$(python3 "$DEPS" "$fn") && [ -n "$head" ] \
+      && git archive "$base" shared "functions/$fn" | tar -x -C "$tmp" \
+      && old=$(python3 "$DEPS" "$fn" --root "$tmp") && [ -n "$old" ]; then
+    hit=$(grep -Fx -f <(printf '%s\n' "$head" "$old") <<<"$changed" | head -n 1) || true
+    if [ -n "$hit" ]; then
+      echo "$fn release v$version needs-$hit"
+    else
+      echo "$unused"
+    fi
+  else
+    echo "$fn release v$version shared-list-unavailable"
+  fi
+  rm -rf "$tmp"
 }
 
 decisions=$(mktemp)
@@ -110,8 +148,8 @@ trap 'rm -f "$decisions"' EXIT
 if [ "$RELEASE_ALL" = true ]; then
   for fn in "${functions[@]}"; do echo "$fn release - all-requested"; done > "$decisions"
 else
-  export -f decide
-  export ENVIRONMENT ALIAS SHARED_PATHS
+  export -f decide shared_verdict
+  export ENVIRONMENT ALIAS DEPS
   printf '%s\n' "${functions[@]}" \
     | xargs -r -P "$PARALLEL" -I{} bash -c 'set -uo pipefail; decide "$1"' _ {} > "$decisions"
 fi
@@ -123,6 +161,11 @@ table=$( { printf '%-28s %-8s %-6s %s\n' FUNCTION DECISION LIVE REASON
 echo "$table"
 released=$(wc -l < "$OUTPUT" | tr -d ' ')
 echo "$released of ${#functions[@]} functions to build and release -> $OUTPUT"
+# The rule before this one released on any change under shared/: show the difference.
+unused=$(awk '$4 ~ /^unused-shared-change/ { print $1 }' "$decisions" | tr '\n' ' ')
+skipped=$(wc -w <<<"$unused" | tr -d ' ')
+compare="Releasing on any shared/ change would have picked $((released + skipped)); skipped as unaffected: ${unused:-none}"
+echo "$compare"
 if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
-  { echo "### Functions to release: $released of ${#functions[@]}"; echo; echo '```'; echo "$table"; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+  { echo "### Functions to release: $released of ${#functions[@]}"; echo; echo '```'; echo "$table"; echo '```'; echo "$compare"; } >> "$GITHUB_STEP_SUMMARY"
 fi

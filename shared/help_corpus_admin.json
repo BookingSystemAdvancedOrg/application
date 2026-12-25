@@ -28,6 +28,7 @@
   "/hjalp",
   "/ladda-ner",
   "/avtal",
+  "/konto",
   "/settings/payments"
  ],
  "docs": [
@@ -1171,8 +1172,11 @@
    "answer": "Hinner köket inte med kan du pausa nya beställningar en stund. Beställningar som redan har kommit in påverkas inte.",
    "steps": [
     "Öppna Beställningar och fliken Beställningar.",
-    "Tryck Pausa beställningar och välj hur länge (15, 30, 60 eller 120 minuter).",
-    "Tryck Ta emot beställningar igen när ni är redo."
+    "Tryck Pausa på raden högst upp, där det står Öppet, och välj hur länge (15, 30, 60 eller 120 minuter).",
+    "Tryck Öppna igen på samma rad när ni är redo."
+   ],
+   "highlight": [
+    "help:bestallningar:pausa"
    ],
    "actions": [
     {
@@ -1182,6 +1186,34 @@
      "query": {
       "vy": "ordrar"
      }
+    }
+   ],
+   "kind": "guide"
+  },
+  {
+   "id": "koksskarm-helskarm",
+   "route": "/bestallningar/kok",
+   "title": "Köksskärmen i helskärm",
+   "audience": "all",
+   "feature": "ordering",
+   "keywords": [
+    "helskärm",
+    "köksskärm helskärm",
+    "kökets surfplatta",
+    "stäng helskärm",
+    "skärmen slocknar"
+   ],
+   "answer": "I helskärm visar köksskärmen bara stationen, klockan och bongarna. Nya beställningar hörs, och skärmen hålls tänd när enheten tillåter det.",
+   "steps": [
+    "Öppna Beställningar och fliken Köksskärm.",
+    "Tryck Helskärm.",
+    "Tryck på krysset uppe till höger för att stänga."
+   ],
+   "actions": [
+    {
+     "id": "koksskarm-helskarm-open",
+     "label": "Öppna helskärm",
+     "to": "/bestallningar/kok"
     }
    ],
    "kind": "guide"
@@ -1811,7 +1843,7 @@
    "answer": "Ägaren svarar på en förfrågan med en offert. Kunden signerar först, sedan signerar ägaren med BankID. Då är avtalet bindande.",
    "steps": [
     "Öppna Catering och tryck på förfrågan.",
-    "Justera raderna, rabatt, leverans, antal bleck och moms. Lägg till från cateringmenyn vid behov.",
+    "Justera raderna, rabatt, leverans, antal bleck och moms. Lägg till från cateringmenyn vid behov. Är offerten redan skickad: tryck Ändra offerten först.",
     "Kolla Datum: Leverans, Sista dag att signera och (företag) Fakturan ska vara betald senast.",
     "Tryck Skicka offerten (eller Spara utkast). Kunden får den direkt och signerar först.",
     "När kunden har signerat får ni sms och mejl. Öppna förfrågan och tryck Signera med BankID. Då är avtalet bindande.",
@@ -1869,9 +1901,9 @@
     "paket",
     "allergener"
    ],
-   "answer": "Om gästerna ser cateringkalkylen, beställningsregler, leveranspriser och cateringmenyn ställer ägaren in under Catering, Inställningar och rabatter.",
+   "answer": "Om gästerna ser cateringkalkylen, beställningsregler, leveranspriser och cateringmenyn ställer ägaren in under Catering, Inställningar.",
    "steps": [
-    "Öppna Catering och tryck Inställningar och rabatter.",
+    "Öppna Catering och tryck Inställningar.",
     "Slå på Visa kalkylen för kunder på webbplatsen.",
     "Gå igenom korten (beställningsregler, leveranspris, moms och servering med flera) och tryck Spara inställningar.",
     "Lägg till rätter och paket under cateringmenyn med Ny rätt och Nytt paket."
@@ -1899,7 +1931,7 @@
    ],
    "answer": "Rabatt efter antal gäster lägger ägaren upp som rabattnivåer.",
    "steps": [
-    "Öppna Catering och tryck Inställningar och rabatter.",
+    "Öppna Catering och tryck Inställningar.",
     "Tryck Ny rabattnivå.",
     "Fyll i namn, från och till antal gäster och Rabatt (%).",
     "Tryck Spara nivå."
@@ -3193,6 +3225,42 @@
    "kind": "guide"
   },
   {
+   "id": "app-pa-telefonen",
+   "route": "/installningar",
+   "title": "Booqy på telefonens hemskärm",
+   "audience": "all",
+   "keywords": [
+    "hemskärm",
+    "hemskärmen",
+    "startskärm",
+    "startskärmen",
+    "telefon app",
+    "app på telefonen",
+    "app i mobilen",
+    "mobilapp",
+    "iphone",
+    "ipad",
+    "android",
+    "samsung",
+    "lägg till på hemskärmen"
+   ],
+   "answer": "Lägg Booqy på telefonens hemskärm så öppnas det som en egen app. Guiden visar ett steg i taget för just din telefon och webbläsare.",
+   "steps": [
+    "Öppna Booqy Admin i webbläsaren på telefonen.",
+    "Tryck på Visa hur på Översikt, eller på Installera appen i menyn.",
+    "Följ stegen, öppna Booqy från hemskärmen och logga in en gång."
+   ],
+   "actions": [
+    {
+     "id": "app-pa-telefonen-open",
+     "label": "Visa hur",
+     "to": "/installningar",
+     "hash": "skrivbordsappen"
+    }
+   ],
+   "kind": "guide"
+  },
+  {
    "id": "ladda-ner-appen",
    "route": "/installningar",
    "title": "Skrivbordsappen",
@@ -3208,7 +3276,7 @@
     "windows",
     "linux"
    ],
-   "answer": "Booqy Admin finns som app för Mac, Windows och Linux, med samma inloggning som här. Ladda ner appen längst ned i vänstermenyn öppnar Inställningar, Den här enheten, Appen. Där markeras filen för din dator när den går att avgöra säkert.",
+   "answer": "Booqy Admin finns som app för telefonen, Mac, Windows och Linux, med samma inloggning som här. På telefonen trycker du på Installera appen i menyn. På datorn: Ladda ner appen längst ned i vänstermenyn öppnar Inställningar, Den här enheten, Appen. Där markeras filen för din dator när den går att avgöra säkert.",
    "steps": [
     "Öppna Ladda ner appen längst ned i vänstermenyn.",
     "Ladda ner filen som rekommenderas för din dator, eller välj i listan.",
@@ -3249,6 +3317,39 @@
      "id": "avtal-open",
      "label": "Öppna avtalet",
      "to": "/avtal"
+    }
+   ],
+   "kind": "guide"
+  },
+  {
+   "id": "mitt-konto",
+   "route": "/konto",
+   "title": "Tvåstegsinloggning i Mitt konto",
+   "audience": "all",
+   "keywords": [
+    "tvåstegsinloggning",
+    "tvåstegsverifiering",
+    "tvåfaktor",
+    "2fa",
+    "autentiseringsapp",
+    "engångskod",
+    "mitt konto",
+    "tappat telefonen",
+    "säker inloggning"
+   ],
+   "answer": "Tvåstegsinloggning är valfritt. När det är på skriver du lösenordet och sedan en sexsiffrig kod från en autentiseringsapp på telefonen. Har du tappat bort telefonen kan Booqy stänga av koden åt dig.",
+   "steps": [
+    "Tryck på ditt namn längst ned i vänstermenyn. På telefonen: Mer, sedan Mitt konto.",
+    "Slå på Tvåstegsinloggning.",
+    "Skanna QR-koden med autentiseringsappen, eller tryck Öppna i appen på telefonen.",
+    "Skriv koden som syns i appen och ditt lösenord, och tryck Slå på.",
+    "Stänga av: samma reglage, med lösenordet och en kod."
+   ],
+   "actions": [
+    {
+     "id": "mitt-konto-open",
+     "label": "Öppna Mitt konto",
+     "to": "/konto"
     }
    ],
    "kind": "guide"
@@ -3476,15 +3577,18 @@
     "dagens",
     "gäster hade vi"
    ],
-   "answer": "Gäster idag står överst på Statistik, under Idag.",
+   "answer": "Välj perioden Idag på Statistik. Gäster står överst.",
    "steps": [],
    "actions": [
     {
      "id": "live-gaster-idag-open",
      "label": "Visa på Statistik",
      "to": "/statistik",
+     "query": {
+      "period": "today"
+     },
      "highlight": [
-      "help:kpi:gaster-idag"
+      "help:kpi:gaster"
      ]
     }
    ],
@@ -3513,15 +3617,18 @@
     "hur många bokningar",
     "bokningar hade vi"
    ],
-   "answer": "Bokningar idag står överst på Statistik, under Idag.",
+   "answer": "Välj perioden Idag på Statistik. Bokningar står överst.",
    "steps": [],
    "actions": [
     {
      "id": "live-bokningar-idag-open",
      "label": "Visa på Statistik",
      "to": "/statistik",
+     "query": {
+      "period": "today"
+     },
      "highlight": [
-      "help:kpi:bokningar-idag"
+      "help:kpi:bokningar"
      ]
     }
    ],
@@ -3535,7 +3642,7 @@
   },
   {
    "id": "live-har-kommit",
-   "route": "/statistik",
+   "route": "/bokningar",
    "title": "Har kommit idag",
    "audience": "all",
    "feature": "reservations",
@@ -3549,16 +3656,13 @@
     "dag",
     "dagens"
    ],
-   "answer": "Har kommit står överst på Statistik, under Idag.",
+   "answer": "Vilka som har kommit ser du i dagens lista på Bokningar.",
    "steps": [],
    "actions": [
     {
      "id": "live-har-kommit-open",
-     "label": "Visa på Statistik",
-     "to": "/statistik",
-     "highlight": [
-      "help:kpi:har-kommit"
-     ]
+     "label": "Visa på Bokningar",
+     "to": "/bokningar"
     }
    ],
    "live": {
@@ -3585,15 +3689,18 @@
     "dag",
     "dagens"
    ],
-   "answer": "Beläggning idag står överst på Statistik, under Idag.",
+   "answer": "Välj perioden Idag på Statistik. Beläggning står överst.",
    "steps": [],
    "actions": [
     {
      "id": "live-belaggning-idag-open",
      "label": "Visa på Statistik",
      "to": "/statistik",
+     "query": {
+      "period": "today"
+     },
      "highlight": [
-      "help:kpi:belaggning-idag"
+      "help:kpi:belaggning"
      ]
     }
    ],
@@ -3619,15 +3726,18 @@
     "dag",
     "dagens"
    ],
-   "answer": "Uteblivna finns på Statistik.",
+   "answer": "Välj perioden Idag på Statistik. Uteblivna står överst.",
    "steps": [],
    "actions": [
     {
      "id": "live-uteblev-idag-open",
      "label": "Visa på Statistik",
      "to": "/statistik",
+     "query": {
+      "period": "today"
+     },
      "highlight": [
-      "help:kpi:bokningar-idag"
+      "help:kpi:uteblivna"
      ]
     }
    ],
@@ -4323,18 +4433,16 @@
    "audience": "all"
   },
   {
-   "id": "features-bestallningar-BestallningarPage:pausa-bestallningar:field",
+   "id": "features-appinstall-InstallGuide:lagg-booqy-pa-hemskarmen:heading",
    "kind": "element",
-   "route": "/bestallningar",
-   "title": "Pausa beställningar",
-   "where": "Beställningar",
+   "route": "/",
+   "title": "Lägg Booqy på hemskärmen",
+   "where": "Översikt",
    "text": "",
    "highlight": [
-    "text:Pausa beställningar"
+    "text:Lägg Booqy på hemskärmen"
    ],
-   "audience": "all",
-   "feature": "ordering",
-   "area": "bestallningar"
+   "audience": "all"
   },
   {
    "id": "features-bestallningar-BestallningarPage:visa:field",
@@ -4351,14 +4459,28 @@
    "area": "bestallningar"
   },
   {
-   "id": "features-bestallningar-BestallningarPage:ny-bordsbestallning:button",
+   "id": "features-bestallningar-BestallningarPage:omsattning-idag:kpi",
    "kind": "element",
    "route": "/bestallningar",
-   "title": "Ny bordsbeställning",
+   "title": "Omsättning idag",
    "where": "Beställningar",
    "text": "",
    "highlight": [
-    "text:Ny bordsbeställning"
+    "help:kpi:omsattning-idag"
+   ],
+   "audience": "all",
+   "feature": "ordering",
+   "area": "bestallningar"
+  },
+  {
+   "id": "features-bestallningar-PrinterFault:visa-bongar:button",
+   "kind": "element",
+   "route": "/bestallningar",
+   "title": "Visa bongar",
+   "where": "Beställningar",
+   "text": "",
+   "highlight": [
+    "text:Visa bongar"
    ],
    "audience": "all",
    "feature": "ordering",
@@ -4367,7 +4489,7 @@
   {
    "id": "features-bestallningar-table-order-SeatConfirm:har-gatt:button",
    "kind": "element",
-   "route": "/bestallningar",
+   "route": "/bestallningar/bord/ny",
    "title": "Har gått",
    "where": "Beställningar",
    "text": "",
@@ -4381,7 +4503,7 @@
   {
    "id": "features-bestallningar-table-order-SeatConfirm:fel-bord:button",
    "kind": "element",
-   "route": "/bestallningar",
+   "route": "/bestallningar/bord/ny",
    "title": "Fel bord",
    "where": "Beställningar",
    "text": "",
@@ -4395,7 +4517,7 @@
   {
    "id": "features-bestallningar-table-order-SeatConfirm:byta-gast:heading",
    "kind": "element",
-   "route": "/bestallningar",
+   "route": "/bestallningar/bord/ny",
    "title": "Byta gäst?",
    "where": "Beställningar",
    "text": "",
@@ -4409,12 +4531,54 @@
   {
    "id": "features-bestallningar-table-order-SeatConfirm:slang-ratterna-och-byt:button",
    "kind": "element",
-   "route": "/bestallningar",
+   "route": "/bestallningar/bord/ny",
    "title": "Släng rätterna och byt",
    "where": "Beställningar",
    "text": "",
    "highlight": [
     "text:Släng rätterna och byt"
+   ],
+   "audience": "all",
+   "feature": "ordering",
+   "area": "bestallningar"
+  },
+  {
+   "id": "features-bestallningar-table-order-TableKeypad:radera:button",
+   "kind": "element",
+   "route": "/bestallningar/bord/ny",
+   "title": "Radera",
+   "where": "Beställningar",
+   "text": "",
+   "highlight": [
+    "text:Radera"
+   ],
+   "audience": "all",
+   "feature": "ordering",
+   "area": "bestallningar"
+  },
+  {
+   "id": "features-bestallningar-table-order-TablePicker:valj-bord:heading",
+   "kind": "element",
+   "route": "/bestallningar/bord/ny",
+   "title": "Välj bord",
+   "where": "Beställningar",
+   "text": "",
+   "highlight": [
+    "text:Välj bord"
+   ],
+   "audience": "all",
+   "feature": "ordering",
+   "area": "bestallningar"
+  },
+  {
+   "id": "features-bestallningar-table-order-TakeOrderPage:slang-ratterna:button",
+   "kind": "element",
+   "route": "/bestallningar/bord/ny",
+   "title": "Släng rätterna",
+   "where": "Beställningar",
+   "text": "",
+   "highlight": [
+    "text:Släng rätterna"
    ],
    "audience": "all",
    "feature": "ordering",
@@ -4519,6 +4683,20 @@
    "area": "bestallningar"
   },
   {
+   "id": "features-bestallningar-tables-board-TablesBoard:ny-bordsbestallning:button",
+   "kind": "element",
+   "route": "/bestallningar",
+   "title": "Ny bordsbeställning",
+   "where": "Beställningar",
+   "text": "",
+   "highlight": [
+    "text:Ny bordsbeställning"
+   ],
+   "audience": "all",
+   "feature": "ordering",
+   "area": "bestallningar"
+  },
+  {
    "id": "features-bestallningar-tables-board-VoidDialog:notering:field",
    "kind": "element",
    "route": "/bestallningar",
@@ -4541,90 +4719,6 @@
    "text": "",
    "highlight": [
     "text:Ny bokning"
-   ],
-   "audience": "all",
-   "feature": "reservations",
-   "area": "bokningar"
-  },
-  {
-   "id": "features-bokningar-NewReservationModal:antal-personer:field",
-   "kind": "element",
-   "route": "/bokningar/ny",
-   "title": "Antal personer",
-   "where": "Bokningar",
-   "text": "",
-   "highlight": [
-    "text:Antal personer"
-   ],
-   "audience": "all",
-   "feature": "reservations",
-   "area": "bokningar"
-  },
-  {
-   "id": "features-bokningar-NewReservationModal:namn:field",
-   "kind": "element",
-   "route": "/bokningar/ny",
-   "title": "Namn",
-   "where": "Bokningar",
-   "text": "",
-   "highlight": [
-    "text:Namn"
-   ],
-   "audience": "all",
-   "feature": "reservations",
-   "area": "bokningar"
-  },
-  {
-   "id": "features-bokningar-NewReservationModal:telefon:field",
-   "kind": "element",
-   "route": "/bokningar/ny",
-   "title": "Telefon",
-   "where": "Bokningar",
-   "text": "",
-   "highlight": [
-    "text:Telefon"
-   ],
-   "audience": "all",
-   "feature": "reservations",
-   "area": "bokningar"
-  },
-  {
-   "id": "features-bokningar-NewReservationModal:telefon-valfritt:field",
-   "kind": "element",
-   "route": "/bokningar/ny",
-   "title": "Telefon (valfritt)",
-   "where": "Bokningar",
-   "text": "",
-   "highlight": [
-    "text:Telefon (valfritt)"
-   ],
-   "audience": "all",
-   "feature": "reservations",
-   "area": "bokningar"
-  },
-  {
-   "id": "features-bokningar-NewReservationModal:e-post-valfritt:field",
-   "kind": "element",
-   "route": "/bokningar/ny",
-   "title": "E-post (valfritt)",
-   "where": "Bokningar",
-   "text": "",
-   "highlight": [
-    "text:E-post (valfritt)"
-   ],
-   "audience": "all",
-   "feature": "reservations",
-   "area": "bokningar"
-  },
-  {
-   "id": "features-bokningar-NewReservationModal:anteckning-valfritt:field",
-   "kind": "element",
-   "route": "/bokningar/ny",
-   "title": "Anteckning (valfritt)",
-   "where": "Bokningar",
-   "text": "",
-   "highlight": [
-    "text:Anteckning (valfritt)"
    ],
    "audience": "all",
    "feature": "reservations",
@@ -4695,20 +4789,6 @@
    "text": "Borden släpps. Gästen debiteras inte.",
    "highlight": [
     "text:Avboka bokningen"
-   ],
-   "audience": "all",
-   "feature": "reservations",
-   "area": "bokningar"
-  },
-  {
-   "id": "features-bokningar-ReservationModal:stang:button",
-   "kind": "element",
-   "route": "/bokningar",
-   "title": "Stäng",
-   "where": "Bokningar",
-   "text": "",
-   "highlight": [
-    "text:Stäng"
    ],
    "audience": "all",
    "feature": "reservations",
@@ -4869,18 +4949,102 @@
    "area": "bokningar"
   },
   {
-   "id": "features-catering-CateringPage:forfragningar-och-bestallningar:heading",
+   "id": "features-bokningar-StaffBookingFields:antal-personer:field",
    "kind": "element",
-   "route": "/catering",
-   "title": "Förfrågningar och beställningar",
-   "where": "Catering",
+   "route": "/bokningar/ny",
+   "title": "Antal personer",
+   "where": "Bokningar",
    "text": "",
    "highlight": [
-    "text:Förfrågningar och beställningar"
+    "text:Antal personer"
    ],
    "audience": "all",
-   "feature": "catering",
-   "area": "catering"
+   "feature": "reservations",
+   "area": "bokningar"
+  },
+  {
+   "id": "features-bokningar-StaffBookingFields:telefon:field",
+   "kind": "element",
+   "route": "/bokningar/ny",
+   "title": "Telefon",
+   "where": "Bokningar",
+   "text": "",
+   "highlight": [
+    "text:Telefon"
+   ],
+   "audience": "all",
+   "feature": "reservations",
+   "area": "bokningar"
+  },
+  {
+   "id": "features-bokningar-StaffBookingFields:telefon-valfritt:field",
+   "kind": "element",
+   "route": "/bokningar/ny",
+   "title": "Telefon (valfritt)",
+   "where": "Bokningar",
+   "text": "",
+   "highlight": [
+    "text:Telefon (valfritt)"
+   ],
+   "audience": "all",
+   "feature": "reservations",
+   "area": "bokningar"
+  },
+  {
+   "id": "features-bokningar-StaffBookingFields:e-post-valfritt:field",
+   "kind": "element",
+   "route": "/bokningar/ny",
+   "title": "E-post (valfritt)",
+   "where": "Bokningar",
+   "text": "",
+   "highlight": [
+    "text:E-post (valfritt)"
+   ],
+   "audience": "all",
+   "feature": "reservations",
+   "area": "bokningar"
+  },
+  {
+   "id": "features-bokningar-StaffBookingFields:anteckning-valfritt:field",
+   "kind": "element",
+   "route": "/bokningar/ny",
+   "title": "Anteckning (valfritt)",
+   "where": "Bokningar",
+   "text": "",
+   "highlight": [
+    "text:Anteckning (valfritt)"
+   ],
+   "audience": "all",
+   "feature": "reservations",
+   "area": "bokningar"
+  },
+  {
+   "id": "features-bokningar-StaffBookingFields:namn:field",
+   "kind": "element",
+   "route": "/bokningar/ny",
+   "title": "Namn",
+   "where": "Bokningar",
+   "text": "",
+   "highlight": [
+    "text:Namn"
+   ],
+   "audience": "all",
+   "feature": "reservations",
+   "area": "bokningar"
+  },
+  {
+   "id": "features-bokningar-StaffBookingFields:fler-uppgifter:button",
+   "kind": "element",
+   "route": "/bokningar/ny",
+   "title": "Fler uppgifter",
+   "where": "Bokningar",
+   "text": "",
+   "highlight": [
+    "text:Fler uppgifter"
+   ],
+   "audience": "all",
+   "feature": "reservations",
+   "area": "bokningar"
   },
   {
    "id": "features-cateringkalkyl-CateringDishModal:namn:field",
@@ -4935,32 +5099,6 @@
    "feature": "catering"
   },
   {
-   "id": "features-cateringkalkyl-CateringMenuCard:ratter:heading",
-   "kind": "element",
-   "route": "/cateringkalkyl",
-   "title": "Rätter",
-   "where": "Cateringinställningar",
-   "text": "",
-   "highlight": [
-    "text:Rätter"
-   ],
-   "audience": "owner",
-   "feature": "catering"
-  },
-  {
-   "id": "features-cateringkalkyl-CateringMenuCard:paket:heading",
-   "kind": "element",
-   "route": "/cateringkalkyl",
-   "title": "Paket",
-   "where": "Cateringinställningar",
-   "text": "",
-   "highlight": [
-    "text:Paket"
-   ],
-   "audience": "owner",
-   "feature": "catering"
-  },
-  {
    "id": "features-cateringkalkyl-CateringMenuCard:beskrivning-valfri:field",
    "kind": "element",
    "route": "/cateringkalkyl",
@@ -5000,40 +5138,14 @@
    "feature": "catering"
   },
   {
-   "id": "features-cateringkalkyl-CateringkalkylPage:cateringkalkyl:page",
+   "id": "features-cateringkalkyl-CateringkalkylPage:cateringinstallningar:page",
    "kind": "page",
    "route": "/cateringkalkyl",
-   "title": "Cateringkalkyl",
+   "title": "Cateringinställningar",
    "where": "Cateringinställningar",
    "text": "Bara ägaren kan ändra",
    "highlight": [
-    "text:Cateringkalkyl"
-   ],
-   "audience": "owner",
-   "feature": "catering"
-  },
-  {
-   "id": "features-cateringkalkyl-CateringkalkylPage:catering-pa-webbplatsen:heading",
-   "kind": "element",
-   "route": "/cateringkalkyl",
-   "title": "Catering på webbplatsen",
-   "where": "Cateringinställningar",
-   "text": "",
-   "highlight": [
-    "text:Catering på webbplatsen"
-   ],
-   "audience": "owner",
-   "feature": "catering"
-  },
-  {
-   "id": "features-cateringkalkyl-CateringkalkylPage:hogsta-antal-portioner-totalt:field",
-   "kind": "element",
-   "route": "/cateringkalkyl",
-   "title": "Högsta antal portioner (totalt)",
-   "where": "Cateringinställningar",
-   "text": "",
-   "highlight": [
-    "text:Högsta antal portioner (totalt)"
+    "text:Cateringinställningar"
    ],
    "audience": "owner",
    "feature": "catering"
@@ -5052,6 +5164,19 @@
    "feature": "catering"
   },
   {
+   "id": "features-cateringkalkyl-CateringkalkylPage:hogsta-antal-portioner-totalt:field",
+   "kind": "element",
+   "route": "/cateringkalkyl",
+   "title": "Högsta antal portioner (totalt)",
+   "where": "Cateringinställningar",
+   "text": "",
+   "highlight": [
+    "text:Högsta antal portioner (totalt)"
+   ],
+   "audience": "owner",
+   "feature": "catering"
+  },
+  {
    "id": "features-cateringkalkyl-CateringkalkylPage:framforhallning-dagar:field",
    "kind": "element",
    "route": "/cateringkalkyl",
@@ -5065,14 +5190,14 @@
    "feature": "catering"
   },
   {
-   "id": "features-cateringkalkyl-CateringkalkylPage:rabatten-galler:field",
+   "id": "features-cateringkalkyl-CateringkalkylPage:avhamtning-och-leverans:heading",
    "kind": "element",
    "route": "/cateringkalkyl",
-   "title": "Rabatten gäller",
+   "title": "Avhämtning och leverans",
    "where": "Cateringinställningar",
    "text": "",
    "highlight": [
-    "text:Rabatten gäller"
+    "text:Avhämtning och leverans"
    ],
    "audience": "owner",
    "feature": "catering"
@@ -5104,32 +5229,6 @@
    "feature": "catering"
   },
   {
-   "id": "features-cateringkalkyl-CateringkalkylPage:obesvarad-forfragan-paminn-mig-efter-timmar:field",
-   "kind": "element",
-   "route": "/cateringkalkyl",
-   "title": "Obesvarad förfrågan, påminn mig efter (timmar)",
-   "where": "Cateringinställningar",
-   "text": "",
-   "highlight": [
-    "text:Obesvarad förfrågan, påminn mig efter (timmar)"
-   ],
-   "audience": "owner",
-   "feature": "catering"
-  },
-  {
-   "id": "features-cateringkalkyl-CateringkalkylPage:osignerad-offert-paminn-kunden-dagar-innan-den-gar-ut:field",
-   "kind": "element",
-   "route": "/cateringkalkyl",
-   "title": "Osignerad offert, påminn kunden (dagar innan den går ut)",
-   "where": "Cateringinställningar",
-   "text": "",
-   "highlight": [
-    "text:Osignerad offert, påminn kunden (dagar innan den går ut)"
-   ],
-   "audience": "owner",
-   "feature": "catering"
-  },
-  {
    "id": "features-cateringkalkyl-CateringkalkylPage:pris-per-bleck-kr:field",
    "kind": "element",
    "route": "/cateringkalkyl",
@@ -5143,14 +5242,14 @@
    "feature": "catering"
   },
   {
-   "id": "features-cateringkalkyl-CateringkalkylPage:offert-betalning-och-notiser:heading",
+   "id": "features-cateringkalkyl-CateringkalkylPage:offert-och-betalning:heading",
    "kind": "element",
    "route": "/cateringkalkyl",
-   "title": "Offert, betalning och notiser",
+   "title": "Offert och betalning",
    "where": "Cateringinställningar",
    "text": "",
    "highlight": [
-    "text:Offert, betalning och notiser"
+    "text:Offert och betalning"
    ],
    "audience": "owner",
    "feature": "catering"
@@ -5195,6 +5294,45 @@
    "feature": "catering"
   },
   {
+   "id": "features-cateringkalkyl-CateringkalkylPage:villkor-visas-i-offerten-och-signeras-av-kunden:field",
+   "kind": "element",
+   "route": "/cateringkalkyl",
+   "title": "Villkor (visas i offerten och signeras av kunden)",
+   "where": "Cateringinställningar",
+   "text": "Automatiska påminnelser per e-post. 0 = ingen påminnelse.",
+   "highlight": [
+    "text:Villkor (visas i offerten och signeras av kunden)"
+   ],
+   "audience": "owner",
+   "feature": "catering"
+  },
+  {
+   "id": "features-cateringkalkyl-CateringkalkylPage:obesvarad-forfragan-paminn-mig-efter-timmar:field",
+   "kind": "element",
+   "route": "/cateringkalkyl",
+   "title": "Obesvarad förfrågan, påminn mig efter (timmar)",
+   "where": "Cateringinställningar",
+   "text": "",
+   "highlight": [
+    "text:Obesvarad förfrågan, påminn mig efter (timmar)"
+   ],
+   "audience": "owner",
+   "feature": "catering"
+  },
+  {
+   "id": "features-cateringkalkyl-CateringkalkylPage:osignerad-offert-paminn-kunden-dagar-innan-den-gar-ut:field",
+   "kind": "element",
+   "route": "/cateringkalkyl",
+   "title": "Osignerad offert, påminn kunden (dagar innan den går ut)",
+   "where": "Cateringinställningar",
+   "text": "",
+   "highlight": [
+    "text:Osignerad offert, påminn kunden (dagar innan den går ut)"
+   ],
+   "audience": "owner",
+   "feature": "catering"
+  },
+  {
    "id": "features-cateringkalkyl-CateringkalkylPage:nya-forfragningar-till-e-post:field",
    "kind": "element",
    "route": "/cateringkalkyl",
@@ -5216,19 +5354,6 @@
    "text": "",
    "highlight": [
     "text:Nya förfrågningar till mobil (sms)"
-   ],
-   "audience": "owner",
-   "feature": "catering"
-  },
-  {
-   "id": "features-cateringkalkyl-CateringkalkylPage:villkor-visas-i-offerten-och-signeras-av-kunden:field",
-   "kind": "element",
-   "route": "/cateringkalkyl",
-   "title": "Villkor (visas i offerten och signeras av kunden)",
-   "where": "Cateringinställningar",
-   "text": "Räknas på antal gäster. När nivån nås rabatteras alla rätter.",
-   "highlight": [
-    "text:Villkor (visas i offerten och signeras av kunden)"
    ],
    "audience": "owner",
    "feature": "catering"
@@ -5337,20 +5462,6 @@
    "area": "evenemang"
   },
   {
-   "id": "features-events-tickets-EvenemangPage:biljettyper:heading",
-   "kind": "element",
-   "route": "/evenemang",
-   "title": "Biljettyper",
-   "where": "Evenemang",
-   "text": "",
-   "highlight": [
-    "text:Biljettyper"
-   ],
-   "audience": "all",
-   "feature": "events",
-   "area": "evenemang"
-  },
-  {
    "id": "features-events-tickets-EvenemangPage:salda-biljetter:kpi",
    "kind": "element",
    "route": "/evenemang",
@@ -5447,6 +5558,42 @@
    "audience": "all"
   },
   {
+   "id": "features-guide-HjalpPage:fraga-booqy:heading",
+   "kind": "element",
+   "route": "/hjalp",
+   "title": "Fråga Booqy",
+   "where": "Hjälp",
+   "text": "",
+   "highlight": [
+    "text:Fråga Booqy"
+   ],
+   "audience": "all"
+  },
+  {
+   "id": "features-guide-HjalpPage:fraga:button",
+   "kind": "element",
+   "route": "/hjalp",
+   "title": "Fråga",
+   "where": "Hjälp",
+   "text": "",
+   "highlight": [
+    "text:Fråga"
+   ],
+   "audience": "all"
+  },
+  {
+   "id": "features-guide-HjalpPage:sa-fungerar-appen:heading",
+   "kind": "element",
+   "route": "/hjalp",
+   "title": "Så fungerar appen",
+   "where": "Hjälp",
+   "text": "",
+   "highlight": [
+    "text:Så fungerar appen"
+   ],
+   "audience": "all"
+  },
+  {
    "id": "features-guide-HjalpPage:guiden:heading",
    "kind": "element",
    "route": "/hjalp",
@@ -5467,18 +5614,6 @@
    "text": "",
    "highlight": [
     "text:Starta guiden"
-   ],
-   "audience": "all"
-  },
-  {
-   "id": "features-guide-HjalpPage:sa-fungerar-appen:heading",
-   "kind": "element",
-   "route": "/hjalp",
-   "title": "Så fungerar appen",
-   "where": "Hjälp",
-   "text": "",
-   "highlight": [
-    "text:Så fungerar appen"
    ],
    "audience": "all"
   },
@@ -5943,6 +6078,19 @@
    "audience": "all"
   },
   {
+   "id": "features-installningar-DesktopAppCard:visa-guiden-igen:button",
+   "kind": "element",
+   "route": "/installningar",
+   "hash": "skrivbordsappen",
+   "title": "Visa guiden igen",
+   "where": "Inställningar, Den här enheten, Appen",
+   "text": "",
+   "highlight": [
+    "text:Visa guiden igen"
+   ],
+   "audience": "all"
+  },
+  {
    "id": "features-installningar-DesktopAppCard:skrivbordsappen:heading",
    "kind": "element",
    "route": "/installningar",
@@ -6053,7 +6201,7 @@
    "hash": "profil",
    "title": "E-post",
    "where": "Inställningar, Restaurangen, Profil och kontakt",
-   "text": "Hur länge bordet hålls om gästen är sen. Därefter blir bordet ledigt igen.",
+   "text": "",
    "highlight": [
     "text:E-post"
    ],
@@ -6176,6 +6324,32 @@
    "text": "Gratis · SMS ingår",
    "highlight": [
     "text:Abonnemang"
+   ],
+   "audience": "owner"
+  },
+  {
+   "id": "features-installningar-PlanCard:ingar:heading",
+   "kind": "element",
+   "route": "/installningar",
+   "hash": "abonnemang",
+   "title": "Ingår",
+   "where": "Inställningar, Ekonomi, Abonnemang",
+   "text": "",
+   "highlight": [
+    "text:Ingår"
+   ],
+   "audience": "owner"
+  },
+  {
+   "id": "features-installningar-PlanCard:betalning:heading",
+   "kind": "element",
+   "route": "/installningar",
+   "hash": "abonnemang",
+   "title": "Betalning",
+   "where": "Inställningar, Ekonomi, Abonnemang",
+   "text": "",
+   "highlight": [
+    "text:Betalning"
    ],
    "audience": "owner"
   },
@@ -6486,7 +6660,7 @@
    "route": "/personal",
    "title": "E-post",
    "where": "Personal",
-   "text": "",
+   "text": "Bara ägaren kan byta e-post.",
    "highlight": [
     "text:E-post"
    ],
@@ -6528,19 +6702,6 @@
    "text": "",
    "highlight": [
     "text:Plats"
-   ],
-   "audience": "owner",
-   "area": "personal"
-  },
-  {
-   "id": "features-installningar-StaffModal:avbryt:button",
-   "kind": "element",
-   "route": "/personal",
-   "title": "Avbryt",
-   "where": "Personal",
-   "text": "",
-   "highlight": [
-    "text:Avbryt"
    ],
    "audience": "owner",
    "area": "personal"
@@ -6616,6 +6777,66 @@
    "feature": "reservations"
   },
   {
+   "id": "features-konto-KontoPage:mitt-konto:page",
+   "kind": "page",
+   "route": "/konto",
+   "title": "Mitt konto",
+   "where": "/konto",
+   "text": "",
+   "highlight": [
+    "text:Mitt konto"
+   ],
+   "audience": "all"
+  },
+  {
+   "id": "features-konto-KontoPage:inloggning:heading",
+   "kind": "element",
+   "route": "/konto",
+   "title": "Inloggning",
+   "where": "/konto",
+   "text": "Valfritt. När du loggar in skriver du lösenordet och sedan en kod från en app på telefonen, till exempel Google Authenticator eller Lösenord på iPhone. Ingen kommer in med bara lösenordet. Byter du telefon: stäng av här först och slå på igen med den nya. Har du tappat bort den hjälper Booqy dig in. Delar ni en inloggning behöver alla koden.",
+   "highlight": [
+    "text:Inloggning"
+   ],
+   "audience": "all"
+  },
+  {
+   "id": "features-konto-KontoPage:tvastegsinloggning:heading",
+   "kind": "element",
+   "route": "/konto",
+   "title": "Tvåstegsinloggning",
+   "where": "/konto",
+   "text": "Valfritt. När du loggar in skriver du lösenordet och sedan en kod från en app på telefonen, till exempel Google Authenticator eller Lösenord på iPhone. Ingen kommer in med bara lösenordet. Byter du telefon: stäng av här först och slå på igen med den nya. Har du tappat bort den hjälper Booqy dig in. Delar ni en inloggning behöver alla koden.",
+   "highlight": [
+    "text:Tvåstegsinloggning"
+   ],
+   "audience": "all"
+  },
+  {
+   "id": "features-konto-TwoStepDialogs:losenord:field",
+   "kind": "element",
+   "route": "/konto",
+   "title": "Lösenord",
+   "where": "/konto",
+   "text": "",
+   "highlight": [
+    "text:Lösenord"
+   ],
+   "audience": "all"
+  },
+  {
+   "id": "features-konto-TwoStepDialogs:avbryt:button",
+   "kind": "element",
+   "route": "/konto",
+   "title": "Avbryt",
+   "where": "/konto",
+   "text": "",
+   "highlight": [
+    "text:Avbryt"
+   ],
+   "audience": "all"
+  },
+  {
    "id": "features-layout-editor-FloorBooking:ingen-bordskarta-an:heading",
    "kind": "element",
    "route": "/bokningar/ny",
@@ -6644,7 +6865,7 @@
    "area": "bokningar"
   },
   {
-   "id": "features-layout-editor-FloorBooking:tid:field",
+   "id": "features-layout-editor-FloorBooking:tid:heading",
    "kind": "element",
    "route": "/bokningar/ny",
    "title": "Tid",
@@ -6658,14 +6879,42 @@
    "area": "bokningar"
   },
   {
-   "id": "features-layout-editor-FloorBooking:lediga-tider:heading",
+   "id": "features-layout-editor-FloorBooking:bord:heading",
    "kind": "element",
    "route": "/bokningar/ny",
-   "title": "Lediga tider",
+   "title": "Bord",
    "where": "Bokningar",
-   "text": "Hämtar tider…",
+   "text": "",
    "highlight": [
-    "text:Lediga tider"
+    "text:Bord"
+   ],
+   "audience": "all",
+   "feature": "reservations",
+   "area": "bokningar"
+  },
+  {
+   "id": "features-layout-editor-FloorBooking:fullt-just-nu:heading",
+   "kind": "element",
+   "route": "/bokningar/ny",
+   "title": "Fullt just nu",
+   "where": "Bokningar",
+   "text": "",
+   "highlight": [
+    "text:Fullt just nu"
+   ],
+   "audience": "all",
+   "feature": "reservations",
+   "area": "bokningar"
+  },
+  {
+   "id": "features-layout-editor-FloorBooking:visa-alla-bord:button",
+   "kind": "element",
+   "route": "/bokningar/ny",
+   "title": "Visa alla bord",
+   "where": "Bokningar",
+   "text": "",
+   "highlight": [
+    "text:Visa alla bord"
    ],
    "audience": "all",
    "feature": "reservations",
@@ -6714,23 +6963,6 @@
    "text": "Upprepa i rad",
    "highlight": [
     "text:Vrid 90° (Shift+R)"
-   ],
-   "audience": "all",
-   "feature": [
-    "reservations",
-    "ordering"
-   ],
-   "area": "layout"
-  },
-  {
-   "id": "features-layout-editor-LayoutEditorPage:lagg-till-vaning:button",
-   "kind": "element",
-   "route": "/layout",
-   "title": "Lägg till våning",
-   "where": "Layout",
-   "text": "",
-   "highlight": [
-    "text:+ Lägg till våning"
    ],
    "audience": "all",
    "feature": [
@@ -6794,6 +7026,54 @@
    "text": "",
    "highlight": [
     "text:Mall"
+   ],
+   "audience": "all"
+  },
+  {
+   "id": "features-marknadsforing-CampaignsTab:rabattkod:heading",
+   "kind": "element",
+   "route": "/marknadsforing",
+   "title": "Rabattkod",
+   "where": "/marknadsforing",
+   "text": "Varje mottagare får en egen kod i mejlet, före första knappen. Koden fungerar bara med mottagarens e-postadress, en gång, och ändras inte efter att kampanjen skickats. Skriv inte någon annan procentsiffra i mejlet än rabattens.",
+   "highlight": [
+    "text:Rabattkod"
+   ],
+   "audience": "all"
+  },
+  {
+   "id": "features-marknadsforing-CampaignsTab:rabatt:field",
+   "kind": "element",
+   "route": "/marknadsforing",
+   "title": "Rabatt",
+   "where": "/marknadsforing",
+   "text": "",
+   "highlight": [
+    "text:Rabatt"
+   ],
+   "audience": "all"
+  },
+  {
+   "id": "features-marknadsforing-CampaignsTab:minsta-bestallning-kr:field",
+   "kind": "element",
+   "route": "/marknadsforing",
+   "title": "Minsta beställning (kr)",
+   "where": "/marknadsforing",
+   "text": "",
+   "highlight": [
+    "text:Minsta beställning (kr)"
+   ],
+   "audience": "all"
+  },
+  {
+   "id": "features-marknadsforing-CampaignsTab:koden-galler:field",
+   "kind": "element",
+   "route": "/marknadsforing",
+   "title": "Koden gäller",
+   "where": "/marknadsforing",
+   "text": "",
+   "highlight": [
+    "text:Koden gäller"
    ],
    "audience": "all"
   },
@@ -6974,42 +7254,6 @@
    "text": "",
    "highlight": [
     "text:Rabatten"
-   ],
-   "audience": "all"
-  },
-  {
-   "id": "features-marknadsforing-OfferTab:rabatt:field",
-   "kind": "element",
-   "route": "/marknadsforing",
-   "title": "Rabatt",
-   "where": "/marknadsforing",
-   "text": "",
-   "highlight": [
-    "text:Rabatt"
-   ],
-   "audience": "all"
-  },
-  {
-   "id": "features-marknadsforing-OfferTab:minsta-bestallning-kr:field",
-   "kind": "element",
-   "route": "/marknadsforing",
-   "title": "Minsta beställning (kr)",
-   "where": "/marknadsforing",
-   "text": "",
-   "highlight": [
-    "text:Minsta beställning (kr)"
-   ],
-   "audience": "all"
-  },
-  {
-   "id": "features-marknadsforing-OfferTab:koden-galler:field",
-   "kind": "element",
-   "route": "/marknadsforing",
-   "title": "Koden gäller",
-   "where": "/marknadsforing",
-   "text": "",
-   "highlight": [
-    "text:Koden gäller"
    ],
    "audience": "all"
   },
@@ -7386,6 +7630,19 @@
    "audience": "all"
   },
   {
+   "id": "features-meny-CategoriesModal:namn:field",
+   "kind": "element",
+   "route": "/meny",
+   "title": "Namn",
+   "where": "Meny",
+   "text": "",
+   "highlight": [
+    "text:Namn"
+   ],
+   "audience": "all",
+   "area": "meny"
+  },
+  {
    "id": "features-meny-CategoriesModal:text-under-rubriken:field",
    "kind": "element",
    "route": "/meny",
@@ -7399,27 +7656,27 @@
    "area": "meny"
   },
   {
-   "id": "features-meny-CategoriesModal:kategorier:heading",
+   "id": "features-meny-CategoriesModal:serveras-som:field",
    "kind": "element",
    "route": "/meny",
-   "title": "Kategorier",
+   "title": "Serveras som",
    "where": "Meny",
-   "text": "Skickas till: vilken skrivare hela kategorins bongar hamnar på. Ett tryck sparar direkt. En rätt kan välja egen. Bordsbeställningar följer samma val. Rätt: om kategorin är förrätt, varmrätt, efterrätt eller dryck när personalen tar beställningen vid bordet.",
+   "text": "",
    "highlight": [
-    "text:Kategorier"
+    "text:Serveras som"
    ],
    "audience": "all",
    "area": "meny"
   },
   {
-   "id": "features-meny-CategoriesModal:ratt:field",
+   "id": "features-meny-CategoriesModal:kategorier:heading",
    "kind": "element",
    "route": "/meny",
-   "title": "Rätt",
+   "title": "Kategorier",
    "where": "Meny",
-   "text": "",
+   "text": "Bong till: vilken skrivare hela kategorins bongar hamnar på. En rätt kan välja egen. Bordsbeställningar följer samma val. Serveras som: om kategorin är förrätt, varmrätt, efterrätt eller dryck när personalen tar beställningen vid bordet.",
    "highlight": [
-    "text:Rätt"
+    "text:Kategorier"
    ],
    "audience": "all",
    "area": "meny"
@@ -7451,19 +7708,6 @@
    "area": "meny"
   },
   {
-   "id": "features-meny-CategoriesModal:avbryt:button",
-   "kind": "element",
-   "route": "/meny",
-   "title": "Avbryt",
-   "where": "Meny",
-   "text": "",
-   "highlight": [
-    "text:Avbryt"
-   ],
-   "audience": "all",
-   "area": "meny"
-  },
-  {
    "id": "features-meny-DishImageField:bild-frivilligt:field",
    "kind": "element",
    "route": "/meny",
@@ -7477,27 +7721,14 @@
    "area": "meny"
   },
   {
-   "id": "features-meny-DishModal:namn:field",
+   "id": "features-meny-DishModal:pris-kr:field",
    "kind": "element",
    "route": "/meny",
-   "title": "Namn",
+   "title": "Pris (kr)",
    "where": "Meny",
    "text": "",
    "highlight": [
-    "text:Namn"
-   ],
-   "audience": "all",
-   "area": "meny"
-  },
-  {
-   "id": "features-meny-DishModal:beskrivning-frivilligt:field",
-   "kind": "element",
-   "route": "/meny",
-   "title": "Beskrivning (frivilligt)",
-   "where": "Meny",
-   "text": "",
-   "highlight": [
-    "text:Beskrivning (frivilligt)"
+    "text:Pris (kr)"
    ],
    "audience": "all",
    "area": "meny"
@@ -7516,14 +7747,14 @@
    "area": "meny"
   },
   {
-   "id": "features-meny-DishModal:pris-kr:field",
+   "id": "features-meny-DishModal:beskrivning-frivilligt:field",
    "kind": "element",
    "route": "/meny",
-   "title": "Pris (kr)",
+   "title": "Beskrivning (frivilligt)",
    "where": "Meny",
    "text": "",
    "highlight": [
-    "text:Pris (kr)"
+    "text:Beskrivning (frivilligt)"
    ],
    "audience": "all",
    "area": "meny"
@@ -7594,14 +7825,14 @@
    "area": "meny"
   },
   {
-   "id": "features-meny-MenyPage:sok:field",
+   "id": "features-meny-MenyPage:sok-ratt:field",
    "kind": "element",
    "route": "/meny",
-   "title": "Sök",
+   "title": "Sök rätt",
    "where": "Meny",
    "text": "",
    "highlight": [
-    "text:Sök"
+    "text:Sök rätt"
    ],
    "audience": "all",
    "area": "meny"
@@ -7646,6 +7877,19 @@
    "area": "meny"
   },
   {
+   "id": "features-meny-PauseDialog:avbryt:button",
+   "kind": "element",
+   "route": "/meny",
+   "title": "Avbryt",
+   "where": "Meny",
+   "text": "",
+   "highlight": [
+    "text:Avbryt"
+   ],
+   "audience": "all",
+   "area": "meny"
+  },
+  {
    "id": "features-meny-ServingSection:fran:field",
    "kind": "element",
    "route": "/meny",
@@ -7671,26 +7915,38 @@
    "audience": "all"
   },
   {
-   "id": "features-oversikt-OversiktPage:kom-igang:heading",
+   "id": "features-oversikt-NextGuests:nast-pa-tur:heading",
    "kind": "element",
    "route": "/",
-   "title": "Kom igång",
+   "title": "Näst på tur",
    "where": "Översikt",
-   "text": "Kunde inte kontrollera allt",
+   "text": "",
    "highlight": [
-    "text:Kom igång"
+    "text:Näst på tur"
    ],
    "audience": "all"
   },
   {
-   "id": "features-oversikt-OversiktPage:dagens-bokningar:heading",
+   "id": "features-oversikt-OversiktPage:ny-bokning:button",
    "kind": "element",
    "route": "/",
-   "title": "Dagens bokningar",
+   "title": "Ny bokning",
    "where": "Översikt",
    "text": "",
    "highlight": [
-    "text:Dagens bokningar"
+    "text:Ny bokning"
+   ],
+   "audience": "all"
+  },
+  {
+   "id": "features-oversikt-TodoTicket:att-hantera:heading",
+   "kind": "element",
+   "route": "/",
+   "title": "Att hantera",
+   "where": "Översikt",
+   "text": "",
+   "highlight": [
+    "text:Att hantera"
    ],
    "audience": "all"
   },
@@ -7790,58 +8046,6 @@
    ],
    "audience": "owner",
    "feature": "ordering"
-  },
-  {
-   "id": "features-statistik-Overview:bokningar-idag:kpi",
-   "kind": "element",
-   "route": "/statistik",
-   "title": "Bokningar idag",
-   "where": "Statistik",
-   "text": "Dagens bokningar som inte är avbokade: de som väntas, de som har kommit och de som uteblev. Online, telefon och drop-in räknas lika.",
-   "highlight": [
-    "help:kpi:bokningar-idag"
-   ],
-   "audience": "all",
-   "area": "statistik"
-  },
-  {
-   "id": "features-statistik-Overview:gaster-idag:kpi",
-   "kind": "element",
-   "route": "/statistik",
-   "title": "Gäster idag",
-   "where": "Statistik",
-   "text": "Antal personer i dagens bokningar (sällskapens storlek), avbokade räknas inte.",
-   "highlight": [
-    "help:kpi:gaster-idag"
-   ],
-   "audience": "all",
-   "area": "statistik"
-  },
-  {
-   "id": "features-statistik-Overview:har-kommit:kpi",
-   "kind": "element",
-   "route": "/statistik",
-   "title": "Har kommit",
-   "where": "Statistik",
-   "text": "Bokningar som personalen har markerat som Kommit idag. Den som inte markeras räknas inte här.",
-   "highlight": [
-    "help:kpi:har-kommit"
-   ],
-   "audience": "all",
-   "area": "statistik"
-  },
-  {
-   "id": "features-statistik-Overview:belaggning-idag:kpi",
-   "kind": "element",
-   "route": "/statistik",
-   "title": "Beläggning idag",
-   "where": "Statistik",
-   "text": "Hur stor del av alla bords tid under dagens öppettider som är bokad. 100 % betyder att varje bord är bokat hela dagen.",
-   "highlight": [
-    "help:kpi:belaggning-idag"
-   ],
-   "audience": "all",
-   "area": "statistik"
   },
   {
    "id": "features-statistik-Overview:kommande-bokningar:card",
@@ -8000,19 +8204,6 @@
    "area": "statistik"
   },
   {
-   "id": "features-statistik-StatistikPage:fordjupning:heading",
-   "kind": "element",
-   "route": "/statistik",
-   "title": "Fördjupning",
-   "where": "Statistik",
-   "text": "",
-   "highlight": [
-    "text:Fördjupning"
-   ],
-   "audience": "all",
-   "area": "statistik"
-  },
-  {
    "id": "features-statistik-StatistikPage:inget-i-perioden:heading",
    "kind": "element",
    "route": "/statistik",
@@ -8039,51 +8230,12 @@
    "area": "statistik"
   },
   {
-   "id": "features-statistik-StatistikPage:omsattning-per-dag:card",
-   "kind": "element",
-   "route": "/statistik",
-   "title": "Omsättning per dag",
-   "where": "Statistik",
-   "text": "Betalda beställningar på dagen de betalades, catering på leveransdagen, inklusive moms.",
-   "highlight": [
-    "help:card:omsattning-per-dag"
-   ],
-   "audience": "all",
-   "area": "statistik"
-  },
-  {
-   "id": "features-statistik-StatistikPage:gaster-per-dag:card",
-   "kind": "element",
-   "route": "/statistik",
-   "title": "Gäster per dag",
-   "where": "Statistik",
-   "text": "",
-   "highlight": [
-    "help:card:gaster-per-dag"
-   ],
-   "audience": "all",
-   "area": "statistik"
-  },
-  {
-   "id": "features-statistik-StatistikPage:bokningar-per-timme:card",
-   "kind": "element",
-   "route": "/statistik",
-   "title": "Bokningar per timme",
-   "where": "Statistik",
-   "text": "Bokningar som inte avbokats, efter klockslaget de börjar.",
-   "highlight": [
-    "help:card:bokningar-per-timme"
-   ],
-   "audience": "all",
-   "area": "statistik"
-  },
-  {
    "id": "features-statistik-StatistikPage:gaster-per-veckodag:card",
    "kind": "element",
    "route": "/statistik",
    "title": "Gäster per veckodag",
    "where": "Statistik",
-   "text": "Gäster i snitt per veckodag i perioden: alla gäster den veckodagen delat med hur många sådana dagar perioden har. Veckodagar som inte finns i perioden visas inte.",
+   "text": "Gäster i snitt per veckodag i perioden: alla gäster den veckodagen delat med hur många sådana dagar perioden har. Veckodagar som inte finns i perioden visas inte. Planera inköp och schema per veckodag, inte per vecka.",
    "highlight": [
     "help:card:gaster-per-veckodag"
    ],
@@ -8096,7 +8248,7 @@
    "route": "/statistik",
    "title": "Bokningskanal",
    "where": "Statistik",
-   "text": "Bokningar i perioden som inte avbokats, efter hur de kom in: Online = gästen bokade själv på hemsidan, Telefon = personalen bokade ett samtal, På plats = drop-in som personalen lade in.",
+   "text": "",
    "highlight": [
     "help:card:bokningskanal"
    ],
@@ -8109,7 +8261,7 @@
    "route": "/statistik",
    "title": "Utfall",
    "where": "Statistik",
-   "text": "Alla bokningar i perioden: Kom och Uteblev är det personalen har markerat, Ej markerade är kommande eller aldrig markerade, Avbokade är avbokade av gästen eller restaurangen.",
+   "text": "",
    "highlight": [
     "help:card:utfall"
    ],
@@ -8122,7 +8274,7 @@
    "route": "/statistik",
    "title": "Framförhållning",
    "where": "Statistik",
-   "text": "Hur många dagar före besöket bokningen gjordes, för online- och telefonbokningar som inte avbokats. Drop-in räknas inte: de bokade aldrig i förväg.",
+   "text": "Hur många dagar före besöket bokningen gjordes, för online- och telefonbokningar som inte avbokats. Drop-in räknas inte: de bokade aldrig i förväg. Skicka erbjudanden så långt i förväg som gästerna faktiskt bokar: sent bokande gäster nås dagen före, inte veckan innan.",
    "highlight": [
     "help:card:framforhallning"
    ],
@@ -8135,7 +8287,7 @@
    "route": "/statistik",
    "title": "Sällskapens storlek",
    "where": "Statistik",
-   "text": "Hur många bokningar som gällde 1, 2, 3 och så vidare personer, avbokade räknas inte.",
+   "text": "Hur många bokningar som gällde 1, 2, 3 och så vidare personer, avbokade räknas inte. Mest par? Fler 2-bord, eller bord som går att dela, fyller salen bättre än stora bord.",
    "highlight": [
     "help:card:sallskapens-storlek"
    ],
@@ -8148,22 +8300,9 @@
    "route": "/statistik",
    "title": "Beläggning per veckodag och timme",
    "where": "Statistik",
-   "text": "För varje veckodag och timme: hur stor del av alla bords tid som var bokad, för alla sådana dagar i perioden. Bara öppna timmar visas. 50 betyder att hälften av bordstiden var bokad.",
+   "text": "För varje veckodag och timme: hur stor del av alla bords tid som var bokad, för alla sådana dagar i perioden. Bara öppna timmar visas. 50 betyder att hälften av bordstiden var bokad. Ljusa rutor är tomma bord: rikta erbjudanden och evenemang dit. Mörka rutor som alltid är fulla tål en kortare bordstid eller en extra sittning.",
    "highlight": [
     "help:card:belaggning-per-veckodag-och-timme"
-   ],
-   "audience": "all",
-   "area": "statistik"
-  },
-  {
-   "id": "features-statistik-StatistikPage:belaggning-per-bordsstorlek:card",
-   "kind": "element",
-   "route": "/statistik",
-   "title": "Beläggning per bordsstorlek",
-   "where": "Statistik",
-   "text": "Bord grupperade efter antal stolar (2-bord = 1-2 stolar, 4-bord = 3-4, 6-bord = 5-6). Visar hur stor del av öppettiden bord av varje storlek var bokade i hela perioden, inte bara idag.",
-   "highlight": [
-    "help:card:belaggning-per-bordsstorlek"
    ],
    "audience": "all",
    "area": "statistik"
@@ -8174,7 +8313,7 @@
    "route": "/statistik",
    "title": "Beställningarna",
    "where": "Statistik",
-   "text": "Betalda onlinebeställningar i perioden, räknat på dagen de betalades.",
+   "text": "",
    "highlight": [
     "help:card:bestallningarna"
    ],
@@ -8187,7 +8326,7 @@
    "route": "/statistik",
    "title": "Mest sålda rätter",
    "where": "Statistik",
-   "text": "Rätter i betalda beställningar i perioden, efter antal sålda.",
+   "text": "Rätter i betalda beställningar i perioden, efter antal sålda. Lyft fram de bästsäljande rätterna överst i menyn och på bilderna.",
    "highlight": [
     "help:card:mest-salda-ratter"
    ],
@@ -8200,7 +8339,7 @@
    "route": "/statistik",
    "title": "Minst sålda rätter",
    "where": "Statistik",
-   "text": "De rätter som sålt minst i perioden bland dem som sålts minst en gång.",
+   "text": "De rätter som sålt minst i perioden bland dem som sålts minst en gång. En rätt som säljer dåligt i 30 dagar: byt plats i menyn, ändra pris eller ta bort den.",
    "highlight": [
     "help:card:minst-salda-ratter"
    ],
@@ -8213,7 +8352,7 @@
    "route": "/statistik",
    "title": "Beställs ofta tillsammans",
    "where": "Statistik",
-   "text": "Par av rätter som funnits i samma betalda beställning, och hur många beställningar det gällde.",
+   "text": "Par av rätter som funnits i samma betalda beställning, och hur många beställningar det gällde. Gör ett paketpris av paren som redan säljer ihop, eller föreslå den andra rätten när gästen beställer.",
    "highlight": [
     "help:card:bestalls-ofta-tillsammans"
    ],
@@ -8226,7 +8365,7 @@
    "route": "/statistik",
    "title": "Catering",
    "where": "Statistik",
-   "text": "Förfrågningar räknas dagen de kom in, offerter dagen de skickades, accepterade dagen de signerades och värdet på leveransdagen.",
+   "text": "Förfrågningar räknas dagen de kom in, offerter dagen de skickades, accepterade dagen de signerades och värdet på leveransdagen. Svara inom ett dygn: snabba offerter vinner oftare. Följ upp offerter som inte fått svar efter tre dagar.",
    "highlight": [
     "help:card:catering"
    ],
@@ -8261,31 +8400,40 @@
    "area": "bokningar"
   },
   {
+   "id": "shared-CommandPalette:stang:button",
+   "kind": "element",
+   "route": "/",
+   "title": "Stäng",
+   "where": "Översikt",
+   "text": "",
+   "highlight": [
+    "text:Stäng"
+   ],
+   "audience": "all"
+  },
+  {
    "id": "shared-InfoTooltip:placera-den-som-syskon-aldrig-inuti:field",
    "kind": "element",
-   "route": "/statistik",
+   "route": "/",
    "title": "- placera den * som syskon, aldrig inuti",
-   "where": "Statistik",
+   "where": "Översikt",
    "text": "",
    "highlight": [
     "text:- placera den * som syskon, aldrig inuti"
    ],
-   "audience": "all",
-   "area": "statistik"
+   "audience": "all"
   },
   {
    "id": "shared-NoLocation:ingen-plats-an:heading",
    "kind": "element",
-   "route": "/bokningar",
+   "route": "/",
    "title": "Ingen plats än",
-   "where": "Bokningar",
-   "text": "",
+   "where": "Översikt",
+   "text": "Fråga ägaren.",
    "highlight": [
     "text:Ingen plats än"
    ],
-   "audience": "all",
-   "feature": "reservations",
-   "area": "bokningar"
+   "audience": "all"
   },
   {
    "id": "shared-PlanLocked:ingar-inte-i-er-plan:heading",

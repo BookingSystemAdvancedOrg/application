@@ -78,8 +78,8 @@ STOPWORDS = {"admin": frozenset(_SV_STOP.split()), "console": frozenset(_EN_STOP
 
 TEXTS = {
     "admin": {
-        "unknown": ("Det vet jag inte säkert, så jag gissar hellre inte. Försök fråga på ett annat sätt, "
-                    "till exempel med namnet på sidan, eller titta i Hjälp."),
+        # The same words as admin src/features/help/retrieve.ts UNKNOWN_TEXT (the app adds the button).
+        "unknown": "Det vet jag inte säkert. Fråga på ett annat sätt eller kontakta Booqy.",
         "owner": ("Det sköter restaurangens ägare. Fråga ägaren, så kan de göra det eller ge dig "
                   "tillgång till det som behövs."),
         "refuse": ("Lösenord, nycklar, koder och andra restaurangers uppgifter kan jag inte visa eller ta fram. "

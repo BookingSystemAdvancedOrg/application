@@ -793,3 +793,11 @@ def test_setup_guides_follow_their_checklist_step():
         assert help.visible(stripe, role="owner_user", features={feature: True})
     assert not help.visible(stripe, role="owner_user", features={"marketing": True, "waitlist": True})
     assert help.visible({**stripe, "feature": None}, role="operator", features={})
+
+
+def test_no_answer_points_to_booqy_with_the_help_page_beside_it():
+    answer = help.unknown_answer(app="admin")
+    assert answer["known"] is False
+    assert answer["text"] == "Det vet jag inte säkert. Fråga på ett annat sätt eller kontakta Booqy."
+    assert [a["to"] for a in answer["actions"]] == ["/hjalp"]
+    assert "Booqy" not in help.unknown_answer(owner_only=True)["text"]

@@ -1651,6 +1651,37 @@ def test_cancel_occurrence_mass_refund_resumable(env):
     assert call(env, "GET", L + "/jobs/{jobId}", params={**jp, "locationId": LOC_B}, claims=OWNER_B)[0] == 404
 
 
+def _refunded_in_the_dashboard(env, monkeypatch, left):
+    """Stripe refunds only what is left (öre) on the payment after a refund made in its Dashboard."""
+    left = [left]
+
+    def request(method, path, params=None, **kw):
+        if method == "POST" and path == "/v1/refunds" and not env.stripe.fail:
+            if params["amount"] > left[0]:
+                assert left[0] == 0
+                raise stripe.StripeError(400, {"message": "no", "code": "charge_already_refunded"})
+            left[0] -= params["amount"]
+        return env.stripe(method, path, params, **kw)
+    monkeypatch.setattr(stripe, "request", request)
+
+
+@pytest.mark.parametrize("left", [89500, 0])  # one ticket's worth refunded in the Dashboard, or everything
+def test_cancel_finishes_when_stripe_has_refunded_the_payment_already(env, monkeypatch, caplog, left):
+    location_mail()
+    sold(env)
+    _refunded_in_the_dashboard(env, monkeypatch, left)
+    p, jp = {"locationId": LOC_A, "eventId": E1, "occurrenceId": OCC1}, {"locationId": LOC_A, "jobId": "01JOBAAAAAAAAAAAAAAAAAAAAA"}
+    assert call(env, "POST", OCC + "/cancel", params=p, claims=OWNER_A,
+                body={"jobId": jp["jobId"], "version": 1})[0] == 202
+    env.api.handler({"job": "sweep"})
+    job = call(env, "GET", L + "/jobs/{jobId}", params=jp, claims=OWNER_A)[1]
+    assert job["done"] is True and job["counts"]["failed"] == 0
+    assert et.pending_refunds() == []
+    (mail,) = [c["notice"] for c in env.mail.calls if c["notice"]["kind"] == "events-tickets.cancelled"]
+    assert "på väg" not in mail["text"]
+    assert not any('"stuck"' in r.getMessage() for r in caplog.records)
+
+
 # --- a refund Stripe could not carry out ---------------------------------------------------------------
 
 REFUND_TX = "01TXREFUNDAAAAAAAAAAAAAAAA"

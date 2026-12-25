@@ -78,6 +78,9 @@ ADR: `infrastructure/docs/adr/ADR-K-events-tickets.md`. Contract:
   first time, an error log line `{"event": "ticket.refund", "stripe":
   "stuck"}` is written for the alarm (Booqy acts). Attempt counts are
   approximate: K9 inline and the sweep may count the same try twice.
+  A ticket refund that Stripe answers with `charge_already_refunded` is
+  closed (`stripeRefundId` `external`): the whole payment is back already,
+  from the Stripe Dashboard.
 - `refund.failed` (Stripe took a refund and could not carry it out): the
   order gets `refundFailed` and the restaurant one e-mail per refund id
   (`events-tickets.refund-failed`): it pays the guest another way. A refund

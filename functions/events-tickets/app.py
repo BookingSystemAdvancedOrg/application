@@ -1151,13 +1151,15 @@ def _stripe_refund(tenant_id, tx):
                 idempotency_key=_refund_key(tx.get("stripeKey") or f"ticket-refund-{ticket_id}", refused))
         _check_refund(result)
     except (stripe.StripeError, stripe.StripeUnavailable) as exc:
-        logger.warning(json.dumps({"event": "ticket.refund", "stripe": "failed", "txId": tx["txId"]}))
-        if _new_key_needed(exc):
-            _refund_refused(et.tx_key(tenant_id, tx["txId"]), refused, result)
-        # 402 (e.g. balance_insufficient on the connected account) can succeed later, like an outage
-        _refund_attempt_failed(tenant_id, tx,
-                               refused=isinstance(exc, stripe.StripeError) and getattr(exc, "status", None) != 402)
-        raise et.EventsError(502, "stripe_unavailable")
+        if getattr(exc, "code", None) != "charge_already_refunded":
+            logger.warning(json.dumps({"event": "ticket.refund", "stripe": "failed", "txId": tx["txId"]}))
+            if _new_key_needed(exc):
+                _refund_refused(et.tx_key(tenant_id, tx["txId"]), refused, result)
+            # 402 (e.g. balance_insufficient on the connected account) can succeed later, like an outage
+            _refund_attempt_failed(tenant_id, tx, refused=isinstance(exc, stripe.StripeError)
+                                   and getattr(exc, "status", None) != 402)
+            raise et.EventsError(502, "stripe_unavailable")
+        result = {"id": "external"}  # the whole payment is back already (Stripe Dashboard): nothing is owed
     et.table().update_item(Key=et.tx_key(tenant_id, tx["txId"]),
                            UpdateExpression="SET stripeRefundId = :r REMOVE GSI1PK, GSI1SK, refundRetryAt",
                            ExpressionAttributeValues={":r": (result or {}).get("id") or "unknown"})

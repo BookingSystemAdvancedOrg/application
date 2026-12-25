@@ -612,12 +612,14 @@ paths:
     get:
       tags:
         - Users
-      summary: Has the caller finished the admin intro guide?
+      summary: The caller's intro guide and installed phone apps
       operationId: getGuideState
       description: |
-        Self-service for every role (owner_user and staff_user). Reads one
-        field on the caller's own profile; the admin app starts the intro
-        guide only while `completed` is false - once per user, on any device.
+        Self-service for every role (owner_user and staff_user). Reads the
+        caller's own profile; the admin app starts the intro guide only while
+        `completed` is false - once per user, on any device. `phoneApps` says
+        on which kinds of phone the user has the app installed, so a browser
+        on the same kind of phone stops offering to install it.
       security:
         - bearerAuth: []
       x-required-groups:
@@ -642,19 +644,34 @@ paths:
     put:
       tags:
         - Users
-      summary: Mark the caller's intro guide as done
+      summary: Mark the intro guide as done, or note an installed phone app
       operationId: completeGuide
       description: |
-        Sets `guideCompletedAt` on the caller's own profile (first time
-        kept). Never creates a profile: callers without one get 404.
+        Without a body (or with `{}`): sets `guideCompletedAt` on the caller's
+        own profile (first time kept). With `phoneApp`: adds that kind of
+        phone to `phoneApps` and changes nothing else (the guide is not marked
+        as done). Sent by the app when it first runs as an installed app on a
+        phone. Both are safe to repeat. Never creates a profile: callers
+        without one get 404.
       security:
         - bearerAuth: []
       x-required-groups:
         - staff_user
         - owner_user
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              properties:
+                phoneApp:
+                  type: string
+                  enum: [ios, android]
       responses:
         '200':
-          description: Guide marked as done.
+          description: The caller's state after the write.
           headers:
             Cache-Control:
               $ref: '#/components/headers/CacheControlNoStore'
@@ -662,6 +679,8 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/GuideState'
+        '400':
+          $ref: '#/components/responses/NoStoreBadRequest'
         '401':
           $ref: '#/components/responses/GatewayUnauthorized'
         '403':
@@ -10017,6 +10036,13 @@ components:
           type: string
           format: date-time
           nullable: true
+        phoneApps:
+          type: array
+          description: Kinds of phone the caller has the app on. Left out when there are none.
+          uniqueItems: true
+          items:
+            type: string
+            enum: [ios, android]
     SiteConfig:
       type: object
       required: [tenant, legal, locations, stripe]

@@ -2286,6 +2286,78 @@ def test_staff_still_cannot_use_the_owner_routes(app_state):
     assert response["statusCode"] == 403
 
 
+def guide_event(method="PUT", body=NO_BODY, groups='["staff_user"]'):
+    return make_event(method=method, proxy="me/guide", body=body, groups=groups)
+
+
+@pytest.mark.parametrize("groups", ['["owner_user"]', '["staff_user"]'])
+def test_guide_notes_each_phone_app_once_and_touches_nothing_else(app_state, groups):
+    app, user_table, _ = app_state
+    original = user_item(sub=CALLER_SUB)
+    put_user(user_table, original)
+    app._utc_now = lambda: CREATED_AT
+
+    response = app.handler(guide_event(body={"phoneApp": "android"}, groups=groups), None)
+    assert_response(response, 200, {"completed": False, "completedAt": None, "phoneApps": ["android"]})
+
+    app._utc_now = lambda: "2027-01-01T00:00:00Z"
+    response = app.handler(guide_event(body={"phoneApp": "android"}, groups=groups), None)
+    assert_response(response, 200, {"completed": False, "completedAt": None, "phoneApps": ["android"]})
+    assert get_user(user_table, CALLER_SUB) == {**original, "androidAppAt": CREATED_AT}
+
+    response = app.handler(guide_event(body={"phoneApp": "ios"}, groups=groups), None)
+    assert_response(response, 200, {"completed": False, "completedAt": None, "phoneApps": ["ios", "android"]})
+
+    response = app.handler(guide_event(groups=groups), None)
+    done = {"completed": True, "completedAt": "2027-01-01T00:00:00Z", "phoneApps": ["ios", "android"]}
+    assert_response(response, 200, done)
+    assert_response(app.handler(guide_event("GET", groups=groups), None), 200, done)
+
+
+@pytest.mark.parametrize("body", ["", "  ", {}])
+def test_guide_put_with_an_empty_body_still_finishes_the_guide(app_state, body):
+    app, user_table, _ = app_state
+    put_user(user_table, user_item(sub=CALLER_SUB))
+    app._utc_now = lambda: CREATED_AT
+    response = app.handler(guide_event(body=body), None)
+    assert_response(response, 200, {"completed": True, "completedAt": CREATED_AT})
+
+
+@pytest.mark.parametrize("body,message", [
+    ({"phoneApp": "windows"}, "phoneApp must be ios or android"),
+    ({"phoneApp": "IOS"}, "phoneApp must be ios or android"),
+    ({"phoneApp": None}, "phoneApp must be ios or android"),
+    ({"phoneApp": ["ios"]}, "phoneApp must be ios or android"),
+    ({"phoneapp": "ios"}, "unsupported fields: phoneapp"),
+    ({"phoneApp": "ios", "role": "owner_user"}, "unsupported fields: role"),
+    ("ios", "request body must be valid JSON"),
+    ('["ios"]', "request body must be a JSON object"),
+])
+def test_guide_put_refuses_other_bodies_and_writes_nothing(app_state, body, message):
+    app, user_table, _ = app_state
+    original = user_item(sub=CALLER_SUB)
+    put_user(user_table, original)
+    assert_response(app.handler(guide_event(body=body), None), 400, err(message))
+    assert get_user(user_table, CALLER_SUB) == original
+
+
+def test_guide_phone_app_only_on_the_callers_own_row(app_state):
+    app, user_table, _ = app_state
+    response = app.handler(guide_event(body={"phoneApp": "ios"}), None)
+    assert_response(response, 404, err("not found"))
+    assert get_user(user_table, CALLER_SUB) is None
+
+    other = {**user_item(sub=CALLER_SUB, tenant_id=TENANT_B), "iosAppAt": CREATED_AT}
+    put_user(user_table, other)
+    put_user(user_table)
+    response = app.handler(guide_event(body={"phoneApp": "android"}), None)
+    assert_response(response, 404, err("not found"))
+    response = app.handler(guide_event("GET"), None)
+    assert_response(response, 200, {"completed": False, "completedAt": None})
+    assert get_user(user_table, CALLER_SUB) == other
+    assert get_user(user_table) == user_item()
+
+
 BACKDROPS_BUCKET = "test-user-backdrops"
 BACKDROPS_TABLE = "test-user-backdrops-table"
 

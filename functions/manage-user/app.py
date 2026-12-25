@@ -33,13 +33,17 @@ ROUTES:
     DELETE /users/{cognitoSub}
     DELETE /users/{cognitoSub}/avatar   -- remove a user's optional profile
                                            picture (owner, own tenant only)
-    GET    /users/me/guide   -- any role: has the caller finished the intro guide?
-    PUT    /users/me/guide   -- any role: mark the caller's intro guide as done
+    GET    /users/me/guide   -- any role: has the caller finished the intro guide,
+                                and on which kinds of phone is the app installed?
+    PUT    /users/me/guide   -- any role: mark the caller's intro guide as done,
+                                or ({"phoneApp": "ios" | "android"}) note that
+                                the caller has the app on that kind of phone
 
     The /users/me/guide routes are the only ones open to staff_user: they
-    read/write one field (guideCompletedAt) on the caller's OWN profile row
-    and nothing else, so the admin app shows the guide once per user - not
-    once per browser.
+    read/write three fields (guideCompletedAt, iosAppAt, androidAppAt) on the
+    caller's OWN profile row and nothing else, so the admin app shows the guide
+    once per user - not once per browser - and stops asking a phone's browser
+    to install the app once the user has it on that kind of phone.
 
 ENV_VARS:
     ENVIRONMENT -- "dev" or "prod"
@@ -1393,13 +1397,43 @@ def _client_error_response(exc):
 
 
 _GUIDE_PATH = "me/guide"
+# phoneApp value -> the profile field holding when the app was first opened as
+# an installed app on that kind of phone.
+_PHONE_APP_FIELDS = {"ios": "iosAppAt", "android": "androidAppAt"}
+
+
+def _guide_field(event):
+    """The profile field a PUT sets. No body (or {}) finishes the intro guide;
+    {"phoneApp": ...} notes the installed app and leaves the guide alone."""
+    raw = event.get("body")
+    if raw is None or (isinstance(raw, str) and not raw.strip()):
+        return "guideCompletedAt"
+    body = _parse_json_body(event)
+    _validate_fields(body, {"phoneApp"})
+    if not body:
+        return "guideCompletedAt"
+    value = body["phoneApp"]
+    if not isinstance(value, str) or value not in _PHONE_APP_FIELDS:
+        raise ValueError("phoneApp must be ios or android")
+    return _PHONE_APP_FIELDS[value]
+
+
+def _guide_state(item):
+    completed_at = item.get("guideCompletedAt")
+    done = isinstance(completed_at, str)
+    state = {"completed": done, "completedAt": completed_at if done else None}
+    phone_apps = [kind for kind, field in _PHONE_APP_FIELDS.items() if item.get(field)]
+    if phone_apps:  # missing means none
+        state["phoneApps"] = phone_apps
+    return state
 
 
 def _guide(event, caller_sub, method):
     """GET/PUT /users/me/guide for any role of an active tenant.
 
     Only the caller's own profile row is touched, and only if it belongs to
-    the token's tenant. PUT keeps the first completion time (idempotent).
+    the token's tenant. PUT sets one field and keeps its first time
+    (idempotent).
     """
     try:
         ctx = tenant.for_jwt(event)
@@ -1412,15 +1446,17 @@ def _guide(event, caller_sub, method):
     try:
         if method == "GET":
             item = table(USER_TABLE_NAME).get_item(Key=key, ConsistentRead=True).get("Item") or {}
-            done = item.get("tenantId") == ctx.tenant_id and isinstance(item.get("guideCompletedAt"), str)
-            return _user_response(
-                HTTPStatus.OK.value,
-                {"completed": done, "completedAt": item.get("guideCompletedAt") if done else None},
-            )
+            own = item if item.get("tenantId") == ctx.tenant_id else {}
+            return _user_response(HTTPStatus.OK.value, _guide_state(own))
+        try:
+            field = _guide_field(event)
+        except ValueError as exc:
+            return _user_error(HTTPStatus.BAD_REQUEST.value, str(exc))
         result = table(USER_TABLE_NAME).update_item(
             Key=key,
-            UpdateExpression="SET guideCompletedAt = if_not_exists(guideCompletedAt, :now)",
+            UpdateExpression="SET #field = if_not_exists(#field, :now)",
             ConditionExpression="attribute_exists(PK) AND tenantId = :tenant",
+            ExpressionAttributeNames={"#field": field},
             ExpressionAttributeValues={":now": _utc_now(), ":tenant": ctx.tenant_id},
             ReturnValues="ALL_NEW",
         )
@@ -1432,10 +1468,7 @@ def _guide(event, caller_sub, method):
     except BotoCoreError:
         _logger.exception("guide state failed")
         return _user_error(HTTPStatus.SERVICE_UNAVAILABLE.value, "user service unavailable")
-    return _user_response(
-        HTTPStatus.OK.value,
-        {"completed": True, "completedAt": result["Attributes"]["guideCompletedAt"]},
-    )
+    return _user_response(HTTPStatus.OK.value, _guide_state(result["Attributes"]))
 
 
 @super_access.guard

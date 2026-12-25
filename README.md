@@ -62,16 +62,25 @@ fire; dev: all at once) and a smoke test. The infrastructure repo's
 A push builds, pushes and releases only the functions whose code differs
 from what is live. `scripts/changed-functions.sh` reads the image behind
 each function's `live` alias (every image is tagged with the commit it was
-built from) and asks git whether `functions/<name>/`, `shared/` or
-`requirements.txt` differ between that commit and the pushed one. The
-table it prints is also in the run's summary.
+built from) and asks git whether `functions/<name>/`, `requirements.txt`
+or a file under `shared/` that the function reaches differ between that
+commit and the pushed one. `scripts/function_deps.py <name>` lists those
+files by reading the imports (nothing is run), so `shared/` and
+`functions/` must not import with `importlib` or `__import__`. The table
+it prints, with the reason per function, is also in the run's summary.
 
 - `functions/<name>/**` changed: that function is released.
-- `shared/**` or `requirements.txt` changed: every function is released.
+- `shared/**/*.py` changed: the functions that import it, directly or
+  not (at the pushed commit or at the live one), are released.
+- `requirements.txt` or any other file under `shared/` (JSON, certificates,
+  audio) changed: every function whose image has `shared/` is released, without a look
+  at the imports.
 - Released regardless: a new function folder, a function whose live image
   carries no commit tag (the placeholder image from the infrastructure
   repo's first deploy), a live commit that is not in the clone (rewritten
-  history) and a function the script cannot read.
+  history) and a function the script cannot read. When `shared/` changed,
+  also a function whose list of shared files is empty or cannot be made (a
+  file that does not parse, an import that does not resolve).
 - Comparing against the live commit, not the push range, also covers a
   push whose release failed, a "Redeploy a commit" run and a configuration
   release from the infrastructure repo.
@@ -85,8 +94,12 @@ table it prints is also in the run's summary.
 
 To force a full release: Actions, the environment's workflow ("Dev
 Application CI/CD" or "Prod Application CI/CD"), "Run workflow" from `dev`
-or `main` with "all" ticked. A commit that changes a file under `shared/`
-does the same on the next push (an empty commit does not: nothing differs).
+or `main` with "all" ticked (an empty commit releases nothing: nothing
+differs).
+
+`scripts/check-image-imports.sh <image>...` imports `app.handler` inside
+built images, with no network and dummy variables, and fails on a missing
+module or a syntax error.
 
 Locally, with credentials for the environment,
 `ENVIRONMENT=dev bash scripts/changed-functions.sh` prints the table and
@@ -130,6 +143,14 @@ Run Swagger UI from the repo root, then open `http://localhost:8081`:
 docker compose up -d swagger-ui
 docker compose logs swagger-ui
 ```
+
+`contracts/routes.json` is a copy of the API Gateway routes (method, path,
+auth) from the infrastructure repo. After a route changes there, run
+`python3 generate_routes.py` in `network/api-gateway/` and copy its
+`routes.json` over this one. `tests/test_openapi.py` fails on a restaurant
+or guest route that neither `docs/openapi.yaml` nor a fragment describes,
+unless it is in `contracts/undocumented-routes.txt`, a list that only
+shrinks.
 
 In Swagger's **Servers** selector, replace the `apiId` value (`replace-me`) with
 the deployed dev HTTP API ID and change `region` if needed. For a protected

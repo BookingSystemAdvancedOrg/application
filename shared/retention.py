@@ -59,7 +59,7 @@ ANONYMISED_NAME = "Anonymiserad"
 # Fields removed when a record is anonymised. Everything else (amounts, VAT,
 # lines, dates, numbers, payment ids, company invoice details) stays.
 BOOKING_GUEST_FIELDS = ("customerEmail", "customerPhone", "notes", "marketingOptIn", "language",
-                        "manageTokenHash", "attribution")
+                        "manageTokenHash", "attribution", "movedFromSubscriber")
 ORDER_GUEST_FIELDS = ("customerEmail", "customerPhone", "notes", "marketingOptIn", "language", "attribution")
 # In-person card payments hold no guest data except a receipt address.
 CARD_GUEST_FIELDS = ("receiptEmail", "notice")

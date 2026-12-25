@@ -18,7 +18,8 @@ PURPOSE:
           -> the subscriber's last visit (for "visited within / not since");
              a date still ahead is held apart and counts once it is here
       reservation cancelled, missed or moved
-          -> its held date is taken back
+          -> its held date is taken back (also from the address it had,
+             when the date and the e-mail changed in one edit)
       order payment turns paid
           -> +1 order and its total for its channel and campaign
           -> its welcome-offer code is used up (offer results); a pending
@@ -116,7 +117,10 @@ def _reservation(new, old):
     moved = new.get("date") != old.get("date") if old else not is_new
     if m.valid_email(was_email) and (str(status).startswith(_NO_VISIT) or moved
                                      or (m.valid_email(email) and email != was_email)):
-        m.forget_visit(table, tenant_id, was_email, new.get("reservationId"))
+        m.forget_visit(table, tenant_id, m.subscriber_id(tenant_id, was_email), new.get("reservationId"))
+    # The date and the address changed in one edit: the new row says whose visit it was.
+    if not old and moved and new.get(m.MOVED_FROM):
+        m.forget_visit(table, tenant_id, new[m.MOVED_FROM], new.get("reservationId"))
     if status in _COUNTED and m.valid_email(new.get("customerEmail")):
         _subscriber(table, tenant_row, new, opted_in=bool(new.get("marketingOptIn")) and is_new)
 

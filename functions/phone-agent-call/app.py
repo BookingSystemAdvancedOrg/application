@@ -162,15 +162,29 @@ def add_callback_for(call):
                 row = pa.table().get_item(Key=pa.callback_key(call["tenantId"], callback_id),
                                           ConsistentRead=True).get("Item") or {}
                 if _update_callback(row, item, explicit):
+                    _mail_if_over(call)
                     return callback_id
                 if not explicit:   # closed: the new one keeps the number given earlier in this call
                     phone = row.get("phone") or phone
                 continue
             calls.publish("PhoneCallback.Requested", {"tenantId": call["tenantId"], "locationId": call["locationId"],
                                                       "callbackId": callback_id, "callId": call["callId"]})
+            _mail_if_over(call)
             return callback_id
         return None
     return add
+
+
+def _email_callbacks(call):
+    calls.email_callbacks(call, lambda: client("lambda"))
+
+
+def _mail_if_over(call):
+    """The caller hung up while the assistant noted the callback: the end of
+    the call was handled before the callback was there."""
+    current = calls.get_call(call["tenantId"], call["callId"])
+    if current and current.get("status") == "processed":
+        _email_callbacks(current)
 
 
 def _update_callback(row, item, explicit):
@@ -332,7 +346,7 @@ def finish(call, at, reason="hangup"):
     config = pa.get_config(ended["tenantId"])
     return calls.process(ended, state=state, at=at,
                          notify_cap=lambda t, end: calls.check_cap(tenant_row, config, end, warn=_warn),
-                         notify_callback=lambda c: calls.email_callbacks(c, lambda: client("lambda")))
+                         notify_callback=_email_callbacks)
 
 
 # --- webhooks ----------------------------------------------------------------------------

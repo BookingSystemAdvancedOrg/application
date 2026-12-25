@@ -86,7 +86,8 @@ def _index_calls():
         try:
             pa.table().update_item(Key={"PK": call["PK"], "SK": call["SK"]},
                                    UpdateExpression="SET GSI1PK = :p, GSI1SK = :s",
-                                   ConditionExpression="#st <> :done", ExpressionAttributeNames={"#st": "status"},
+                                   ConditionExpression="attribute_exists(PK) AND #st <> :done",
+                                   ExpressionAttributeNames={"#st": "status"},
                                    ExpressionAttributeValues={":p": calls.OPEN_INDEX_PK, ":s": call["startedAt"],
                                                               ":done": "processed"})
         except ClientError as exc:
@@ -96,7 +97,7 @@ def _index_calls():
 
 def _check_cap(tenant_id, end):
     """CapReached for minutes only the sweep metered. No 80 % e-mail from
-    here: this function may not invoke notification."""
+    here: phone-agent-call sends it after its next call."""
     row = {**(tenant.get_tenant(tenant_id, fresh=True) or {}), "tenantId": tenant_id}
     calls.check_cap(row, pa.get_config(tenant_id), end, warn=None)
 

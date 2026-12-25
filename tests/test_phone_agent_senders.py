@@ -162,6 +162,35 @@ def test_the_sweep_mails_a_callback_of_a_call_without_an_end_webhook(live):
     assert [m["to"] for m in _mails(live)] == ["bistro@example.se"]
 
 
+def test_a_callback_noted_after_the_caller_hung_up_is_mailed_once(live):
+    """The end webhook can arrive while the turn that notes the callback still runs."""
+    _location_email(live, "bistro@example.se")
+    phone = Phone(live)
+    add = live.live.add_callback_for(phone.row())
+    phone.hang_up()
+    assert phone.row()["status"] == "processed" and not _mails(live)
+    for topic in ("booking sent", "other allergy"):
+        add(name="Anna", phone=CALLER, topic=topic)
+    assert len(_mails(live)) == 1
+
+
+def test_a_failed_minutes_check_does_not_lose_the_mail(live, monkeypatch):
+    """The provider's retry finds the call processed, so nothing would send it later."""
+    _location_email(live, "bistro@example.se")
+    phone = Phone(live)
+    _callback(live, phone)
+
+    def down(*args, **kwargs):
+        raise ClientError({"Error": {"Code": "InternalServerError"}}, "UpdateItem")
+
+    monkeypatch.setattr(live.live.calls, "check_cap", down)
+    try:
+        phone.hang_up()
+    except ClientError:
+        pass
+    assert len(_mails(live)) == 1
+
+
 # --- the sweep's index ------------------------------------------------------------------------------
 
 def _open_calls():
@@ -232,3 +261,14 @@ def test_calls_without_the_keys_are_swept_hourly_and_keyed_nightly(live):
     jobs.nightly(at)
     (row,) = _open_calls()
     assert row["callId"] == second.call_id and row["GSI1SK"] == row["startedAt"]
+
+
+def test_a_call_removed_during_the_nightly_job_is_not_written_back(live, monkeypatch):
+    jobs = _jobs(live)
+    phone = Phone(live)
+    _unkey(phone.row())
+    gone = phone.row()
+    pa.table().delete_item(Key={"PK": gone["PK"], "SK": gone["SK"]})
+    monkeypatch.setattr(jobs, "_unprocessed_calls", lambda: [gone])
+    jobs._index_calls()
+    assert _open_calls() == []

@@ -266,18 +266,35 @@ def _topic_sv(topic):
     return "; ".join(parts)
 
 
+def _claim_mail(row):
+    """The callback row as it is now, marked as mailed; None when it was mailed or closed meanwhile."""
+    try:
+        return pa.table().update_item(
+            Key={"PK": row["PK"], "SK": row["SK"]}, UpdateExpression="SET mailedAt = :at",
+            ConditionExpression="#s = :open AND attribute_not_exists(mailedAt)",
+            ExpressionAttributeNames={"#s": "status"},
+            ExpressionAttributeValues={":at": pa.iso(pa.now()), ":open": "open"},
+            ReturnValues="ALL_NEW")["Attributes"]
+    except ClientError as exc:
+        if dynamo.conditional_failed(exc):
+            return None
+        raise
+
+
 def email_callbacks(call, client):
     """phone-agent.callback-summary: one e-mail to the restaurant per callback
     of the call that is still open, read after the call so corrections are in.
+    `mailedAt` on the row is claimed first, so no callback is mailed twice.
     A failure is only logged: the task is in Bokningar either way."""
     tenant_id, call_id = call["tenantId"], call["callId"]
     try:
+        function = os.environ["NOTIFICATION_FUNCTION_NAME"]
         for suffix in CALLBACK_SUFFIXES:
             row = pa.table().get_item(Key=pa.callback_key(tenant_id, call_id + suffix),
                                       ConsistentRead=True).get("Item")
             if not row:
                 return
-            if row.get("status") != "open":
+            if row.get("status") != "open" or row.get("mailedAt"):
                 continue
             location = tenant.get_location(tenant_id, call["locationId"]) or {}
             to = location.get("email") or (tenant.get_tenant(tenant_id) or {}).get("replyToEmail")
@@ -285,6 +302,9 @@ def email_callbacks(call, client):
                 logger.error(json.dumps({"notice": "callback_summary", "failed": "no_address", "tenantId": tenant_id,
                                          "locationId": call["locationId"]}))
                 return
+            row = _claim_mail(row)
+            if not row:
+                continue
             base = (os.environ.get("ADMIN_DASHBOARD_URL") or "").rstrip("/")
             lines = ["Någon vill bli uppringd.", "",
                      f"Namn: {row.get('name') or '-'}", f"Nummer: {row.get('phone') or '-'}",
@@ -293,7 +313,7 @@ def email_callbacks(call, client):
             notice = {"version": 1, "kind": "phone-agent.callback-summary", "tenantId": tenant_id,
                       "locationId": call["locationId"], "channel": "email", "to": to, "subject": "Ring tillbaka",
                       "text": "\n".join(lines), "replyTo": None}
-            client().invoke(FunctionName=os.environ["NOTIFICATION_FUNCTION_NAME"], InvocationType="Event",
+            client().invoke(FunctionName=function, InvocationType="Event",
                             Payload=json.dumps({"notice": notice}).encode("utf-8"))
     except (BotoCoreError, ClientError, KeyError) as exc:
         logger.warning(json.dumps({"notice": "callback_summary", "invoke": "failed", "type": type(exc).__name__}))
@@ -364,10 +384,10 @@ def process(call, *, state=None, at=None, notify_cap=None, notify_callback=None)
                                 "billedMinutes": minutes, "outcome": outcome,
                                 "reservationId": state.get("reservationId"), "callbackId": state.get("callbackId"),
                                 "counterOffer": counter})   # guaranteePending is on the call row, not in the contract
+    if notify_callback:     # first: it never raises, and a retry finds the call processed
+        notify_callback(call)
     if notify_cap:
         notify_cap(call["tenantId"], end)
-    if notify_callback:
-        notify_callback(call)
     return done
 
 

@@ -767,9 +767,9 @@ def _keep_receipt(item):
 def run_charge(item, kind, now, actor, amount=None):
     """begin -> Stripe -> record. A Stripe outage leaves payment.status
     pending (retry_fees tries again every 15 minutes, staff can too; the same
-    attempt key can't double-charge). When
-    someone else settled the fee meanwhile (another member of staff, the
-    webhook) the booking as it is now is returned."""
+    attempt key can't double-charge). When someone else settled the fee
+    meanwhile (another member of staff, the webhook) the booking as it is
+    now is returned."""
     try:
         item = begin_charge_update(item, kind, now, actor, amount)
     except ClientError as exc:

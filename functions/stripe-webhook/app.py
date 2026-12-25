@@ -41,8 +41,8 @@ PURPOSE:
     are ignored.
 
     Gift cards and event tickets: the four event types above plus
-    charge.dispute.closed and refund.failed whose object carries metadata.kind = "giftcard"
-    (or "ticket") go to the gift-cards (or events-tickets) feature
+    charge.dispute.closed and refund.failed whose object carries
+    metadata.kind = "giftcard" (or "ticket") go to the gift-cards (or events-tickets) feature
     (stripe.event hook, shared/feature_hooks.py) with type, account and
     object, and its result is answered; a failing feature answers 500 so
     Stripe retries. Any other kind is handled as before. Nothing else
@@ -193,10 +193,11 @@ def _charge_refunded(obj, account, now):
 
 def _with_intent_metadata(obj, account):
     """A Dispute carries no metadata of its own (Stripe does not copy the
-    PaymentIntent's), nor does a refund made in the Stripe Dashboard, so the PaymentIntent is read on the event's account and
-    its metadata (kind, tenantId, purchaseId/orderId) put on the object. The
-    object as it is when the platform key is not configured or it
-    names no PaymentIntent; StripeUnavailable propagates (Stripe retries)."""
+    PaymentIntent's), nor does a refund made in the Stripe Dashboard, so the
+    PaymentIntent is read on the event's account and its metadata (kind,
+    tenantId, purchaseId/orderId) put on the object. The object as it is
+    when the platform key is not configured or it names no PaymentIntent;
+    StripeUnavailable propagates (Stripe retries)."""
     intent_id = obj.get("payment_intent")
     if isinstance(intent_id, dict):
         intent_id = intent_id.get("id")

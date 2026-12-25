@@ -676,8 +676,8 @@ def guest_view(item, location=None):
         # How it was paid (Swish, Klarna, Apple Pay, "Visa ****4242"...).
         "paidWith": payment_methods.view(item.get("paidWith")),
         # A refund came back to the restaurant (refund.failed), or the gift card
-        # of a cancelled order is void: the site then
-        # says the restaurant pays back another way, never a method promise.
+        # of a cancelled order is void: the site then says the restaurant pays
+        # back another way, never a method promise.
         "refundIssue": True if item.get("refundFailed") or (item.get("giftCard") or {}).get("unreturnedOre") else None,
         # Paid after the order's day: never cooked, the restaurant refunds it.
         "paidLate": True if item.get("paidLate") else None,

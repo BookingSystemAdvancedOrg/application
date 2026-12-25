@@ -38,6 +38,7 @@ _TEXT = {
         "sms.cancelled": ("{restaurant}: Tyvärr kan vi inte ta emot din beställning #{number}. "
                           "Pengarna betalas tillbaka inom några bankdagar."),
         "sms.refunded": "{restaurant}: {amount} har betalats tillbaka för din beställning #{number}.",
+        "sms.refunded.direct": "{restaurant}: Vi betalar tillbaka {amount} för din beställning #{number}.",
         "receipt.subject": "Kvitto beställning #{number} - {restaurant}",
         "receipt.lead.pickup": ("Tack för din beställning! Du får ett sms när restaurangen har börjat laga den "
                                 "och ett när den är klar att hämta."),
@@ -65,6 +66,16 @@ _TEXT = {
                                       "presentkortet du betalade med är spärrat."),
         "refunded.subject": "Återbetalning för beställning #{number} - {restaurant}",
         "refunded.lead": "{restaurant} har betalat tillbaka {amount} för din beställning #{number}. {when}",
+        "refunded.lead.gift": ("{restaurant} har betalat tillbaka {amount} för din beställning #{number} till ditt "
+                               "presentkort ****{last4}."),
+        "refunded.lead.split": ("{restaurant} har betalat tillbaka {amount} för din beställning #{number}: {gift} "
+                                "till ditt presentkort ****{last4} och {card} {back}."),
+        # The gift card is void: the restaurant pays that part by hand.
+        "refunded.lead.void": ("{restaurant} betalar tillbaka {amount} för din beställning #{number} direkt till dig, "
+                               "eftersom presentkortet du betalade med är spärrat."),
+        "refunded.lead.void.split": ("{restaurant} betalar tillbaka {amount} för din beställning #{number}: {card} "
+                                     "{back} och {gift} av restaurangen direkt till dig, eftersom presentkortet du "
+                                     "betalade med är spärrat."),
         # How the money goes back, by how the guest paid (shared/payment_methods.py).
         "back.card": "till ditt kort inom några bankdagar",
         "back.swish": "via Swish, oftast inom några minuter",
@@ -111,6 +122,7 @@ _TEXT = {
         "sms.cancelled": ("{restaurant}: Sorry, we can't take your order #{number}. "
                           "You will be refunded within a few business days."),
         "sms.refunded": "{restaurant}: {amount} has been refunded for your order #{number}.",
+        "sms.refunded.direct": "{restaurant}: We will refund {amount} for your order #{number}.",
         "receipt.subject": "Receipt order #{number} - {restaurant}",
         "receipt.lead.pickup": ("Thanks for your order! We'll text you when the restaurant starts on it "
                                 "and when it's ready to collect."),
@@ -137,6 +149,15 @@ _TEXT = {
                                       "the gift card you paid with has been blocked."),
         "refunded.subject": "Refund for order #{number} - {restaurant}",
         "refunded.lead": "{restaurant} has refunded {amount} for your order #{number}. {when}",
+        "refunded.lead.gift": ("{restaurant} has refunded {amount} for your order #{number} to your gift card "
+                               "****{last4}."),
+        "refunded.lead.split": ("{restaurant} has refunded {amount} for your order #{number}: {gift} to your gift "
+                                "card ****{last4} and {card} {back}."),
+        "refunded.lead.void": ("{restaurant} will refund {amount} for your order #{number} directly to you, because "
+                               "the gift card you paid with has been blocked."),
+        "refunded.lead.void.split": ("{restaurant} will refund {amount} for your order #{number}: {card} {back} and "
+                                     "{gift} by the restaurant directly to you, because the gift card you paid with "
+                                     "has been blocked."),
         "back.card": "to your card within a few business days",
         "back.swish": "via Swish, usually within minutes",
         "back.klarna": "via Klarna within a few business days",
@@ -276,6 +297,29 @@ def _cancelled_lead(item, lang):
     return _t(lang, "cancelled.lead.split", card=money(card_ore), gift=money(gift_ore), last4=last4, back=back)
 
 
+def _refunded(item):
+    """(card, gift, by hand, reason) of the refund the notice is about, in
+    öre. A refund of the card part alone keeps its amount in refund.notice."""
+    notice = item.get("notice") or {}
+    card, gift, by_hand = (int(notice.get(k) or 0) for k in ("card", "gift", "byHand"))
+    if card or gift or by_hand:
+        return card, gift, by_hand, notice.get("reason")
+    stored = (item.get("refund") or {}).get("notice") or {}
+    return int(stored.get("amount") or 0), 0, 0, stored.get("reason")
+
+
+def _refunded_lead(item, lang, name, number):
+    card, gift, by_hand, reason = _refunded(item)
+    way = _way(item)
+    key = ".void" if by_hand else ".gift" if gift else ""
+    if card and key:
+        key = ".void.split" if by_hand else ".split"
+    lead = _t(lang, f"refunded.lead{key}", restaurant=name, amount=money(card + gift + by_hand), number=number,
+              card=money(card), gift=money(gift or by_hand), last4=str((item.get("giftCard") or {}).get("last4") or ""),
+              back=_t(lang, f"back.{way}"), when=_t(lang, f"when.{way}"))
+    return lead + (" " + _t(lang, "refunded.reason", reason=_clip(reason, 200)) if reason else "")
+
+
 def _stripe_label(item, lang):
     """The receipt's payment row: "Swish", "Apple Pay", "Visa ****4242", or
     Kort (Stripe) without paidWith (as _way)."""
@@ -321,15 +365,17 @@ def staff_refund_failed(item, tenant_row, location, admin_url=None):
 
 
 def staff_gift_card_unreturned(item, tenant_row, location, admin_url=None):
-    """(subject, text): the restaurant's e-mail when a cancelled order was paid
-    with a gift card that is void: nothing goes back to the card, so the
-    restaurant pays that part. No guest contact details: they are in admin."""
+    """(subject, text): the restaurant's e-mail when an order that is refunded
+    or cancelled was paid with a gift card that is void: nothing goes back to
+    the card, so the restaurant pays that part. No guest contact details: they
+    are in admin."""
     gift = item.get("giftCard") or {}
-    amount = money(int(gift.get("unreturnedOre") or 0))
+    void = [e for e in gift.get("refundItems") or [] if e.get("void")]
+    amount = money(int(void[-1]["amount"] if void else gift.get("unreturnedOre") or 0))
     number, name = item.get("number"), restaurant_name(tenant_row, location)
     subject = f"Betala tillbaka {amount}: beställning #{number} {item.get('date')} - {name}"
     lines = [
-        f"Beställning #{number} ({item.get('date')}) avbryts. {amount} var betalt med presentkort "
+        f"Beställning #{number} ({item.get('date')}) betalas tillbaka. {amount} var betalt med presentkort "
         f"****{gift.get('last4') or ''}, som är spärrat, så pengarna kan inte läggas tillbaka på det.",
         f"Betala tillbaka {amount} till gästen på annat sätt, till exempel med Swish eller kontant.",
     ]
@@ -357,10 +403,10 @@ def sms(kind, item, tenant_row, location, link=None):
         "where": _t(lang, "sms.where", address=address) if address else "",
     }
     if kind in ("order_cancelled", "order_refunded"):
-        paid = (item.get("refund") or {}).get("notice") or {}
-        values["amount"] = money(paid.get("amount") or 0)
-        key = "sms.refunded" if kind == "order_refunded" else \
-            "sms.cancelled.direct" if (item.get("giftCard") or {}).get("unreturnedOre") else "sms.cancelled"
+        card, gift, by_hand, _ = _refunded(item)
+        values["amount"] = money(card + gift + by_hand)
+        direct = by_hand if kind == "order_refunded" else (item.get("giftCard") or {}).get("unreturnedOre")
+        key = f"sms.{'refunded' if kind == 'order_refunded' else 'cancelled'}{'.direct' if direct else ''}"
         return _t(lang, key, **values)[:SMS_MAX]
     if kind == "order_started":
         text = _t(lang, f"sms.started.{'table' if item.get('mode') == 'table' else 'pickup'}", **values)
@@ -390,12 +436,8 @@ def email(kind, item, tenant_row, location, link):
         lead = _t(lang, "ready.lead") + (_t(lang, "pickup.at", address=location["address"])
                                          if (location or {}).get("address") else "")
     elif kind == "order_refunded":
-        notice = (item.get("refund") or {}).get("notice") or {}
         subject = _t(lang, "refunded.subject", number=number, restaurant=name)
-        lead = _t(lang, "refunded.lead", restaurant=name, amount=money(notice.get("amount") or 0), number=number,
-                  when=_t(lang, f"when.{_way(item)}"))
-        if notice.get("reason"):
-            lead += " " + _t(lang, "refunded.reason", reason=_clip(notice["reason"], 200))
+        lead = _refunded_lead(item, lang, name, number)
     else:
         subject = _t(lang, "cancelled.subject", number=number, restaurant=name)
         lead = _cancelled_lead(item, lang)

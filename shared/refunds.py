@@ -136,6 +136,8 @@ class Domain:
     Changed when the condition fails and returns the updated item."""
 
     prefix = "refund"
+    # Younger pending refunds are somebody else's click still running.
+    stale_seconds = STALE_SECONDS
 
     def state(self, item):  # pragma: no cover - interface
         raise NotImplementedError
@@ -157,7 +159,7 @@ def start(domain, item, *, amount, cap, actor, now, reason=None, notify=True, ke
     completed refund (or None when the webhook completed it first)."""
     st = domain.state(item)
     if st["pending"]:
-        if _age_seconds(st["pending"], now) < STALE_SECONDS:
+        if _age_seconds(st["pending"], now) < domain.stale_seconds:
             raise Conflict("refund_in_progress")
         finish(domain, item, st["pending"], now, replay=True)
         raise Conflict("changed_retry")

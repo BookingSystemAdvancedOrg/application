@@ -340,6 +340,34 @@ def test_online_reserve_reverse_and_refund_once(env):
     assert miss["code"] == "gift_card_not_found"  # A's code at B
 
 
+def test_an_order_is_refunded_in_parts_never_more_than_it_took(env):
+    code, card_id = issue(env, amount=250)
+    order = {"tenantId": TENANT_A, "locationId": LOC_A, "orderId": "ord1"}
+    hook(env, "checkout.giftcard", **order, op="reserve", code=code, totalOre=20000)
+
+    def part(n, amount):
+        return hook(env, "checkout.giftcard", **order, op="refundPart", n=n, amountOre=amount)
+    assert part(1, 5000) == {"ok": True, "reversedOre": 5000, "creditedOre": 5000}
+    assert part(1, 5000) == {"ok": True, "reversedOre": 5000, "creditedOre": 5000}  # sent again: once
+    assert hook(env, "checkout.giftcard", **order, op="reserve", code=code, totalOre=20000)["code"] == "changed_retry"
+    assert part(2, 99999)["reversedOre"] == 15000
+    assert part(3, 1) == {"ok": True, "reversedOre": 0, "creditedOre": 20000}
+    assert int(gc.get_card(TENANT_A, card_id)["balanceOre"]) == 25000
+    for bad in ({"n": 0, "amountOre": 1}, {"n": 1, "amountOre": -1}, {"n": True, "amountOre": 1}, {"n": 1}):
+        assert hook(env, "checkout.giftcard", **order, op="refundPart", **bad)["status"] == 400
+    assert hook(env, "checkout.giftcard", **{**order, "orderId": "other"}, op="refundPart", n=1,
+                amountOre=100) == {"ok": True, "reversedOre": 0, "creditedOre": 0}
+
+
+def test_a_full_refund_after_a_part_credits_only_the_rest(env):
+    code, card_id = issue(env, amount=250)
+    order = {"tenantId": TENANT_A, "locationId": LOC_A, "orderId": "ord1"}
+    hook(env, "checkout.giftcard", **order, op="reserve", code=code, totalOre=20000)
+    hook(env, "checkout.giftcard", **order, op="refundPart", n=1, amountOre=5000)
+    assert hook(env, "checkout.giftcard", **order, op="refund")["reversedOre"] == 15000
+    assert int(gc.get_card(TENANT_A, card_id)["balanceOre"]) == 25000
+
+
 # --- E6-E10 owner ---------------------------------------------------------------------------------
 
 def test_list_detail_and_liability(env):
@@ -726,6 +754,19 @@ def test_accounting_events_a_checkout_abandoned_over_midnight_is_reversed_the_ne
     assert days["2026-11-05"] == {"stripe": 15000, "giftCardLiability": -15000}
     # the liability is what is left on the card
     assert -sum(d["giftCardLiability"] for d in days.values()) == int(gc.get_card(TENANT_A, card_id)["balanceOre"])
+
+
+def test_accounting_events_a_part_refunded_order_moves_stripe_to_the_liability(env):
+    code, _ = issue(env)
+    order = {"tenantId": TENANT_A, "locationId": LOC_A, "orderId": "ord9"}
+    hook(env, "checkout.giftcard", **order, op="reserve", code=code, totalOre=20000)
+    hook(env, "checkout.giftcard", **order, op="refundPart", n=1, amountOre=5000)
+    (event,) = hook(env, "accounting.events", tenantId=TENANT_A, locationId=LOC_A, first="2026-11-04",
+                    last="2026-11-04")["events"]
+    roles = {}
+    for p in event["postings"]:
+        roles[p["role"]] = roles.get(p["role"], 0) + p["amount"]
+    assert roles == {"stripe": 50000 - 15000, "giftCardLiability": -50000 + 15000} and event["warnings"] == []
 
 
 def test_privacy_export_and_erase_keep_the_card(env):

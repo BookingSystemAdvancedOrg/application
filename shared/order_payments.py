@@ -21,9 +21,11 @@
              Every write is conditional on status pending_payment, so the
              webhook, the guest's status page and Stripe's retries can all
              try - the first wins and the rest are no-ops.
-    refund   owner refund (part of the card payment) or staff cancel (what is
-             left): Refund with an explicit amount, key refund-<orderId>-<n>
-             (shared/refunds.py: reserved, capped, recorded once)
+    refund   owner refund (an amount) or staff cancel (what is left): the card
+             part first, a Refund with an explicit amount, key
+             refund-<orderId>-<n>; the rest back to the gift card, credit
+             refund-order-<orderId>-<n>. Both follow shared/refunds.py:
+             reserved, capped, recorded once
 
 Methods: only card (Apple Pay, Google Pay), Swish and Klarna; whatever else
 the account has on is never offered (shared/payment_methods.py
@@ -161,13 +163,13 @@ def settle_paid(item, session, now, actor, *, method="online"):
 
 
 def settle_failed(item, now, actor, reason):
-    """pending_payment -> failed."""
+    """pending_payment -> failed; its place in the pickup slot is free again."""
     if item.get("status") != o.PENDING_PAYMENT:
         return None
     entry = o.history_entry("payment_failed", actor, now, status=o.FAILED, reason=reason)
     try:
-        result = dynamo.table(o.order_table()).update_item(
-            Key=o.order_key(item["locationId"], item["date"], item["orderId"]),
+        return o.end_order(
+            item, Key=o.order_key(item["locationId"], item["date"], item["orderId"]),
             UpdateExpression=(
                 "SET #s = :failed, paymentStatus = :pfailed, failureReason = :reason, updatedAt = :now, "
                 "history = list_append(if_not_exists(history, :empty), :entry), "
@@ -178,13 +180,11 @@ def settle_failed(item, now, actor, reason):
                 ":failed": o.FAILED, ":pfailed": o.PAY_FAILED, ":reason": reason, ":now": o.iso(now),
                 ":entry": [entry], ":empty": [], ":zero": 0, ":one": 1, ":pending": o.PENDING_PAYMENT,
             },
-            ReturnValues="ALL_NEW",
         )
     except ClientError as exc:
         if dynamo.conditional_failed(exc):
             return None
         raise
-    return result["Attributes"]
 
 
 def reverse_gift_card(item, now):
@@ -233,11 +233,27 @@ def sync_from_stripe(item, now, actor):
 # Booqy started: key refund-<orderId>-<n>), rev, pending?, items [{n?, amount,
 # at, by, reason?, refundId?, external?}], notice? {amount, reason?} (what
 # the guest's order_refunded e-mail says)}. Older records carry only
-# {amount, at[, refundId, status]}. paymentStatus follows the card part:
-# paid -> partly_refunded -> refunded.
+# {amount, at[, refundId, status]}.
+# order.giftCard carries the same for its part: refundedOre (back on the card),
+# unreturnedOre (the card is void: paid by hand), refundedAt (last),
+# refundCount, refundRev, refundPending?, refundItems [{n, amount, at, by,
+# reason?, void?}]. Orders cancelled before the list have no refundItems.
+# paymentStatus follows both: paid -> partly_refunded -> refunded.
 
 REFUNDABLE_STATUSES = (o.CONFIRMED, o.PREPARING, o.READY, o.COMPLETED)
 PAID_STATUSES = (o.PAY_PAID, o.PAY_PARTLY_REFUNDED, o.PAY_REFUNDED)
+
+
+def _pay_status(item, card_ore, gift_ore):
+    return o.PAY_REFUNDED if card_ore + gift_ore >= int(item.get("totalAmount") or 0) else o.PAY_PARTLY_REFUNDED
+
+
+def _same(path, value, name, values):
+    """A condition: ``path`` is still what was read."""
+    if value is None:
+        return f"attribute_not_exists({path})"
+    values[name] = value
+    return f"{path} = {name}"
 
 
 class _CardRefunds(refunds.Domain):
@@ -272,12 +288,9 @@ class _CardRefunds(refunds.Domain):
         sets = ["#rf = :refund", "updatedAt = :now"]
         values = {":refund": record, ":now": o.iso(now)}
         names = {"#rf": "refund"}
-        charged = charged_amount(item)
-        pay = item.get("paymentStatus")
-        if pay in PAID_STATUSES and new["total"] > 0:
-            pay = o.PAY_REFUNDED if new["total"] >= charged else o.PAY_PARTLY_REFUNDED
+        if item.get("paymentStatus") in PAID_STATUSES and new["total"] > 0:
             sets.append("paymentStatus = :pay")
-            values[":pay"] = pay
+            values[":pay"] = _pay_status(item, new["total"], o.gift_returned(item))
         if completed:
             sets.append("history = list_append(if_not_exists(history, :empty), :entries)")
             values[":empty"] = []
@@ -297,6 +310,8 @@ class _CardRefunds(refunds.Domain):
             values[":total"] = old["total"]
         else:
             condition = "attribute_exists(PK) AND attribute_not_exists(#rf)"
+        if item.get("giftCard"):  # paymentStatus is of both parts
+            condition += " AND " + _same("giftCard.refundRev", item["giftCard"].get("refundRev"), ":grev", values)
         try:
             result = dynamo.table(o.order_table()).update_item(
                 Key=o.order_key(item["locationId"], item["date"], item["orderId"]),
@@ -324,9 +339,167 @@ def refund(item, amount, now, actor, *, reason=None, notify=True, notice_kind=o.
     return item
 
 
-def failed_refund_total(item):
-    """öre of refunds Stripe gave back to the balance (refundFailed)."""
-    return sum(int(e.get("amount") or 0) for e in item.get("refundFailed") or [] if isinstance(e, dict))
+class _GiftCardRefunds(refunds.Domain):
+    """The gift card's part, credited by the gift-cards feature. Its credit
+    has an id per refund and is capped there too, so a pending one is always
+    safe to send again (no waiting)."""
+
+    stale_seconds = 0
+
+    def __init__(self, item, *, told_with=0):
+        self.prefix = f"refund-order-{item['orderId']}"
+        self.told_with = told_with  # the card part of the same refund (one message to the guest)
+        self.credited = 0
+
+    def state(self, item):
+        gift = item.get("giftCard") or {}
+        return refunds.normal(o.gift_returned(item), gift.get("refundCount"), gift.get("refundRev"),
+                              gift.get("refundPending"), gift.get("refundItems"))
+
+    def reload(self, item):
+        return o.load(item["locationId"], item["orderId"])
+
+    def create(self, item, pending, *, replay=False):
+        amount = int(pending["amount"])
+        # Regardless of the flag: the order carries the card (CONTRACTS.md 9.2).
+        answer = feature_hooks.call("checkout.giftcard", {
+            "tenantId": item["tenantId"], "op": "refundPart", "locationId": item["locationId"],
+            "orderId": item["orderId"], "amountOre": amount, "n": int(pending["n"])},
+            targets=["gift-cards"]).get("gift-cards")
+        if answer is None or not answer["ok"]:
+            raise feature_hooks.HookFailed("gift-cards")
+        self.credited = int(answer.get("reversedOre") or 0)
+        if not self.credited and int(answer.get("creditedOre") or 0) >= o.gift_returned(item) + amount:
+            self.credited = amount  # put back earlier, by a cancel that was never recorded
+        return {}
+
+    def write(self, item, old, new, completed, now):
+        gift = {k: v for k, v in item["giftCard"].items() if k != "refundPending"}
+        gift.update(refundCount=new["count"], refundRev=new["rev"])
+        if new["pending"]:
+            gift["refundPending"] = new["pending"]
+        sets, values, notices = ["giftCard = :gift", "updatedAt = :now"], {":gift": gift, ":now": o.iso(now)}, []
+        for entry in completed:
+            void = not self.credited
+            entry = {**entry, **({"void": True} if void else {"amount": self.credited})}
+            field = "unreturnedOre" if void else "refundedOre"
+            gift.update({"refundedOre": int(gift.get("refundedOre") or 0), "refundedAt": o.iso(now),
+                         "refundItems": [*old["items"], entry]})
+            gift[field] = int(gift.get(field) or 0) + entry["amount"]
+            sets += ["history = list_append(if_not_exists(history, :empty), :entries)", "paymentStatus = :pay"]
+            values.update({":empty": [], ":entries": [o.history_entry(
+                "refunded", entry.get("by"), now, amount=entry["amount"], reason=entry.get("reason"), to="giftCard")],
+                ":pay": _pay_status(item, int((item.get("refund") or {}).get("amount") or 0),
+                                    o.gift_returned({"giftCard": gift}))})
+            if void:
+                notices.append(o.notice(o.NOTICE_GIFT_CARD_UNRETURNED, now))
+            if entry.get("notify"):
+                notices.append(_refund_notice(now, self.told_with, entry.get("reason"),
+                                              **{"byHand" if void else "gift": entry["amount"]}))
+        if notices:
+            sets.append("notice = :notice")
+            values[":notice"] = notices[0]
+        condition = " AND ".join([
+            _same("giftCard.refundRev", old["rev"] or None, ":rev", values),
+            _same("giftCard.refundedOre", item["giftCard"].get("refundedOre"), ":back", values),
+            _same("refund.amount", (item.get("refund") or {}).get("amount"), ":card", values)])
+        try:
+            updated = _set(item, sets, values, "attribute_exists(giftCard) AND " + condition)
+        except ClientError as exc:
+            if dynamo.conditional_failed(exc):
+                raise refunds.Changed() from None
+            raise
+        # The restaurant's message and the guest's are two: one notice per write.
+        return tell(updated, notices[1], now) if notices[1:] else updated
+
+
+def _set(item, sets, values, condition):
+    return dynamo.table(o.order_table()).update_item(
+        Key=o.order_key(item["locationId"], item["date"], item["orderId"]),
+        UpdateExpression="SET " + ", ".join(sets), ConditionExpression=condition,
+        ExpressionAttributeValues=values, ReturnValues="ALL_NEW")["Attributes"]
+
+
+def _refund_notice(now, card, reason, **parts):
+    """order_refunded with its parts (öre): card, gift (back on the gift card),
+    byHand (the gift card is void)."""
+    return o.notice(o.NOTICE_REFUNDED, now, card=card, reason=reason, **parts)
+
+
+def tell(item, notice, now):
+    return _set(item, ["notice = :notice", "updatedAt = :now"], {":notice": notice, ":now": o.iso(now)},
+                "attribute_exists(PK)")
+
+
+def refund_gift_card(item, amount, now, actor, *, reason=None, notify=False, told_with=0):
+    """(Part of) the gift card's part back to the card; amount None = what is
+    left. Raises refunds.Conflict, feature_hooks.HookFailed (the refund stays
+    pending and the next request finishes it)."""
+    item, _ = refunds.start(_GiftCardRefunds(item, told_with=told_with), item, amount=amount,
+                            cap=int(item["giftCard"]["debitedOre"]), actor=actor, now=now, reason=reason,
+                            notify=notify and bool(item.get("customerEmail") or item.get("customerPhone")))
+    return item
+
+
+def finish_gift_refund(item, now):
+    """Finishes a gift card refund whose answer was lost."""
+    pending = (item.get("giftCard") or {}).get("refundPending")
+    return refunds.finish(_GiftCardRefunds(item), item, pending, now, replay=True)[0] if pending else item
+
+
+def refund_order(item, amount, now, actor, *, reason=None, notify=True):
+    """Owner refund of any amount up to what is left: the card part first, the
+    rest back to the gift card. The guest gets one message with both parts."""
+    if item.get("paymentStatus") not in PAID_STATUSES:
+        raise o.InvalidState("not_paid")
+    if item.get("status") not in REFUNDABLE_STATUSES:
+        raise o.InvalidState("not_refundable")
+    if (item.get("giftCard") or {}).get("refundPending"):
+        finish_gift_refund(item, now)
+        raise refunds.Conflict("changed_retry")  # what is left is not what the owner saw
+    card_left = o.refundable_amount(item)
+    amount = refunds.parse_amount(amount, card_left + o.gift_refundable(item))
+    card = min(amount, card_left)
+    if card:
+        item = refund(item, card, now, actor, reason=reason, notify=notify and card == amount)
+    if card == amount:
+        return item
+    try:
+        return refund_gift_card(item, amount - card, now, actor, reason=reason, notify=notify, told_with=card)
+    except (feature_hooks.HookFailed, refunds.Conflict):
+        if card and notify:
+            tell(item, _refund_notice(now, card, reason), now)
+        raise
+
+
+def handled(item, now, actor):
+    return {"amount": o.by_hand_total(item), "at": o.iso(now), "by": actor}
+
+
+def mark_repaid(item, amount, now, actor):
+    """The restaurant has paid the guest by hand what could not go back the way
+    it was paid. ``amount`` is what the screen showed (o.repay_amount): more
+    may have come back meanwhile, so another amount is changed_retry."""
+    if amount <= 0 or amount != o.repay_amount(item):
+        raise o.InvalidState("changed_retry")
+    before, failed = item.get("refundHandled"), item.get("refundFailed")
+    values = {":handled": handled(item, now, actor), ":now": o.iso(now),
+              ":empty": [], ":zero": 0, ":one": 1,
+              ":entry": [o.history_entry("repaid_by_hand", actor, now, amount=amount)]}
+    if failed:
+        values[":n"] = len(failed)
+    condition = " AND ".join([
+        "size(refundFailed) = :n" if failed else "attribute_not_exists(refundFailed)",
+        _same("refundHandled", before, ":before", values),
+        _same("giftCard.unreturnedOre", (item.get("giftCard") or {}).get("unreturnedOre"), ":void", values)])
+    try:
+        return _set(item, ["refundHandled = :handled", "updatedAt = :now",
+                           "history = list_append(if_not_exists(history, :empty), :entry)",
+                           "version = if_not_exists(version, :zero) + :one"], values, condition)
+    except ClientError as exc:
+        if dynamo.conditional_failed(exc):
+            raise o.InvalidState("changed_retry") from None
+        raise
 
 
 def record_stripe_refund(item, amount_refunded, now):
@@ -334,7 +507,8 @@ def record_stripe_refund(item, amount_refunded, now):
     failed refund stays in our total (the guest is still owed it, paid back
     by hand) while Stripe drops it from amount_refunded: it is added back
     before comparing, so a later Dashboard refund is still recorded."""
-    return refunds.from_stripe(_CardRefunds(item), item, int(amount_refunded or 0) + failed_refund_total(item), now)
+    return refunds.from_stripe(_CardRefunds(item), item, int(amount_refunded or 0) + o.failed_refund_total(item),
+                               now)
 
 
 def record_refund_failure(item, refund, now):

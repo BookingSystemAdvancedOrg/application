@@ -107,16 +107,34 @@ def taken_from(item, table_ids, now, location, *, end_time=None, before_start=Fa
     return min(taken, default=None)
 
 
+def guest_bookings(location_id, location, now):
+    """The bookings a table's guest is picked from: today's, and just after
+    midnight also last night's arrived ones."""
+    bookings = r.list_day(location_id, t.local_date(location, now))
+    yesterday = t.late_night_date(location, now)
+    if yesterday:
+        bookings += [x for x in r.list_day(location_id, yesterday) if x.get("status") == r.ARRIVED]
+    return bookings
+
+
+def seated_parties(location_id, location, now):
+    """{table id: reservationId} of the parties seated (arrived, not left) now. One who stays past their booked end
+    holds no slot row any more, but nobody else is moved onto their table."""
+    guests = t.guests_by_table(guest_bookings(location_id, location, now), now, location)
+    return {table_id: g["reservationId"] for table_id, g in guests.items()
+            if not g.get("upcoming") and g.get("status") == r.ARRIVED}
+
+
 def move_table(item, dropped, tables, actor, now, location):
     """Transaction items that move a seated booking's table hold: ``dropped``
-    (a table id or None) is given back, ``tables`` ([{tableId, label, seats}])
+    (table ids) are given back, ``tables`` ([{tableId, label, seats}])
     are its tables afterwards. The booking keeps its own start and end, but a
     new table only has to be free from now on. Raises TableBooked."""
     location_id, date_str = item["locationId"], item["date"]
     old = item.get("tableIds") or []
     new = [x["tableId"] for x in tables]
     added = [x for x in new if x not in old]
-    versions = r.read_lock_versions(location_id, date_str, sorted({*added, *([dropped] if dropped else [])}))
+    versions = r.read_lock_versions(location_id, date_str, sorted({*added, *dropped}))
     taken = taken_from(item, added, now, location, before_start=True)
     if taken is not None:
         raise TableBooked(taken)
@@ -124,7 +142,7 @@ def move_table(item, dropped, tables, actor, now, location):
     entry = r.history_entry("edited", actor, now, fields=["tableIds"], previousTableIds=list(old), tableIds=new)
     return [
         *r.lock_updates(location_id, date_str, versions),
-        *r.release_items({**item, "tableIds": [dropped] if dropped else []}),
+        *r.release_items({**item, "tableIds": sorted(dropped)}),
         *r.hold_items(location_id, date_str, item["startTime"], item["endTime"], added, item["reservationId"],
                       r.parse_iso(item["endsAt"]), now=now),
         _booking_update(item, actor, now, entry, condition=f"attribute_not_exists({LEFT_AT})",

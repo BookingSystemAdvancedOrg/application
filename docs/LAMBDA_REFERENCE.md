@@ -340,7 +340,6 @@ service.
 | `CLOUDFRONT_EDGE_SECRET` | Lets the function trust the viewer IP and host passed by the restaurant site's CloudFront (`shared/http.py` `edge_header`) |
 | `REQUEST_GUARD_TABLE_NAME` | Attempt counters per IP address / phone / e-mail for online bookings (`shared/request_guard.py`), and the card link SMS counters of staff phone bookings (`link-sms-loc` 60 per location a day, `link-sms-sub` 20 per staff user an hour); manage-auth uses the same table for its per-IP forgot/reset password limits |
 | `NOTIFICATION_FUNCTION_NAME` | Alias ARN of `notification:live`: a staff phone booking (`guarantee: sms`) texts its card link through it (RequestResponse, kind `reservations.guarantee-link`); unset: 503 `sms_unavailable` before anything is booked |
-| `PHONE_AGENT_TABLE_NAME` | Optional: the phone agent's location setting `phoneGuarantee` `skip` (phone bookings never need a card) for staff phone bookings; unset: the card the policy asks for is asked |
 
 **AWS resource access:** Read-only on Location and Published Layout Snapshot; full `dynamodb:*` on Slot Occupancy, Reservation, and Payment Delinquency tables; `dynamodb:UpdateItem` on the request-guard table; `lambda:InvokeFunction` on the `notification` `live` alias only (the card link SMS).
 
@@ -385,8 +384,10 @@ service.
 |---|---|
 | `ENVIRONMENT` | `dev` or `prod` |
 | `RESERVATION_TABLE_NAME` | DynamoDB table to update |
+| `FINANCE_TABLE_NAME` | Optional: this month's SMS count. `partyChange.notified` is then false when the allowance is used up |
+| `SMS_PLATFORM_PARTS_PER_MONTH` | Optional: Booqy's own monthly SMS stop, as notification's |
 
-**AWS resource access:** Full `dynamodb:*` on the Reservation table.
+**AWS resource access:** Full `dynamodb:*` on the Reservation table; `dynamodb:GetItem` on the finance table.
 
 **Note:** This function has no Scheduler permissions, so it cannot cancel the one-time no-show-check schedule that was created for this reservation when it moved to `reserved`. That's fine by design - the schedule will still fire later, but `no-show-check` is expected to no-op if the reservation is no longer in `reserved` status by then (see `no-show-check` below). Also note `reserved → arrived` is **not** one of the transitions `notification` listens for, so marking someone arrived does not send any notification.
 

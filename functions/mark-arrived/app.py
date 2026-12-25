@@ -54,6 +54,11 @@ PURPOSE:
     opening hours: it may still change tables, time (today) and party while
     arrived, and its end may pass closing.
 
+    A seated guest's new table has to be free from now to their end, not for
+    the whole booked time. Where tables take orders the admin moves them with
+    table-order (guests/{reservationId}/move), which takes the open order
+    along; this function cannot see orders, on purpose.
+
     A move re-checks availability with the shared engine (ignoring the
     booking's own holds) and swaps holds, locks and - for a new date - the
     row itself in ONE transaction, so it can't collide with a guest booking.
@@ -82,10 +87,13 @@ ENV_VARS:
     NOTIFICATION_FUNCTION_NAME (notification:live alias ARN: the card link
         SMS, RequestResponse; unset: no link, cardLinkSkipped sms_unavailable)
     SHORT_LINK_BASE (the SMS link's short form; unset: no link)
+    FINANCE_TABLE_NAME, SMS_PLATFORM_PARTS_PER_MONTH (optional: is the
+        month's SMS allowance used up, for partyChange.notified; read only)
 
 AWS RESOURCE ACCESS:
     Item access on the reservation and slot occupancy tables, read on the
-    published layouts, GetSecretValue on the Stripe key,
+    published layouts, GetItem on the finance table (the month's SMS count),
+    GetSecretValue on the Stripe key,
     lambda:InvokeFunction on notification:live only (the card link SMS).
 
 Full details: docs/RESERVATIONS.md
@@ -99,7 +107,8 @@ from decimal import Decimal
 
 from botocore.exceptions import BotoCoreError, ClientError
 
-from shared import availability, booking_rules, card_link, departure, dynamo, guarantee, http, refunds, table_names, tenant
+from shared import availability, booking_rules, card_link, departure, dynamo, guarantee, http, marketing, refunds
+from shared import sms, sms_quota, table_names, table_orders, tenant
 from shared import reservations as r
 from shared import stripe_client as stripe
 from shared import super_access
@@ -531,10 +540,13 @@ def _card_link(ctx, after, now, lambda_context, *, force=False, notify=True):
 
 
 def _change_texted(ctx, item):
-    """notification only texts a `changed` notice with the SMS setting on (every time in dev) or of
-    a booking the phone assistant made."""
-    return (os.environ.get("ENVIRONMENT") == "dev" or r.always_texted(item, r.NOTICE_CHANGED)
-            or (ctx.tenant.get("notifications") or {}).get("sms") is True)
+    """Whether the guest can get a `changed` notice by SMS: a number that takes one, the SMS setting
+    on (always in dev and for a booking the phone assistant made) and the month's allowance not used up."""
+    phone = item.get("customerPhone")
+    return (sms.textable(phone) and not sms.filler(phone)
+            and (os.environ.get("ENVIRONMENT") == "dev" or r.always_texted(item, r.NOTICE_CHANGED)
+                 or (ctx.tenant.get("notifications") or {}).get("sms") is True)
+            and sms_quota.has_room(ctx.tenant))
 
 
 def _text_change(ctx, stored, reason, now):
@@ -647,8 +659,11 @@ def _edit(event, ctx, item, lambda_context=None):
         # whatever the location's rules say today.
         if same_time and (item.get("source") == "walk_in" or item["status"] == r.ARRIVED):
             # A drop-in may sit outside opening hours and off the grid; a seated guest just stays.
+            # One who stays past the end may change tables too, as Flytta lets them.
+            late = same_time and item["status"] == r.ARRIVED and table_orders.still_seated(item, now, ctx.location)
             context = availability.own_time_context(
-                location_id, new_date, now, item["startTime"], _own_minutes(item))
+                location_id, new_date, min(now, r.parse_iso(item["endsAt"]) - timedelta(minutes=1)) if late else now,
+                item["startTime"], _own_minutes(item))
         else:
             context = availability.day_context(
                 location_id, new_date, now,
@@ -660,7 +675,17 @@ def _edit(event, ctx, item, lambda_context=None):
             )
         if context is None:
             raise r.NotFound
-        occupancies = availability.query_occupancies(location_id, new_date) if context["slots"] else []
+        if same_time and item["status"] == r.ARRIVED:
+            # They sit down now: a new table only has to be free from now to
+            # their end, as Flytta checks it (departure.move_table).
+            added = [x for x in new_tables if x not in old_tables]
+            parties = departure.seated_parties(location_id, ctx.location, now) if added else {}
+            if (any(parties.get(x, item["reservationId"]) != item["reservationId"] for x in added)
+                    or departure.taken_from(item, added, now, ctx.location, before_start=True) is not None):
+                raise r.Conflict("table_taken")
+            occupancies = []
+        else:
+            occupancies = availability.query_occupancies(location_id, new_date) if context["slots"] else []
         free = availability.free_tables(context, occupancies, ignore_reservation_id=item["reservationId"])
         slot, seats = r.check_tables(context, free, new_start, new_tables, party, None)
         # The tables' names in this slot's layout version; not a tracked
@@ -718,6 +743,12 @@ def _edit(event, ctx, item, lambda_context=None):
     # A notice is a one-shot signal: the rewritten row never carries an old
     # one (a date move is a new row = stream INSERT, which would resend it).
     new_item.pop("notice", None)
+    # A new date is a new row, so its stream record has no old image: when the
+    # e-mail changes too, marketing-sync finds the visit held for the old
+    # address by its subscriber id (a hash, never the address itself).
+    new_item.pop(marketing.MOVED_FROM, None)
+    if {"date", "customerEmail"} <= set(changes) and item.get("customerEmail"):
+        new_item[marketing.MOVED_FROM] = marketing.subscriber_id(ctx.tenant_id, item["customerEmail"])
     if {"date", "startTime"} & set(changes):
         new_item.pop("reminderSentAt", None)  # a new time earns a new reminder
         new_item["timeChangedAt"] = r.iso(now)  # unless the change itself was that late

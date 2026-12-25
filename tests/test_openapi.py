@@ -142,6 +142,7 @@ EXPECTED_OPERATIONS = {
     "/locations/{locationId}/table-orders/{tabId}/send": frozenset({"post"}),
     "/locations/{locationId}/table-orders/{tabId}/void": frozenset({"post"}),
     "/locations/{locationId}/table-orders/{tabId}/move": frozenset({"post"}),
+    "/locations/{locationId}/table-orders/guests/{reservationId}/move": frozenset({"post"}),
     "/locations/{locationId}/table-orders/{tabId}/close": frozenset({"post"}),
     "/locations/{locationId}/table-orders/{tabId}/reopen": frozenset({"post"}),
     "/locations/{locationId}/table-orders/{tabId}/rounds/{round}/dispatch": frozenset({"post"}),

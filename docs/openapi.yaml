@@ -6608,6 +6608,80 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/TableOrderError'
+  /locations/{locationId}/table-orders/guests/{reservationId}/move:
+    parameters:
+    - $ref: '#/components/parameters/LocationId'
+    - $ref: '#/components/parameters/ReservationId'
+    post:
+      tags:
+      - Bordsbeställningar
+      summary: Other tables for a seated party, open orders along (Bokningar)
+      operationId: moveSeatedGuest
+      description: 'The booking''s hold and the party''s open orders change tables in one transaction; an order whose
+        table is kept stays there. The new tables must be free from now to the party''s end, with no other party
+        and no other open order. Asking for the tables they already have changes nothing, so a retry is safe.
+        Staff areas: bokningar, layout or bestallningar.'
+      security:
+      - bearerAuth: []
+      x-required-groups:
+      - staff_user
+      - owner_user
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              properties:
+                tableIds:
+                  type: array
+                  minItems: 1
+                  items:
+                    type: string
+                    maxLength: 128
+                  description: All the tables the party has afterwards.
+              required:
+              - tableIds
+      responses:
+        '200':
+          description: The booking and print warnings.
+          headers:
+            Cache-Control:
+              $ref: '#/components/headers/CacheControlNoStore'
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [reservation, warnings]
+                properties:
+                  reservation:
+                    $ref: '#/components/schemas/Reservation'
+                  warnings:
+                    type: array
+                    items:
+                      $ref: '#/components/schemas/TableOrderWarning'
+        '400':
+          description: invalid_request.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/TableOrderError'
+        '403':
+          description: No access to Bokningar, or the plan has no ordering.
+        '404':
+          description: 'not_found: unknown location (another tenant''s looks the same).'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/TableOrderError'
+        '409':
+          description: table_taken, table_has_open_order, guest_has_orders (more open orders than new tables),
+            table_not_seated, booking_not_found, booking_changed, table_not_found or no_tables. Nothing is moved.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/TableOrderError'
   /locations/{locationId}/table-orders/{tabId}/close:
     parameters:
     - $ref: '#/components/parameters/LocationId'
@@ -7341,6 +7415,7 @@ paths:
                               alsoIn: {type: array, items: {type: string}}
                               lockedUntil: {type: string}
                   documentsDeleted: {type: integer, description: Versions of unlocked offer files deleted.}
+                  documentsLocked: {type: integer, description: Versions of offer files S3 refused to delete because they are locked; they stay until the lock ends.}
                   offerRecordsAnonymised: {type: integer, description: Offer documents in the catering history stripped of the guest's contact details.}
         '400':
           description: Neither email nor phone, or an invalid one.
@@ -10631,9 +10706,7 @@ components:
             `sms` (phone required): Booqy texts the link to the booking's phone at once and answers
             guaranteeLink {by, sends, textedAt, canResend, minutes, expiresAt, page, sms}, never the url; a
             Nordic mobile number only; no card is asked when the booking starts less than 47 minutes ahead
-            (guaranteeSkipped too_soon). The location's phone agent setting phoneGuarantee skip is honoured
-            only where the function is configured with PHONE_AGENT_TABLE_NAME (and read access to that
-            table); without it the card the policy asks for is asked.
+            (guaranteeSkipped too_soon).
             `waived`: book without the card the policy asks for (staff decision, history guarantee_waived).
         requestId:
           type: string
@@ -10687,8 +10760,9 @@ components:
           type: boolean
           description: |
             The guest gets a `changed` notice (false with notifyGuest false or no contact details, and when
-            the guest has no e-mail and no SMS is sent: the restaurant's guest SMS setting is off and no
-            card link SMS says it, or that card link SMS is unconfirmed).
+            the guest has no e-mail and no SMS can be sent: the restaurant's guest SMS setting is off, the
+            number is not a Nordic mobile or is a filler, or the month's SMS allowance is used up; and no
+            confirmed card link SMS says it).
 
     ReservationUpdateRequest:
       type: object

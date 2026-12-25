@@ -257,6 +257,7 @@ def test_a_run_killed_in_a_step_is_taken_over_when_its_lease_ends(guarded, notif
     with monkeypatch.context() as m, pytest.raises(Killed):
         m.setattr(sns, "publish", killed)
         module.handler({"Records": [record]}, None)
+    monkeypatch.setattr(module.time, "sleep", lambda _seconds: None)
     assert module.handler({"Records": [record]}, None)["batchItemFailures"]  # the lease still runs
     module._now = lambda: NOW + timedelta(seconds=40)
     assert module.handler({"Records": [record]}, None) == {"batchItemFailures": []}

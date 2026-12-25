@@ -69,6 +69,22 @@ def test_the_restaurants_own_site_is_the_base_when_it_is_live(links):
     assert _rows()[0]["target"] == f"https://roma.se/bokning/{LOC_A}/{RID}?steg=avboka"
 
 
+def test_a_long_own_address_gives_way_when_it_would_cost_another_part(links, monkeypatch):
+    module, _, sns = links
+    host = "restaurang-sodra-bryggans.booqy.se"
+    boto3.resource("dynamodb", region_name=REGION).Table(TENANT_TABLE).put_item(Item={
+        "PK": f"TENANT#{TENANT_A}", "SK": f"DOMAIN#{host}", "domain": host, "status": "active", "kind": "platform"})
+    shared_tenant.reset_caches()
+    item = booking(endsAt=ENDS, partySize=50, customerName="Maximilian-Alexander Berg")
+    run(module, record(item, event_name="INSERT"))
+    assert f"https://{host}/api/k/" in _text(sns) and sms.parts(_text(sns)) == 1    # fits: the own address stays
+    location = shared_tenant.get_location(TENANT_A, LOC_A)
+    monkeypatch.setattr(shared_tenant, "get_location", lambda *_a: {**location, "name": "Restaurang Södra Bryggans"})
+    run(module, record(booking(endsAt=ENDS, partySize=50, date="2026-09-24", notice={
+        "id": "m" * 32, "type": "changed", "at": NOW.isoformat()}), old=booking()))
+    assert f"{BASE}/{manage_link.short_code(item)}" in _text(sns) and sms.parts(_text(sns)) == 1
+
+
 def test_sending_again_reuses_the_code_with_the_new_end(links):
     module, _, sns = links
     run(module, record(booking(endsAt=ENDS), event_name="INSERT"))

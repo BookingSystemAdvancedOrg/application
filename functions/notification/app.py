@@ -58,7 +58,8 @@ PURPOSE:
     leases) already went out (stream retry, dlq-replay of a whole failed
     range) and is skipped. One left on "sending" by a run that was killed is
     sent again when its lease has expired; while the lease runs the record is
-    returned as failed and redelivered. A record that raises gives its marker
+    returned as failed, after waiting for the lease as long as this run can: the
+    stream gives up after 5 quick retries, which a lease of 28 s outlives. A record that raises gives its marker
     back. Table unset or unreachable: sent without the check.
     So nothing is lost, and the price is a rare duplicate: when SES or SNS
     took the message but the answer never arrived (timeout), or the run was
@@ -194,6 +195,7 @@ import logging
 import math
 import os
 import re
+import time
 import uuid
 from datetime import datetime, timedelta, timezone
 from email import policy
@@ -218,6 +220,7 @@ _SENT_MARKER_TTL = timedelta(days=2)  # sent markers in the guard table
 _SENDING, _SENT = "sending", "sent"
 _CLIENT_CONFIG = Config(connect_timeout=2, read_timeout=6, retries={"mode": "standard", "total_max_attempts": 2})
 _START_SECONDS = 18  # with less time left, a record waits for the next run
+_END_SECONDS = 3  # kept free for the answer when waiting for another run's lease
 _FULL_RUN_SECONDS = 28  # the Lambda timeout, when there is no context to ask
 _SENDER_ID = re.compile(r"[A-Za-z0-9 ]{1,11}")
 _RETRYABLE = {
@@ -241,7 +244,12 @@ def _now():
 
 
 class Retry(Exception):
-    """A transient failure before anything was sent - retry the record."""
+    """A transient failure before anything was sent - retry the record.
+    ``lease_until`` (epoch seconds) when another run holds it."""
+
+    def __init__(self, *args, lease_until=0):
+        super().__init__(*args)
+        self.lease_until = lease_until
 
 
 def _image(raw):
@@ -501,15 +509,15 @@ def _tenant_context(new, kind, optional_location=False):
 
 # --- one reservation record -----------------------------------------------------------------
 
-def _sms_link(item, base, slug):
-    """The SMS's one link, "Avboka": the manage page opened on its cancel step,
-    as a short link on the restaurant's own site when it is live, else on
-    SHORT_LINK_BASE. The long link when there is no short one."""
+def _sms_links(item, base, slug):
+    """The addresses of the SMS's one link, "Avboka" (the manage page opened on
+    its cancel step), best first: a short link on the restaurant's own site when
+    it is live, then on SHORT_LINK_BASE. The long link when there is no short one."""
     long_url = manage_link.url(base, item, slug=slug, cancel=True)
     own = f"{base}/api/k" if base and not slug else ""
-    link_base = own if short_link.PLAIN_URL.fullmatch(own) else short_link.base()
-    if not long_url or not link_base or not item.get("endsAt"):
-        return long_url
+    bases = [b for b in (own if short_link.PLAIN_URL.fullmatch(own) else None, short_link.base()) if b]
+    if not long_url or not bases or not item.get("endsAt"):
+        return [long_url]
     try:
         code = manage_link.short_code(item)
         short_link.put_manage(code, table=reservations.reservation_table(),
@@ -518,8 +526,8 @@ def _sms_link(item, base, slug):
     except (BotoCoreError, ClientError, ValueError) as exc:
         logger.warning(json.dumps({"shortLink": "not_written", "reservationId": item.get("reservationId"),
                                    "code": _error_code(exc)}))
-        return long_url
-    return short_link.url(code, link_base)
+        return [long_url]
+    return [short_link.url(code, b) for b in bases]
 
 
 def _reservation(record):
@@ -593,11 +601,13 @@ def _reservation(record):
                                 "reservationId": new.get("reservationId")}))
     if phone and sms_on:
         try:
-            sms_link = _sms_link(new, base, slug) if kind in messages.WITH_LINK else None
+            links = _sms_links(new, base, slug) if kind in messages.WITH_LINK else [None]
+            # The restaurant's own address, unless Booqy's shorter one saves a (paid) part.
+            text = min((messages.guest_sms(kind, new, tenant_row, location, sms_link) for sms_link in links),
+                       key=lambda t: sms.parts(sms.to_gsm(t)))
             # Over the month's allowance the guest has the same message by e-mail: the guest e-mail
             # above (when there is an address) is that message.
-            if _send_sms(phone, messages.guest_sms(kind, new, tenant_row, location, sms_link), tenant_row,
-                         location_id, kind="reminder" if kind == "reminder" else "booking",
+            if _send_sms(phone, text, tenant_row, location_id, kind="reminder" if kind == "reminder" else "booking",
                          fallback=lambda: "guest_email" in sent) == "sms":
                 sent.append("guest_sms")
         except (BotoCoreError, ClientError) as exc:
@@ -798,8 +808,9 @@ def _put_marker(table_name, key):
         if not dynamo.conditional_failed(exc):
             raise
         # The row in an error is not deserialized: {"state": {"S": "sending"}}.
-        if _image(exc.response.get("Item")).get("state") == _SENDING:
-            raise Retry from exc
+        row = _image(exc.response.get("Item"))
+        if row.get("state") == _SENDING:
+            raise Retry(lease_until=int(row.get("leaseUntil") or 0)) from exc
         return False
     return True
 
@@ -1051,6 +1062,14 @@ def _seconds_left(context):
     return remaining() / 1000 if callable(remaining) else _FULL_RUN_SECONDS
 
 
+def _wait_for_lease(lease_until, context):
+    """Returning at once would use up the stream's retries while the lease of a
+    killed run still runs, and the message would end in the DLQ."""
+    left = min(lease_until + 1 - _now().timestamp(), _seconds_left(context) - _END_SECONDS)
+    if left > 0:
+        time.sleep(left)
+
+
 def _redeliver_from(sequence):
     return {"batchItemFailures": [{"itemIdentifier": sequence}] if sequence else []}
 
@@ -1083,8 +1102,9 @@ def handler(event, context):
         started = True
         try:
             marker = _claim(table_name, record)
-        except Retry:
+        except Retry as exc:
             logger.warning(json.dumps({"retry": sequence, "reason": "in_progress"}))
+            _wait_for_lease(exc.lease_until, context)
             return _redeliver_from(sequence)
         if marker is False:
             logger.info(json.dumps({"skip": "already_sent", "sequence": sequence}))

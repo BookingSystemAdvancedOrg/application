@@ -153,7 +153,24 @@ def test_an_expired_lease_is_sent(guarded):
     assert len(sns.calls) == 1 and _guard_rows()[0]["state"] == "sent"
 
 
-def test_a_live_lease_is_a_batch_failure_and_keeps_its_marker(guarded):
+@pytest.fixture
+def slept(guarded, monkeypatch):
+    waits = []
+    monkeypatch.setattr(guarded[0].time, "sleep", waits.append)
+    return waits
+
+
+@pytest.mark.parametrize("lease, left, waited", [(9, 28, 10), (25, 28, 25), (25, 2, None)])
+def test_a_live_lease_is_waited_for_so_the_stream_retries_outlast_it(guarded, slept, lease, left, waited):
+    """5 quick retries would be used up while the lease of a killed run still runs."""
+    module, _, sns = guarded
+    _marker(module, booking(), state="sending", leaseUntil=int(NOW.timestamp()) + lease)
+    out = module.handler({"Records": [record(booking(), **ITEM)]}, Context(left))
+    assert out == {"batchItemFailures": [{"itemIdentifier": "71"}]} and sns.calls == []
+    assert slept == ([] if waited is None else [pytest.approx(waited, abs=1)])
+
+
+def test_a_live_lease_is_a_batch_failure_and_keeps_its_marker(guarded, slept):
     module, ses, sns = guarded
     _marker(module, booking(), state="sending", leaseUntil=int(NOW.timestamp()) + 9)
     assert run(module, record(booking(), **ITEM)) == {"batchItemFailures": [{"itemIdentifier": "71"}]}

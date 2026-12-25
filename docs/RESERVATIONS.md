@@ -495,7 +495,8 @@ fits one part: notification writes `LINK#<code>` with purpose `manage`
 {target = the manage page without its token, linkVersion, expiresAt and ttl =
 a day after the visit's end}; the code is derived from the booking
 (`manage_link.short_code`), so sending again reuses it. `GET /k/{code}`
-adds the token when the row's linkVersion still is the booking's. When the
+adds the token when the row's linkVersion still is the booking's. The link is on
+the restaurant's own site, or on `SHORT_LINK_BASE` when that saves an SMS part. When the
 row cannot be written the SMS carries the long link.
 A move never texts a pending booking's link: any party change of a booking
 waiting for its card is a callback (a reserved booking that grows into a

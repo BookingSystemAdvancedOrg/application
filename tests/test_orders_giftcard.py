@@ -169,8 +169,8 @@ def _reverses(*answers):
 
 
 def _markers(caplog):
-    """The log lines the gift-card-reverse-failed alarm counts (infrastructure monitoring/silent-failures)."""
-    return [json.loads(r.getMessage()) for r in caplog.records if "reverse_failed" in r.getMessage()]
+    """The log lines of a debit left to the gift-cards nightly job (test_gift_cards.py), which alarms if it can't."""
+    return [json.loads(r.getMessage()) for r in caplog.records if "reverse_left_to_nightly" in r.getMessage()]
 
 
 GIVEN_BACK = {"ok": True, "reversedOre": 10000}
@@ -184,14 +184,14 @@ REFUSED = {"ok": False, "status": 409, "code": "changed_retry"}
     ((None, GIVEN_BACK), []),
     (({"ok": True, "reversedOre": 0, "code": "card_void"},), []),
 ])
-def test_only_a_reverse_that_fails_twice_is_logged_for_the_alarm(env, monkeypatch, caplog, answers, codes):
+def test_only_a_reverse_that_fails_twice_is_left_to_the_nightly_job(env, monkeypatch, caplog, answers, codes):
     giftcards_on(env)
     calls = install_hook(monkeypatch, "gift-cards", "checkout.giftcard", _reverses(*answers))
     env["stripe"].fail = stripe_client.StripeError(400, {"message": "bad", "code": "x"})
     response = post_order(env, giftCardCode="ABCD")
     assert response["statusCode"] == 503 and body_of(response) == {"error": "payment_unavailable"}
     assert [c["op"] for c in calls] == ["reserve"] + ["reverse"] * len(answers)
-    assert _markers(caplog) == [{"giftCard": "reverse_failed", "orderId": calls[0]["orderId"], "code": code}
+    assert _markers(caplog) == [{"giftCard": "reverse_left_to_nightly", "orderId": calls[0]["orderId"], "code": code}
                                 for code in codes]
 
 
@@ -255,7 +255,7 @@ def test_failed_order_with_a_debited_card_is_logged_and_given_back_on_the_next_r
     install_hook(monkeypatch, "gift-cards", "checkout.giftcard", _reverses(None, None))
     response = post_order(env, giftCardCode="ABCD", requestId=REQUEST_ID)
     assert response["statusCode"] == 503 and body_of(response) == {"error": "gift_card_unavailable"}
-    assert _markers(caplog) == [{"giftCard": "reverse_failed", "orderId": order_id, "code": "hook_failed"}]
+    assert _markers(caplog) == [{"giftCard": "reverse_left_to_nightly", "orderId": order_id, "code": "hook_failed"}]
     assert stored(env, order_id)["status"] == "failed"
 
     caplog.clear()

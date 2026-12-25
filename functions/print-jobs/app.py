@@ -332,6 +332,14 @@ def _route(event, method, location_id, ctx):
     return http.respond(405, {"error": "method not allowed"}, {"Allow": allow})
 
 
+def _reroute(tenant_id, location_id):
+    """Best effort: the printer change itself is saved."""
+    try:
+        p.reroute_waiting(tenant_id, location_id, p.now_utc())
+    except (BotoCoreError, ClientError):
+        logger.exception("waiting prints not moved to the new printers")
+
+
 def _api(event):
     method, path = http.route(event)
     try:
@@ -347,7 +355,11 @@ def _api(event):
                 return http.respond(405, {"error": "method not allowed"}, {"Allow": "GET"})
             return http.respond(200, _overview(location_id, p.now_utc()))
         if path == _ITEM:
-            return _route(event, method, location_id, ctx)
+            response = _route(event, method, location_id, ctx)
+            if method != "GET" and response["statusCode"] < 300 and \
+                    proxy.split("/")[0] in ("settings", "devices", "routing"):
+                _reroute(ctx.tenant_id, location_id)
+            return response
         return http.error(404, "not found")
     except tenant.TenantError as exc:
         return exc.response()

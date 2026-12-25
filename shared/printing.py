@@ -681,18 +681,23 @@ def on_order_paid(order, now):
     return bool(jobs)
 
 
-def release(location_id, order_id, now, *, printing=True):
+def release(location_id, order_id, now, *, printing=True, station_id=None):
     """An order for later goes to the kitchen now: its waiting tickets show
     and print at once (``printing`` False: the waiting prints are dropped,
-    because the food is already made or is being printed by hand)."""
+    because the food is already made or is being printed by hand). With
+    ``station_id`` only that station's; the others keep their time."""
     now_iso = iso(now)
-    for ticket in routing.source_tickets(location_id, order_id):
+    tickets = [t for t in routing.source_tickets(location_id, order_id)
+               if not station_id or t["stationId"] == station_id]
+    for ticket in tickets:
         if (ticket.get("kitchenAt") or "") > now_iso:
             _table().update_item(Key={"PK": ticket["PK"], "SK": ticket["SK"]},
                                  UpdateExpression="SET kitchenAt = :now, updatedAt = :now",
                                  ExpressionAttributeValues={":now": now_iso})
     for job in order_jobs(location_id, order_id):
         if job.get("status") != PENDING or (job.get("printAt") or "") <= now_iso:
+            continue
+        if station_id and job.get("ticketSk") not in {t["SK"] for t in tickets}:
             continue
         if not printing:
             close_job(job, CANCELLED, now, expected=PENDING)
@@ -706,6 +711,38 @@ def release(location_id, order_id, now, *, printing=True):
         except ClientError as exc:
             if not dynamo.conditional_failed(exc):
                 raise
+
+
+def reroute_waiting(tenant_id, location_id, now):
+    """The printers, stations or auto print changed: the prints that wait for
+    an order's time (printAt) follow, so a printer replaced at noon does not
+    lose the 18:00 order. Tickets of a station that is gone keep theirs."""
+    now_iso, settings = iso(now), get_settings(location_id)
+    config, sims = routing.get_config(location_id, settings["printerId"]), sim_ids(location_id)
+    stations = {s["stationId"] for s in config["stations"]}
+    for ticket in routing.waiting_tickets(location_id, now):
+        if ticket["stationId"] not in stations:
+            continue
+        printers = ticket_printers(ticket, config)[0] if settings["autoPrint"] else []
+        jobs = [j for j in order_jobs(location_id, ticket["sourceId"])
+                if j.get("ticketSk") == ticket["SK"] and (j.get("printAt") or "") > now_iso]
+        for job in jobs:
+            wanted = job.get("deviceId") in printers and (job.get("kind") != ALLERGY or config.get("allergyTicket"))
+            # A closed one (its printer was removed) makes room for a new job with the same key.
+            if job.get("status") == CANCELLED or (job.get("status") == PENDING and not wanted):
+                _delete_job(job)
+        if printers:
+            ticket_jobs(tenant_id, location_id, ticket, config, now, sims=sims)
+
+
+def _delete_job(job):
+    try:
+        _table().delete_item(Key={"PK": job["PK"], "SK": job["SK"]}, ConditionExpression="#s = :s",
+                             ExpressionAttributeNames={"#s": "status"},
+                             ExpressionAttributeValues={":s": job["status"]})
+    except ClientError as exc:
+        if not dynamo.conditional_failed(exc):
+            raise
 
 
 def order_jobs(location_id, order_id):
@@ -763,8 +800,7 @@ def reprint(tenant_id, location_id, order_id, now, station_id=None):
     """"Skriv ut igen": the order's tickets (or one station's) again on
     their printers; failed jobs of the order are superseded. An order from
     before stations gets its tickets now, and one for later is released to
-    the kitchen."""
-    release(location_id, order_id, now, printing=False)
+    the kitchen (only the station printed, when one is named)."""
     for job in order_jobs(location_id, order_id):
         if job.get("status") == FAILED:
             close_job(job, CANCELLED, now, expected=FAILED)
@@ -784,6 +820,8 @@ def reprint(tenant_id, location_id, order_id, now, station_id=None):
         jobs += ticket_jobs(tenant_id, location_id, ticket, config, now, copy=True, sims=sims)
     if not jobs:
         raise Conflict("no_printer")
+    # Last: without a printer, or when something above fails, the waiting print is still there.
+    release(location_id, order_id, now, printing=False, station_id=station_id)
     return jobs
 
 

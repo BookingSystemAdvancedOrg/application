@@ -151,3 +151,66 @@ def test_a_ticket_ordered_just_after_midnight_stays_a_day_from_its_start(env):
 def test_the_order_ticket_names_the_pickup_time():
     text = t.order_ticket(later(), {}).decode("cp1252")
     assert "HÄMTAS 20:30" in text and "Beställd 18:30" in text and "klar ca" not in text
+
+
+def replace_printer(env, old):
+    assert api(env, "DELETE", f"devices/{old}")[0] == 200
+    return add_printer(env, autoPrint=True)
+
+
+def test_a_printer_replaced_during_the_day_prints_the_waiting_order(env):
+    old, _ = add_printer(env, autoPrint=True)
+    pay(env)
+    device_id, secret = replace_printer(env, old)
+    assert job_ready(env, device_id, secret) is False
+    env["clock"]["now"] = KITCHEN
+    assert "HÄMTAS 20:30" in print_once(env, device_id, secret).decode("cp1252")
+    assert job_ready(env, device_id, secret) is False
+
+
+def test_a_printer_moved_away_and_back_still_prints_the_waiting_order_once(env):
+    device_id, secret = add_printer(env, autoPrint=True)
+    pay(env)
+    for on in (False, True):
+        assert api(env, "PUT", "settings", {**p.get_settings(LOC_A), "autoPrint": on})[0] == 200
+        assert len([j for j in p.order_jobs(LOC_A, ORDER_ID) if j["status"] == p.PENDING]) == int(on)
+    env["clock"]["now"] = KITCHEN
+    print_once(env, device_id, secret)
+    assert job_ready(env, device_id, secret) is False
+
+
+def test_a_printer_change_never_revives_an_order_that_is_started_or_cancelled(env):
+    old, _ = add_printer(env, autoPrint=True)
+    pay(env)
+    move(env, "cancelled")
+    device_id, secret = replace_printer(env, old)
+    env["clock"]["now"] = KITCHEN
+    assert job_ready(env, device_id, secret) is False
+
+
+def two_stations(env):
+    device_id, secret = add_printer(env, autoPrint=True)
+    lines = [{"name": "Pizza", "quantity": 1, "unitPrice": 12500, "category": "mains"},
+             {"name": "Cola", "quantity": 1, "unitPrice": 3550, "category": "drinks"}]
+    pay(env, lines=lines)
+    assert len(p.order_jobs(LOC_A, ORDER_ID)) == 2
+    return device_id, secret
+
+
+def test_printing_one_station_by_hand_keeps_the_other_stations_waiting_print(env):
+    device_id, secret = two_stations(env)
+    assert api(env, "POST", "jobs", {"orderId": ORDER_ID, "stationId": "kok"})[0] == 202
+    assert [x["stationId"] for x in tickets(env)] == ["kok"]
+    assert "Pizza" in print_once(env, device_id, secret).decode("cp1252")
+    assert job_ready(env, device_id, secret) is False
+    env["clock"]["now"] = KITCHEN
+    assert "Cola" in print_once(env, device_id, secret).decode("cp1252")
+    assert job_ready(env, device_id, secret) is False
+
+
+def test_a_hand_print_that_fails_keeps_the_waiting_print(env):
+    device_id, secret = add_printer(env, autoPrint=True)
+    pay(env)
+    assert api(env, "POST", "jobs", {"orderId": ORDER_ID, "stationId": "finnsinte"})[0] == 404
+    env["clock"]["now"] = KITCHEN
+    assert "HÄMTAS 20:30" in print_once(env, device_id, secret).decode("cp1252")

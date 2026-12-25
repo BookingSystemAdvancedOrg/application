@@ -264,7 +264,8 @@ as possible, as before.
   print jobs are made when the order is paid but show and print from then
   (`printAt` on the job), with "HÄMTAS 18:00" on the paper. Started or printed
   by hand earlier: they go at once. Cancelled or finished earlier: nothing
-  prints.
+  prints. Waiting prints follow when the printers, stations or auto print
+  change (`printing.reroute_waiting`).
 - **Statistics:** counted at the pickup hour; the kitchen's time runs from
   kitchenAt (or an earlier start).
 

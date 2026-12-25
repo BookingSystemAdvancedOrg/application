@@ -320,6 +320,20 @@ def list_tickets(location_id, now, *, hours=24):
         kwargs["ExclusiveStartKey"] = page["LastEvaluatedKey"]
 
 
+def waiting_tickets(location_id, now):
+    """Tickets of orders for later whose time (kitchenAt) has not come."""
+    from shared import printing
+    items, kwargs = [], {"KeyConditionExpression": Key("PK").eq(printing.pk(location_id)) & Key("SK").begins_with("TICKET#"),
+                         "ConsistentRead": True}
+    while True:
+        page = _table().query(**kwargs)
+        items.extend(i for i in page.get("Items") or []
+                     if (i.get("kitchenAt") or "") > printing.iso(now) and i.get("status") != CANCELLED)
+        if "LastEvaluatedKey" not in page:
+            return items
+        kwargs["ExclusiveStartKey"] = page["LastEvaluatedKey"]
+
+
 def source_tickets(location_id, source_id):
     from shared import printing
     return _table().query(KeyConditionExpression=Key("PK").eq(printing.pk(location_id))

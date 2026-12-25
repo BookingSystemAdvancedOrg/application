@@ -664,8 +664,8 @@ The `POST` body is optional. An omitted body, an API Gateway `null` body, an emp
 string, or `{}` selects the default timing. For a replacement, define
 `eligibleAt` as local midnight (location `timezone`, default Europe/Stockholm)
 of today + booking horizon + 1 day, in every environment. The default schedules
-exactly `eligibleAt`; a booking always ends on the date it starts, so no slot
-spans that midnight. Otherwise the body must be a
+exactly `eligibleAt`; a booking that runs past that midnight is only offered
+on tables both layouts have. Otherwise the body must be a
 JSON object containing only `effectiveFrom`:
 
 ```json

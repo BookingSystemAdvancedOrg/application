@@ -158,8 +158,10 @@ Past midnight: before 06:00 local time yesterday's `arrived` bookings also
 count, until two hours after their end (a drop-in capped at 23:59 until
 01:59), both in the tables list and for a named `reservationId`. Today's
 arrived guest on the same table always wins (naming yesterday's booking
-then answers `409 guest_moved`). Yesterday's bookings with any other status never count; naming
-one, or one past the two hours, answers `409 booking_not_found`.
+then answers `409 guest_moved`). Yesterday's `reserved` or `pending`
+booking that runs past midnight keeps its table until its end and needs Anlänt
+first. Other statuses never count; naming
+one, or one past its time, answers `409 booking_not_found`.
 
 ## Paid and gone
 
@@ -188,8 +190,9 @@ next booking on the table, `nextStartsAt`, with 15 minutes of air). The admin
 map counts down to it. Every 15 minutes reservation-reminders runs
 `shared/table_auto_free.py` for each location:
 
-A booking cannot pass midnight in the data (it ends 23:59). On an evening open
-past midnight such a booking's guests stay until closing (06:00 at the latest,
+A booking that runs past midnight has its real end (docs/RESERVATIONS.md "Past
+midnight"). One that ends at midnight is stored as 23:59; on an evening open
+past midnight its guests stay until closing (06:00 at the latest,
 `reservations.stay_ends_at`): the hold still ends at 23:59, but the sweep and
 the guest list go by the closing time.
 

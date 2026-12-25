@@ -454,7 +454,7 @@ def _checked_slot(ctx, location_id, now, *, staff, source, date_str, start_time,
     availability.set_tenant(ctx.tenant_id)
     # Lock versions first, then holds: a write in between bumps a version
     # and the transaction below fails instead of double-booking.
-    versions = r.read_lock_versions(location_id, date_str, table_ids)
+    versions = r.read_locks(location_id, r.night_locks(date_str, table_ids))
     walk_in = staff and source == "walk_in"
     if walk_in:
         # A drop-in is a guest standing in the restaurant: today only (else
@@ -474,8 +474,7 @@ def _checked_slot(ctx, location_id, now, *, staff, source, date_str, start_time,
         raise r.Conflict("table_taken")
     if not staff and (context["day"] or {}).get("kind") == "no_online":
         raise ValueError("online booking is closed for this date")
-    occupancies = availability.query_occupancies(location_id, date_str) if context["slots"] else []
-    free = availability.free_tables(context, occupancies)
+    free = availability.free_tables(context, availability.context_occupancies(context))
     slot, seats = r.check_tables(
         context, free, start_time, table_ids, party_size,
         None if staff else _max_online_party(ctx.location),
@@ -755,9 +754,8 @@ def _book(ctx, location_id, now, *, staff, date_str, start_time, table_ids,
             "ttl": item["ttl"],
         }
         r.transact(
-            r.lock_updates(location_id, date_str, versions)
-            + r.hold_items(location_id, date_str, slot["startTime"], slot["endTime"],
-                           table_ids, reservation_id, ends_at, now=now)
+            r.bump_locks(location_id, versions, r.item_rows(item))
+            + r.hold_items(location_id, r.item_rows(item), reservation_id, ends_at, now=now)
             + [
                 {"Put": {"TableName": r.reservation_table(), "Item": r.serialize(item),
                          "ConditionExpression": "attribute_not_exists(PK)"}},
@@ -1055,9 +1053,8 @@ def _hold(event):
         "ttl": r.retention_ttl(ends_at),
     }
     r.transact(
-        r.lock_updates(location_id, date_str, versions)
-        + r.hold_items(location_id, date_str, slot["startTime"], slot["endTime"],
-                       table_ids, hold_id, ends_at, now=now, hold_expires=expires)
+        r.bump_locks(location_id, versions, r.item_rows(item))
+        + r.hold_items(location_id, r.item_rows(item), hold_id, ends_at, now=now, hold_expires=expires)
         + [
             {"Put": {"TableName": r.reservation_table(), "Item": r.serialize(item),
                      "ConditionExpression": "attribute_not_exists(PK)"}},

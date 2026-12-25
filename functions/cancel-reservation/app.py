@@ -78,10 +78,8 @@ def _cancel(event):
 
     entry = r.history_entry("cancelled", "guest", now, status=r.CANCELLED_BY_GUEST)
     notice = r.notice(r.NOTICE_CANCELLED_BY_GUEST, now)
-    versions = r.read_lock_versions(location_id, item["date"], item.get("tableIds") or [])
     r.transact(
-        r.lock_updates(location_id, item["date"], versions)
-        + r.release_items(item)
+        r.release_items(item)
         + guarantee.marker_delete_ops(item)
         + [{
             "Update": {

@@ -111,7 +111,7 @@ def open_hold(item, now):
 
 
 def _own_minutes(item):
-    return availability.minute_of_day(item["endTime"]) - availability.minute_of_day(item["startTime"])
+    return availability.booked_minutes(item["startTime"], item["endTime"])
 
 
 def card_step_needed(ctx, item, party):
@@ -141,9 +141,7 @@ def _day(ctx, item, date_str, now, *, keep):
 
 def _occupancies(context, item):
     """The day's slot rows, the booking's own (and its change holds') left out."""
-    if not context["slots"]:
-        return []
-    rows = availability.query_occupancies(item["locationId"], context["date"])
+    rows = availability.context_occupancies(context)
     hold = (item.get("changeHold") or {}).get("holdId")
     return [o for o in rows if o.get("reservationId") not in (item["reservationId"], hold)]
 
@@ -173,10 +171,6 @@ def options(ctx, item, params, now):
 
 
 # --- the hold --------------------------------------------------------------------------------
-
-def _keys(date_str, start, end, tables):
-    return {(date_str, start, end, t) for t in tables}
-
 
 def _fees(ctx, item, party, card):
     """(fees, projected booking) after the change: None without a fee."""
@@ -232,7 +226,7 @@ def hold(ctx, item, data, now):
         _release_hold(previous, now, action="change_replaced")
     location_id, rid = item["locationId"], item["reservationId"]
     same_time = date_str == item["date"] and start == item["startTime"]
-    versions = r.read_lock_versions(location_id, date_str, tables)
+    versions = r.read_locks(location_id, r.night_locks(date_str, tables))
     context = _day(ctx, item, date_str, now, keep=same_time)
     if (context["day"] or {}).get("kind") == "no_online":
         raise ValueError("online booking is closed for this date")
@@ -243,9 +237,8 @@ def hold(ctx, item, data, now):
     if tables not in [o["tableIds"] for o in offered]:
         raise ValueError("tableIds are not offered online for this party size")
 
-    old_keys = _keys(item["date"], item["startTime"], item["endTime"], item.get("tableIds") or [])
-    new_keys = _keys(date_str, slot["startTime"], slot["endTime"], tables)
-    claim = sorted(t for (_d, _s, _e, t) in new_keys - old_keys)
+    rows = r.slot_rows(date_str, slot["startTime"], slot["endTime"], tables)
+    claim = rows - r.item_rows(item)
     hold_id = r.new_id()
     expires = now + timedelta(minutes=r.HOLD_MINUTES)
     card = card_step_needed(ctx, item, party)
@@ -255,7 +248,7 @@ def hold(ctx, item, data, now):
         "reservationId": hold_id, "tenantId": ctx.tenant_id, "locationId": location_id,
         "date": date_str, "startTime": slot["startTime"], "endTime": slot["endTime"],
         "bookedFor": r.iso(slot["startUtc"]), "endsAt": r.iso(slot["endUtc"]), "timezone": context["timezone"],
-        "tableIds": tables, "claimedTableIds": claim, "seats": seats, "partySize": party,
+        "tableIds": tables, "claimedTableIds": sorted({t for *_, t in claim}), "seats": seats, "partySize": party,
         "layoutVersion": slot["layoutVersion"],
         "bookingRule": item.get("bookingRule") if same_time and item.get("bookingRule") else slot["rule"],
         "extendedMinutes": int(item.get("extendedMinutes") or 0) if same_time else 0,
@@ -273,9 +266,8 @@ def hold(ctx, item, data, now):
     pointer = {**r.pointer_key(location_id, hold_id), "reservationId": hold_id, "date": date_str,
                "tenantId": ctx.tenant_id, "ttl": hold_item["ttl"]}
     r.transact(
-        r.lock_updates(location_id, date_str, versions)
-        + r.hold_items(location_id, date_str, slot["startTime"], slot["endTime"], claim, hold_id,
-                       slot["endUtc"], now=now, hold_expires=expires)
+        r.bump_locks(location_id, versions, rows)
+        + r.hold_items(location_id, claim, hold_id, slot["endUtc"], now=now, hold_expires=expires)
         + [{"Put": {"TableName": r.reservation_table(), "Item": r.serialize(hold_item),
                     "ConditionExpression": "attribute_not_exists(PK)"}},
            {"Put": {"TableName": r.reservation_table(), "Item": r.serialize(pointer),
@@ -450,24 +442,16 @@ def _link_closes(item, new, same_time):
 
 def _swap_ops(item, hold_item, new, now):
     location_id, rid, hold_id = item["locationId"], item["reservationId"], hold_item["reservationId"]
-    lock_sets = {hold_item["date"]: set(hold_item["tableIds"])}
-    lock_sets.setdefault(item["date"], set()).update(item.get("tableIds") or [])
-    ops = []
-    for date_str, tables in sorted(lock_sets.items()):
-        ops += r.lock_updates(location_id, date_str, r.read_lock_versions(location_id, date_str, sorted(tables)))
-    old_keys = _keys(item["date"], item["startTime"], item["endTime"], item.get("tableIds") or [])
-    new_keys = _keys(hold_item["date"], hold_item["startTime"], hold_item["endTime"], hold_item["tableIds"])
-    for d, s, e, t in sorted(old_keys - new_keys):
-        ops.append({"Delete": {
-            "TableName": r.occupancy_table(), "Key": r.serialize(r.slot_key(location_id, d, s, e, t)),
-            "ConditionExpression": "attribute_not_exists(PK) OR reservationId = :rid",
-            "ExpressionAttributeValues": r.serialize({":rid": rid})}})
+    old_rows, new_rows = r.item_rows(item), r.item_rows(hold_item)
+    every = old_rows | new_rows
+    ops = r.bump_locks(location_id, r.read_locks(location_id, {(d, t) for d, _s, _e, t in every}), every)
+    ops += r.drop_items(location_id, old_rows - new_rows, rid)
     ttl = int(r.parse_iso(hold_item["endsAt"]).timestamp())
-    for t in hold_item.get("claimedTableIds") or []:
+    # The hold claimed what the booking did not own already (same version, so the same rows).
+    for row in sorted(new_rows - old_rows):
         ops.append({"Update": {
             "TableName": r.occupancy_table(),
-            "Key": r.serialize(r.slot_key(location_id, hold_item["date"], hold_item["startTime"],
-                                          hold_item["endTime"], t)),
+            "Key": r.serialize(r.slot_key(location_id, *row)),
             "UpdateExpression": "SET reservationId = :rid, #ttl = :ttl REMOVE holdExpiresAt",
             # Only a row the hold still owns: one taken over after it ran out fails the swap.
             "ConditionExpression": "reservationId = :hold",

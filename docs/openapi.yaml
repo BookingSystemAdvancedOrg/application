@@ -4285,7 +4285,8 @@ paths:
         be on the half-hour grid and at least 30 minutes ahead, except for a
         walk-in (running and imminent slots allowed, same day only). Keeping
         the booking's own date and time (new tables, more guests) works up to
-        and during the visit.
+        and during the visit. A seated guest may change tables only (any
+        source); a new date or time is 409 `not_movable`, except for a walk-in.
 
         A changed `partySize` also settles the card guarantee in the SAME
         version-guarded write (a concurrent edit or a charge starting loses
@@ -6249,7 +6250,9 @@ paths:
       summary: Move the tab to another table (Flytta)
       operationId: moveTableOrder
       description: The target must be free (409 `table_has_open_order`) and no other party may be seated there (409
-        `table_taken`). A parked (Ej betald) tab may move back to a table. Open tickets are relabelled and the
+        `table_taken`). The seated party's booking moves along (its tables, not its time), unless it already has
+        the target; a booking on the target before the party's end is 409 `table_taken` with its time in the
+        message. A parked (Ej betald) tab may move back to a table. Open tickets are relabelled and the
         stations get a moved slip.
       security:
       - bearerAuth: []
@@ -10338,6 +10341,13 @@ components:
             only where the function is configured with PHONE_AGENT_TABLE_NAME (and read access to that
             table); without it the card the policy asks for is asked.
             `waived`: book without the card the policy asks for (staff decision, history guarantee_waived).
+        requestId:
+          type: string
+          pattern: '^[0-9a-f]{32}$'
+          description: >-
+            Optional, one per booking form. The same post again within 24 hours answers 201 with the booking
+            the first one made (no second message or card link); the same id with another body is 409
+            `request_reused`. After 502 `sms_failed` the id is free again.
 
     PartyChange:
       type: object
@@ -10439,7 +10449,7 @@ components:
           pattern: '^(?:[01]\d|2[0-3]):[0-5]\d$'
           description: |
             Extend or shorten a reserved/arrived booking (on its own, with
-            no other change). 15-minute steps, at least 15 minutes, never
+            no other change). 15-minute steps (or 23:59), at least 15 minutes, never
             past closing, free on every table. Longer than the rule needs the
             rule to allow it, within its maxExtensionMinutes and not into a
             window without extension; otherwise 409 `not_extendable`,
@@ -10472,6 +10482,13 @@ components:
         notifyGuest:
           type: boolean
           description: For `cancelled` - send the guest a cancellation notice (default true).
+        cancelledBy:
+          type: string
+          enum: [guest]
+          description: >-
+            For `cancelled` by the phone assistant's system principal only (anyone else: 400): the guest
+            cancelled on the phone. Status `cancelled_no_charge` and the guest's receipt instead of the
+            restaurant's apology; no fee is charged, staff may charge a late one afterwards.
 
     Reservation:
       type: object

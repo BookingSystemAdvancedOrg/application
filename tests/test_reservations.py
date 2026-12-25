@@ -803,11 +803,12 @@ def test_a_seated_drop_in_with_more_guests_picks_a_bigger_table(env):
     assert "notice" not in stored_item(env, rid)
 
 
-def test_an_arrived_phone_booking_still_cannot_move(env):
+def test_an_arrived_phone_booking_still_cannot_move_in_time(env):
+    # Another table at its own time is fine (test_seated_table_change.py): the guest sits there.
     rid = body_of(guest_booking(env))["reservationId"]
     local_clock(env, 17, 50)
     assert set_status(env, rid, "arrived")["statusCode"] == 200
-    assert body_of(edit(env, rid, {"tableIds": ["table-c"]})) == err("not_movable")
+    assert body_of(edit(env, rid, {"tableIds": ["table-c"], "startTime": "19:00"})) == err("not_movable")
 
 
 def test_a_drop_in_extends_past_closing_in_quarters_from_its_start(env):

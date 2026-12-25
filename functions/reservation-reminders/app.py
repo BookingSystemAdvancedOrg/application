@@ -10,9 +10,14 @@ PURPOSE:
 
       due  = status "reserved", a guest email or phone, no reminderSentAt,
              starts between now + 1 h and now + H (H = the tenant's
-             notifications.reminderHours, default 24, 0 = off), and booked
-             at least H before its start (a booking made 3 h ahead just got
-             its confirmation - no reminder on top).
+             notifications.reminderHours, default 24, 0 = off), and booked,
+             or last moved to its time (timeChangedAt), at least H before
+             its start (a booking made 3 h ahead just got its confirmation -
+             no reminder on top).
+
+    Guests are reminded 09:00-21:00 local time only (QUIET). A reminder that
+    falls due in the night waits until 09:00; when the booking starts before
+    10:00 that is too late, and it goes out before 21:00 the evening before.
 
     Also expires card-guarantee bookings whose card was never confirmed
     (status pending past pendingExpiresAt) and table holds the guest never
@@ -64,7 +69,7 @@ import logging
 import os
 import threading
 from concurrent.futures import ThreadPoolExecutor
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, time, timedelta, timezone
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from boto3.dynamodb.conditions import Attr, Key
@@ -82,6 +87,10 @@ STOP_MARGIN_MS = 30_000  # stop starting locations this long before the deadline
 DEFAULT_HOURS = 24
 ALLOWED_HOURS = (0, 2, 3, 6, 12, 24, 48)
 _MIN_LEAD = timedelta(hours=1)
+SEND_FROM, SEND_UNTIL = time(9), time(21)  # local; no reminder wakes anybody
+# The evening's last run, for bookings too early for a morning reminder. A
+# little longer than the 15 minutes between runs: one always falls in it.
+LAST_RUN = timedelta(minutes=20)
 STRIPE_RETRY = timedelta(hours=1)  # Stripe down: a phone booking waits this long past its hold
 
 
@@ -98,7 +107,7 @@ def _locations():
     table = dynamo.table(os.environ["LOCATION_TABLE_NAME"])
     request = {
         "FilterExpression": Attr("SK").begins_with("LOCATION#"),
-        "ProjectionExpression": "PK, SK, locationId, tenantId, #tz",
+        "ProjectionExpression": "PK, SK, locationId, tenantId, #tz, businessHours, specialDays",
         "ExpressionAttributeNames": {"#tz": "timezone"},
     }
     while True:
@@ -110,9 +119,12 @@ def _locations():
 
 
 def _candidates(location_id, zone, now, hours):
-    """Bookings on the local dates the reminder window touches."""
+    """Bookings on the local dates the reminder window touches; in the
+    evening's last run also tomorrow's (is_due picks the early ones)."""
     first = now.astimezone(zone).date()
     last = (now + timedelta(hours=hours)).astimezone(zone).date()
+    if now >= _local(first, SEND_UNTIL, zone) - LAST_RUN:
+        last = max(last, first + timedelta(days=1))
     table = dynamo.table(r.reservation_table())
     day = first
     while day <= last:
@@ -127,16 +139,41 @@ def _candidates(location_id, zone, now, hours):
         day += timedelta(days=1)
 
 
-def is_due(item, now, hours):
+def _local(day, clock, zone):
+    """UTC, so that differences are real hours on a night when the clocks change."""
+    return datetime.combine(day, clock, zone).astimezone(timezone.utc)
+
+
+def _daytime(now, zone):
+    return SEND_FROM <= now.astimezone(zone).time() < SEND_UNTIL
+
+
+def _send_from(due, starts, zone):
+    """When the reminder that is due at ``due`` goes out: then, or outside
+    09:00-21:00 the next morning, or the evening before when the morning is
+    less than _MIN_LEAD ahead of the start."""
+    if _daytime(due, zone):
+        return due
+    local = due.astimezone(zone)
+    evening = local.date() if local.time() >= SEND_UNTIL else local.date() - timedelta(days=1)
+    morning = _local(evening + timedelta(days=1), SEND_FROM, zone)
+    if starts >= morning + _MIN_LEAD:
+        return morning
+    return _local(evening, SEND_UNTIL, zone) - LAST_RUN
+
+
+def is_due(item, now, hours, zone):
     if item.get("status") != r.RESERVED or item.get("reminderSentAt") or not r.can_be_notified(item):
         return False
     try:
         starts = r.parse_iso(item["bookedFor"])
-        created = r.parse_iso(item["createdAt"])
+        told = r.parse_iso(max(item["createdAt"], item.get("timeChangedAt") or ""))
     except (KeyError, TypeError, ValueError):
         return False
-    window = timedelta(hours=hours)
-    return now + _MIN_LEAD <= starts <= now + window and created <= starts - window
+    due = starts - timedelta(hours=hours)
+    send_from = _send_from(due, starts, zone)
+    # Told after the evening's last run began: that message was the reminder.
+    return _daytime(now, zone) and send_from <= now <= starts - _MIN_LEAD and told <= min(due, send_from)
 
 
 def _mark(item, now):
@@ -259,9 +296,11 @@ def _one_location(location, tenants, now):
         zone = ZoneInfo(location.get("timezone") or "Europe/Stockholm")
     except (ZoneInfoNotFoundError, ValueError):
         zone = ZoneInfo("Europe/Stockholm")
+    if not _daytime(now, zone):
+        return marked, expired, failed
     try:
         for item in _candidates(location_id, zone, now, hours):
-            if is_due(item, now, hours) and _mark(item, now):
+            if is_due(item, now, hours, zone) and _mark(item, now):
                 marked += 1
     except (BotoCoreError, ClientError):
         # One location's failure must not stop the others; the next run

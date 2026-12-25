@@ -450,21 +450,22 @@ def _slot_details(request_details, location, now):
     canonical = False
     # A closed day has no slots to block; special hours replace the weekday's;
     # hours past midnight count from 00:00 on the next date.
-    for interval in booking_rules.date_intervals(
+    for opens_at, closes_at in booking_rules.date_spans(
             location["businessHours"], location.get("specialDays") or {}, requested_date):
-        opens_at = _minute_of_day(interval["opensAt"])
-        closes_at = _minute_of_day(interval["closesAt"])
         # The same start times guests and staff book: the clock's half
         # hours (shared/availability.py).
         if (
             start_minute >= opens_at
-            and end_minute <= closes_at
+            and end_minute <= min(closes_at, 24 * 60)
             and start_minute % SLOT_STEP_MINUTES == 0
         ):
             canonical = True
             break
     if not canonical:
         raise ValueError("requested slot is outside the booking schedule")
+    # To midnight is stored as 23:59, as for a booking.
+    end_minute = min(end_minute, 24 * 60 - 1)
+    duration_minutes = end_minute - start_minute
 
     start_clock = time(start_minute // 60, start_minute % 60)
     end_clock = time(end_minute // 60, end_minute % 60)

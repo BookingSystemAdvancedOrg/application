@@ -210,8 +210,9 @@ def _is_revoked(tenant_row: dict, sub: str, claims: dict) -> bool:
     if at is None:
         return False
     try:
-        return int(claims.get("iat")) <= at
-    except (TypeError, ValueError):
+        # float first: a number passed on as text can read "1.7e9".
+        return int(float(claims.get("iat"))) <= at
+    except (TypeError, ValueError, OverflowError):
         logging.getLogger(__name__).error(json.dumps({"revoked": "iat unreadable", "sub": sub}))
         return False
 

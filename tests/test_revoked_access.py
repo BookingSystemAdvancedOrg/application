@@ -128,7 +128,13 @@ def test_another_restaurants_entry_has_no_effect(app_state):  # noqa: F811
     assert status(token(1, tenant_id=TENANT_B)) == REFUSED
 
 
-@pytest.mark.parametrize("iat", [None, "soon", {}])
+@pytest.mark.parametrize("iat", ["1.7E9", "1700000000.0", 1700000000])
+def test_the_issue_time_is_read_in_every_number_format(app_state, iat):  # noqa: F811
+    tenant.revoke_tokens(TENANT_A, TARGET_SUB)
+    assert status(token(iat)) == REFUSED
+
+
+@pytest.mark.parametrize("iat", [None, "soon", {}, "inf", "nan"])
 def test_an_unreadable_issue_time_is_logged_and_let_through(app_state, caplog, iat):  # noqa: F811
     assert status(token(iat)) == 200 and "iat" not in caplog.text  # nobody revoked: nothing to compare
     tenant.revoke_tokens(TENANT_A, TARGET_SUB)

@@ -85,6 +85,7 @@ import json
 import logging
 import os
 import re
+import time
 from datetime import datetime, timedelta, timezone
 from http import HTTPStatus
 
@@ -127,6 +128,7 @@ _MANAGED_GROUPS = frozenset(_GROUP_TO_ROLE)
 # Cognito's status until the invited person has chosen their own password.
 _INVITE_PENDING = "FORCE_CHANGE_PASSWORD"
 _RESEND_WAIT = timedelta(minutes=5)
+_INVITED_LOOKUP_SECONDS = 5  # the user list never waits longer for Cognito
 
 _INVITE_FIELDS = {"name", "email", "phone", "group", "locationId"}
 _PROFILE_FIELDS = {"name", "email", "phone", "locationId"}
@@ -180,6 +182,11 @@ _COGNITO_ERROR_MAPPING = {
     "TooManyRequestsException": (
         HTTPStatus.TOO_MANY_REQUESTS.value,
         "too many user-management requests",
+    ),
+    # RESEND for someone who logged in a moment ago.
+    "UnsupportedUserStateException": (
+        HTTPStatus.CONFLICT.value,
+        "user has already logged in",
     ),
     "LimitExceededException": (
         HTTPStatus.TOO_MANY_REQUESTS.value,
@@ -675,7 +682,7 @@ def _list_users(caller_sub, caller_groups):
             avatars = _avatar_urls([user["cognitoSub"] for user in users])
             return _user_response(
                 HTTPStatus.OK.value,
-                {"items": [_with_invited(_with_avatar(user, avatars), confirmed) for user in users]},
+                {"items": _with_invited([_with_avatar(user, avatars) for user in users], confirmed)},
             )
 
         if (
@@ -720,20 +727,31 @@ def _cognito_status(target_sub):
     return status, email
 
 
-def _with_invited(user, confirmed):
+def _with_invited(users, confirmed):
     """``invited``: true until the first login; absent when confirmed or when
-    Cognito could not be asked."""
-    if user["cognitoSub"] in confirmed:
-        return user
-    try:
-        status, _ = _cognito_status(user["cognitoSub"])
-    except (BotoCoreError, ClientError, _UserServiceFailure):
-        _logger.warning("invite state unavailable")
-        return user
-    if status == _INVITE_PENDING:
-        return {**user, "invited": True}
-    _mark_confirmed(user["cognitoSub"])
-    return user
+    Cognito could not be asked. The list matters more than the flag: after a
+    failing call or _INVITED_LOOKUP_SECONDS the rest is left out (the next
+    list goes on, as confirmed users are stored)."""
+    out = []
+    give_up_at = time.monotonic() + _INVITED_LOOKUP_SECONDS
+    asking = True
+    for user in users:
+        out.append(user)
+        if user["cognitoSub"] in confirmed or not asking or time.monotonic() > give_up_at:
+            continue
+        try:
+            status, _ = _cognito_status(user["cognitoSub"])
+        except (BotoCoreError, ClientError, _UserServiceFailure) as exc:
+            _logger.warning("invite state unavailable")
+            # An account missing in Cognito says nothing about the others.
+            asking = (isinstance(exc, ClientError)
+                      and exc.response.get("Error", {}).get("Code") == "UserNotFoundException")
+            continue
+        if status == _INVITE_PENDING:
+            out[-1] = {**user, "invited": True}
+        else:
+            _mark_confirmed(user["cognitoSub"])
+    return out
 
 
 def _resend_invite(caller_sub, caller_groups, target_sub):

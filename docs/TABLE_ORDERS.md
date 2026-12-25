@@ -137,7 +137,8 @@ a request: they come back as `warnings` (`station_no_printer`,
 - A ready ticket waits on the pass (status `ready`, no `servedAt`) until a
   waiter sends `{"status": "served"}` to `PUT print/tickets/<source>/<station>`,
   a later course is sent, the tab is paid or closed, or 15 minutes pass. The
-  last three are worked out when the tab is read, so every device agrees.
+  last three are worked out when the tab is read, so every device agrees. A
+  MAKULERAD or FLYTTAD slip carries no food and never waits.
 - Tickets are made after the write. If that fails the round stays "not
   dispatched"; "Skicka igen" or a replay of the request sends it.
 

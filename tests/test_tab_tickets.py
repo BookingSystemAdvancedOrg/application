@@ -427,6 +427,13 @@ def test_ready_clears_by_itself(env):
     assert _view(items, [first], limit)["servedAt"] == p.iso(limit)
 
 
+@pytest.mark.parametrize("kind", ["void", "move"])
+def test_a_slip_without_food_never_waits_on_the_pass(env, kind):
+    items, _ = _ready_ticket(env)
+    slip = _view(items, [round_(1, kind, ["i2"], courses=[])])
+    assert slip["status"] == "ready" and slip["servedAt"] == slip["readyAt"]
+
+
 def test_a_ticket_marked_ready_before_readyat_uses_its_last_change(env):
     items, _ = _ready_ticket(env)
     env["res"].Table("test-print").update_item(

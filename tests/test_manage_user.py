@@ -2551,6 +2551,27 @@ def test_a_failed_status_lookup_leaves_the_field_out_and_asks_again(app_state):
     assert "inviteConfirmed" not in get_user(user_table)
 
 
+def test_the_list_stops_asking_a_failing_cognito_but_not_for_a_missing_account(app_state):
+    app, user_table, cognito = app_state
+    for sub in ("a-user", "b-user", "c-user"):
+        put_user(user_table, user_item(sub=sub))
+    cognito.admin_get_user.side_effect = client_error("InternalErrorException", "AdminGetUser")
+    assert len(listed(app)) == 3
+    assert cognito.admin_get_user.call_count == 1
+    invited = {"UserStatus": "FORCE_CHANGE_PASSWORD", "UserAttributes": []}
+    cognito.admin_get_user.side_effect = [client_error("UserNotFoundException", "AdminGetUser"), invited, invited]
+    assert sum(u.get("invited") is True for u in listed(app).values()) == 2
+
+
+def test_the_list_does_not_wait_long_for_cognito(app_state, monkeypatch):
+    app, user_table, cognito = app_state
+    put_user(user_table)
+    pending(cognito)
+    monkeypatch.setattr(app, "_INVITED_LOOKUP_SECONDS", -1)
+    assert "invited" not in listed(app)[TARGET_SUB]
+    cognito.admin_get_user.assert_not_called()
+
+
 def test_resend_invite_sends_once_and_is_rate_limited(app_state, monkeypatch):
     app, user_table, cognito = app_state
     put_user(user_table)
@@ -2583,6 +2604,14 @@ def test_resend_after_the_first_login_is_409(app_state):
     pending(cognito, "CONFIRMED")
     refused(resend(app), 409, "user has already logged in")
     cognito.admin_create_user.assert_not_called()
+
+
+def test_a_first_login_during_the_resend_is_409(app_state):
+    app, user_table, cognito = app_state
+    put_user(user_table)
+    pending(cognito)
+    cognito.admin_create_user.side_effect = client_error("UnsupportedUserStateException", "AdminCreateUser")
+    refused(resend(app), 409, "user has already logged in")
 
 
 def test_resend_has_the_tenant_and_role_checks_of_the_other_routes(app_state):

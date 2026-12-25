@@ -339,6 +339,7 @@ def test_naming_allergens_clears_allergens_none(app_and_table):
     ({}, {"allergens": ["milk"], "allergensNone": True}),
     ({"allergens": ["milk"]}, {"allergensNone": True}),
     ({}, {"allergensNone": "yes"}),
+    ({}, {"allergensNone": 1}),
 ])
 def test_allergens_none_with_allergens_is_refused(app_and_table, stored, body):
     app, table = app_and_table

@@ -824,8 +824,11 @@ def _latest_course(courses):
 def _served_at(tab, number, ticket, now):
     """When a ready ticket stopped waiting on the pass without anyone
     pressing Serverad (the tab was paid or closed, a later course was sent,
-    or READY_SHOWN_MINUTES passed); None while it still waits."""
+    or READY_SHOWN_MINUTES passed); None while it still waits. A MAKULERAD
+    or FLYTTAD slip carries no food, so it never waits."""
     ready_at = parse_iso(ticket["readyAt"])
+    if any(r.get("round") == number and r.get("kind") in (VOID_ROUND, MOVE) for r in tab.get("rounds") or []):
+        return ticket["readyAt"]
     own = [i.get("course") for i in tab.get("items") or []
            if i.get("round") == number and i.get("stationId") == ticket.get("stationId")]
     rounds = tab.get("rounds") or []

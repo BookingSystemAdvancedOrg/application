@@ -415,7 +415,7 @@ def validate_options(body):
             raise ValueError("allergens must be a list of EU allergen codes")
         fields["allergens"] = [a for a in ALLERGENS if a in raw] if raw else None
     if "allergensNone" in body:
-        if body["allergensNone"] not in (None, True, False):
+        if body["allergensNone"] is not None and not isinstance(body["allergensNone"], bool):
             raise ValueError("allergensNone must be true or false")
         fields["allergensNone"] = True if body["allergensNone"] else None
     if fields.get("allergens"):

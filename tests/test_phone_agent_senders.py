@@ -5,12 +5,14 @@ import json
 from datetime import timedelta
 
 import pytest
+from boto3.dynamodb.conditions import Key
 from botocore.exceptions import ClientError
 
 from shared import tenant
 from shared.agent_model import Turn
+from shared.features import phone_agent as pa
 from shared.features.phone_agent import copy
-from test_phone_agent_calls import Phone, live  # noqa: F401 (fixture)
+from test_phone_agent_calls import NUMBER, Phone, live  # noqa: F401 (fixture)
 from tenant_support import LOCATION_TABLE_DEFAULT as LOCATION_TABLE, TENANT_TABLE
 from test_phone_agent_support import CALLER, LOC_A, TENANT_A, env, load
 from test_phone_agent_v2 import TOMORROW, _ex
@@ -158,3 +160,75 @@ def test_the_sweep_mails_a_callback_of_a_call_without_an_end_webhook(live):
     jobs._clients.update({"voice": live.voice, "lambda": live.lam})
     jobs.sweep(live.clock.value + timedelta(minutes=10))
     assert [m["to"] for m in _mails(live)] == ["bistro@example.se"]
+
+
+# --- the sweep's index ------------------------------------------------------------------------------
+
+def _open_calls():
+    return pa.table().query(IndexName="byNumber", KeyConditionExpression=Key("GSI1PK").eq("OPENCALL"))["Items"]
+
+
+def _jobs(e):
+    jobs = load("phone-agent-jobs")
+    jobs._clients.update({"voice": e.voice, "lambda": e.lam})
+    return jobs
+
+
+def _unkey(call):
+    """A row as written before the sweep had its index."""
+    pa.table().update_item(Key={"PK": call["PK"], "SK": call["SK"]}, UpdateExpression="REMOVE GSI1PK, GSI1SK")
+
+
+def _minutes():
+    return [int(u["minutes"]) for u in pa.query_all(pa.tenant_pk(TENANT_A), "USAGE#")]
+
+
+def test_an_open_call_is_in_the_index_until_it_is_processed(live):
+    phone = Phone(live)
+    (row,) = _open_calls()
+    assert row["callId"] == phone.call_id and row["GSI1SK"] == row["startedAt"]
+    phone.hang_up()
+    assert _open_calls() == []
+    assert live.live.number_row("OPENCALL") is None
+    assert live.live.number_row(NUMBER)["SK"] == f"NUMBER#{NUMBER}"
+
+
+def test_the_sweep_finds_calls_by_the_index_and_meters_once(live, monkeypatch):
+    jobs = _jobs(live)
+    phone = Phone(live)
+    done = Phone(live, "ref-done")
+    done.hang_up()
+
+    def no_scan(expression):
+        raise AssertionError("the sweep scanned")
+
+    monkeypatch.setattr(jobs, "_scan", no_scan)
+    later = live.clock.value.replace(minute=15)
+    assert jobs.sweep(later) == {"ended": 1, "processed": 1}
+    assert phone.row()["status"] == "processed" and _open_calls() == []
+    total = _minutes()
+    assert jobs.sweep(later.replace(minute=20)) == {"ended": 0, "processed": 0} and _minutes() == total
+
+
+def test_a_stuck_ended_call_is_still_processed(live):
+    phone = Phone(live)
+    live.live.calls.end(phone.row(), live.clock.value, "hangup")     # no end webhook got further
+    assert _open_calls()
+    later = live.clock.value + timedelta(minutes=10)
+    assert _jobs(live).sweep(later) == {"ended": 0, "processed": 1}
+    assert phone.row()["status"] == "processed" and _open_calls() == []
+
+
+def test_calls_without_the_keys_are_swept_hourly_and_keyed_nightly(live):
+    jobs = _jobs(live)
+    phone = Phone(live)
+    _unkey(phone.row())
+    at = live.clock.value
+    assert jobs.sweep(at.replace(minute=25)) == {"ended": 0, "processed": 0}
+    assert jobs.sweep(at.replace(minute=59) + timedelta(minutes=4)) == {"ended": 1, "processed": 1}
+
+    second = Phone(live, "ref-2")
+    _unkey(second.row())
+    jobs.nightly(at)
+    (row,) = _open_calls()
+    assert row["callId"] == second.call_id and row["GSI1SK"] == row["startedAt"]

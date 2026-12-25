@@ -31,6 +31,9 @@ from shared.features.phone_agent.metrics import metric
 logger = logging.getLogger(__name__)
 _ser = TypeSerializer()
 OPEN = ("ringing", "answered", "disclosed", "talking", "transferring")
+# GSI byNumber's partition of the calls not processed yet (GSI1SK = startedAt): what the sweep reads.
+# A number lookup asks for NUMBER#<e164>, so it never meets these.
+OPEN_INDEX_PK = "OPENCALL"
 # A call's callback rows: a second one only when staff closed the first during the call.
 CALLBACK_SUFFIXES = ("-cb", "-cb2", "-cb3")
 _TOPICS = {"booking": "Bokning", "largeParty": "Stort sällskap", "guarantee": "Kortgaranti", "language": "Språk",
@@ -59,7 +62,8 @@ def start(*, tenant_id, location_id, call_ref, caller, at: datetime):
     item = {**key, "tenantId": tenant_id, "locationId": location_id, "callId": call_id, "callRef": str(call_ref),
             "status": "ringing", "startedAt": pa.iso(at), "durationSec": 0, "billedMinutes": 0, "metered": False,
             "language": "sv", "counterOffer": "none", "turnCount": 0, "version": 1,
-            "ttl": int((at + timedelta(days=pa.CALL_TTL_DAYS)).timestamp())}
+            "ttl": int((at + timedelta(days=pa.CALL_TTL_DAYS)).timestamp()),
+            "GSI1PK": OPEN_INDEX_PK, "GSI1SK": pa.iso(at)}
     if caller:
         item.update({"from": caller, "fromHash": pa.phone_hash(tenant_id, caller)})
     try:
@@ -337,7 +341,7 @@ def process(call, *, state=None, at=None, notify_cap=None, notify_callback=None)
         expr += ", #tr = :tr"
         names["#tr"], sets[":tr"] = "transfer", transfer
     # The retry memory and a held unfinished sentence hold call text: never kept past the call.
-    expr += " REMOVE lastTurn, heldFragment"
+    expr += " REMOVE lastTurn, heldFragment, GSI1PK, GSI1SK"
     try:
         dynamo.client().transact_write_items(TransactItems=[
             {"Update": {"TableName": table_name, "Key": _typed({"PK": call["PK"], "SK": call["SK"]}),

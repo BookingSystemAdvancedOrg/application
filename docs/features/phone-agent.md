@@ -85,7 +85,9 @@ location and forwards the restaurant's number.
 - **State machine on the call row**, every transition conditional on `version` (and the from-status), so
   duplicate webhooks are no-ops. `processed` meters once: one transaction marks `metered` and adds the
   minutes to `USAGE#<periodEnd>` (`loc.<l>` too); a second end webhook or the sweep finds it processed.
-  Minutes stop at an answered transfer.
+  Minutes stop at an answered transfer. A call that is not processed yet is in `byNumber` under
+  `GSI1PK = OPENCALL`, which is what the sweep queries. After processing, each open callback of the call is
+  e-mailed to the restaurant (`phone-agent.callback-summary`).
 - **Tools** invoke the existing functions on `:live` with a synthesized event; staff routes carry the
   agent principal (`role: staff_user`, `sub: agent:<l>`, status `system`, accepted by
   `tenant.staff_location()` for `agent:` subs only; `staff_access` gives it `bokningar` and `layout`

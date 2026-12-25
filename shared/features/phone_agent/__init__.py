@@ -7,7 +7,8 @@ Table `<prefix>phone-agent` (PHONE_AGENT_TABLE_NAME), tenant in every partition 
     TENANT#<t> / CONFIG                          agent name, tone, languages, recording, cap
     TENANT#<t> / LOC#<l>#CONFIG                  per location: enabled, killSwitch, mode, hours, number, ...
     TENANT#<t> / NUMBER#<e164>                   pointer {locationId}; GSI byNumber (GSI1PK = NUMBER#<e164>)
-    TENANT#<t> / CALL#<day>#<callId>             the call row (status machine, disclosure evidence, minutes)
+    TENANT#<t> / CALL#<day>#<callId>             the call row (status machine, disclosure evidence, minutes);
+                                                 until processed also in byNumber (GSI1PK = OPENCALL)
     TENANT#<t> / CALL#<day>#<callId>#T#<seq:05d> a transcript turn
     TENANT#<t> / CALLBACK#<callbackId>           a callback task for Bokningar
     TENANT#<t> / USAGE#<periodEnd>               minutes per billing period (25th-24th)

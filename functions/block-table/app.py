@@ -1527,11 +1527,12 @@ def _expected_manual_condition(item):
 def _delete_manual_item(item):
     rows = _manual_rows(item)
     if len(rows) > 1:
+        # A half that is already gone (TTL, an older release) never keeps the other one locked.
         try:
             dynamo.client().transact_write_items(TransactItems=[{"Delete": {
                 "TableName": SLOT_OCCUPANCY_TABLE_NAME,
                 "Key": r.serialize({"PK": row["PK"], "SK": row["SK"]}),
-                "ConditionExpression": "reservationId = :id",
+                "ConditionExpression": "attribute_not_exists(PK) OR reservationId = :id",
                 "ExpressionAttributeValues": r.serialize({":id": item["reservationId"]}),
             }} for row in rows])
         except ClientError as exc:

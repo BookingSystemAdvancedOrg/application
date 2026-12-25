@@ -336,7 +336,7 @@ def date_spans(business_hours, special_by_date, day, online=False):
 def date_intervals(business_hours, special_by_date, day):
     """The HH:MM intervals bookable within ``day``: after midnight from
     00:00 until the previous evening's closing, and this evening's hours
-    cut at 23:59 (a booking ends on the date it starts)."""
+    cut at 23:59. For reading only: bookings use ``date_spans``."""
     out = []
     for opens, closes in date_spans(business_hours, special_by_date, day):
         opens, closes = max(opens, 0), min(closes, _LAST_MINUTE)

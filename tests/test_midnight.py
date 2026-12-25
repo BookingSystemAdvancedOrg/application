@@ -2,6 +2,7 @@
 23:00 and 23:30, shows their real end, and keeps the table after midnight
 against a new booking under either date (docs/RESERVATIONS.md "Past midnight")."""
 
+import random
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 
@@ -190,6 +191,47 @@ def test_a_move_races_a_booking_after_midnight(late, monkeypatch):
                  lambda: staff_booking(late, date=NEXT, startTime="00:00"))
     assert codes == [409, 201]
     assert keys(late, DAY) == [f"SLOT#{DAY}#19:00-21:00#table-b"]
+
+
+@pytest.mark.parametrize("seed", range(4))
+def test_any_order_of_changes_keeps_rows_and_bookings_in_step(late, monkeypatch, seed):
+    """Bookings, moves, extensions, table swaps and cancels around midnight, some
+    of them between another one's check and its commit: no table is ever double-booked
+    and the slot rows are exactly those of the live bookings."""
+    pick_one, real, made, codes = random.Random(seed).choice, shared_r.transact, [], []
+    starts = [(DAY, t) for t in ("21:00", "21:30", "22:00", "22:30", "23:00", "23:30")] + [(NEXT, "00:00")]
+    ends = ("22:45", "23:59", "00:00", "00:15", "00:45", "01:30", "02:00")
+
+    def change():
+        kind = pick_one(("book", "book", "cancel", "move", "extend", "table")) if made else "book"
+        day, start = pick_one(starts)
+        rid, table_ids = made and pick_one(made), [pick_one(("table-a", "table-b", "table-c"))]
+        if kind == "book":
+            response = staff_booking(late, date=day, startTime=start, tableIds=table_ids, partySize=2)
+            if response["statusCode"] == 201:
+                made.append(body_of(response)["reservationId"])
+        elif kind == "cancel":
+            response = set_status(late, rid, "cancelled")
+        else:
+            response = edit(late, rid, {"move": {"date": day, "startTime": start}, "table": {"tableIds": table_ids},
+                                        "extend": {"endTime": pick_one(ends), "overrideRule": True}}[kind])
+        assert response["statusCode"] < 500, (kind, response)
+        codes.append((kind, response["statusCode"]))
+
+    def interleaved(items):
+        monkeypatch.setattr(shared_r, "transact", real)
+        change()
+        return real(items)
+
+    for _ in range(40):
+        monkeypatch.setattr(shared_r, "transact", pick_one((real, real, interleaved)))
+        change()
+        monkeypatch.setattr(shared_r, "transact", real)
+        no_overlaps(late)
+        live = [x for x in (shared_r.load(LOC_A, rid) for rid in made) if x["status"] == "reserved"]
+        assert {(x["SK"], x["reservationId"]) for x in slot_rows(late) + slot_rows(late, NEXT)} == {
+            (shared_r.slot_key(LOC_A, *row)["SK"], x["reservationId"]) for x in live for row in shared_r.item_rows(x)}
+    assert {("book", 201), ("book", 409), ("move", 200), ("extend", 200)} <= set(codes)
 
 
 # --- giving the table back -----------------------------------------------------------------------
@@ -504,6 +546,14 @@ def test_a_block_past_midnight_holds_and_frees_both_dates(late, blocks):
 def test_a_block_is_never_left_half(late, blocks):
     assert blocks("23:00")["statusCode"] == 201
     assert blocks("00:00", NEXT, blocked=False)["statusCode"] == 204  # its half after midnight
+    assert keys(late) == []
+
+
+def test_a_block_whose_other_half_is_gone_can_still_be_removed(late, blocks):
+    assert blocks("23:00")["statusCode"] == 201
+    late["res"].Table(OCCUPANCY_TABLE).delete_item(
+        Key={"PK": f"LOCATION#{LOC_A}", "SK": f"SLOT#{NEXT}#00:00-01:00#table-b"})
+    assert blocks("23:00", blocked=False)["statusCode"] == 204
     assert keys(late) == []
 
 

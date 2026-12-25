@@ -3,7 +3,7 @@
 
 from typing import Literal, NotRequired, TypedDict
 
-CONTRACTS_HASH = "957b4209b8d4"
+CONTRACTS_HASH = "8afd879876e2"
 
 FEATURE_KEYS = ('reservations',
  'ordering',
@@ -769,7 +769,7 @@ HOOKS = {'accounting.events': {'caller': 'shared/accounting.location_events',
  'checkout.giftcard': {'caller': 'payment-intent, webhook-payment-intent, manage-order',
                        'targets': ['gift-cards'],
                        'gate': 'giftCards on and giftCardCode present (reserve); order carries '
-                               'giftCard (reverse, refund: regardless of the flag)'},
+                               'giftCard (reverse, refund, refundPart: regardless of the flag)'},
  'insights.dishCosts': {'caller': 'insights',
                         'targets': ['dish-margin'],
                         'gate': 'dishMargin on and caller is owner'},

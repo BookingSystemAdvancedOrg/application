@@ -324,7 +324,9 @@ def _order(row, item, tz):
     hour = str((pickup or created).astimezone(tz).hour)
     cell = row["o"].setdefault(hour, {"n": 0, "rev": 0, "tbl": 0, "pk": 0, "tn": 0, "prep": 0, "prepN": 0, "late": 0})
     gross = _int(item.get("totalAmount"))
-    total = max(gross - _int((item.get("refund") or {}).get("amount")), 0)
+    gift = item.get("giftCard") or {}
+    total = max(gross - _int((item.get("refund") or {}).get("amount")) - _int(gift.get("refundedOre"))
+                - _int(gift.get("unreturnedOre")), 0)
     cell["n"] += 1
     cell["rev"] += total
     if item.get("mode") == "table":

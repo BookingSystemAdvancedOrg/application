@@ -314,7 +314,7 @@ hooks:
   checkout.giftcard:
     caller: payment-intent, webhook-payment-intent, manage-order
     targets: [gift-cards]
-    gate: "giftCards on and giftCardCode present (reserve); order carries giftCard (reverse, refund: regardless of the flag)"
+    gate: "giftCards on and giftCardCode present (reserve); order carries giftCard (reverse, refund, refundPart: regardless of the flag)"
   accounting.events:
     caller: shared/accounting.location_events
     targets: [gift-cards, events-tickets]

@@ -181,3 +181,83 @@ def test_pers_abbreviation(lang, word):
     assert word in gloss(lang, "3 pers")
     assert word in gloss(lang, "3-6 pers")
     assert gloss(lang, "pers") == word
+
+
+# --- site-kit 0.15.0 to 0.16.0: the texts as the site sends them -----------------------------
+# The kit removes "kl" before a time and sends fixed times (10:10, 11:11) for the real ones.
+
+@pytest.mark.parametrize("sv,en", [
+    ("Fortsätt med bord 3", "Continue with table 3"),
+    ("Fortsätt med bord 3 + 4", "Continue with tables 3 + 4"),
+    ("Bord 3 + 4 hålls åt dig:", "Tables 3 + 4 are held for you:"),
+    ("Bord 3 + 4", "Tables 3 + 4"),
+    ("Ert bord", "Your table"),
+    ("Kort krävs", "Card required"),
+    ("Välj bord själv", "Choose the table yourself"),
+    ("Avboka bordet", "Cancel the table"),
+    ("Behåll bokningen", "Keep the booking"),
+    ("Bordsplan", "Table plan"),
+    ("Kort krävs · 0 kr dras nu", "Card required · 0 kr charged now"),
+    ("för sällskap om 6 personer eller fler. 0 kr dras nu.",
+     "for parties of 6 people or more. 0 kr is charged now."),
+    ("Uteblivet besök: 100 kr/person (1 000 kr för 10 personer).",
+     "No-show: 100 kr/person (1 000 kr for 10 people)."),
+    ("Avbokning senare än 24 timmar före: 100 kr/person (400 kr för 4 personer).",
+     "Cancellation later than 24 hours before: 100 kr/person (400 kr for 4 people)."),
+    ("Bokningstid: 2 tim, kan förlängas på plats om bordet är ledigt.",
+     "Booking length: 2 h, can be extended at the restaurant if the table is free."),
+    ("För litet bord för 6. Bord 2 tar 2-4 personer - ni är 6 personer. Välj ett större bord.",
+     "Table too small for 6. Table 2 seats 2-4 people - you are 6 people. Choose a larger table."),
+    ("Bord 3, bokat, 4 platser, går inte att välja", "Table 3, booked, 4 seats, not selectable"),
+    ("Bord 3, 2-4 pers, 4 platser, går inte att välja: för litet bord för 6",
+     "Table 3, 2-4 people, 4 seats, not selectable: table too small for 6"),
+    ("10:10 går inte att välja längre. Nu hämtas maten 11:11.",
+     "10:10 can no longer be chosen. Pickup is now at 11:11."),
+    ("Sista beställning 10:10 · klar ca 20 min efter betalning",
+     "Last order at 10:10 · ready about 20 min after payment"),
+    ("Brickan är tom. Beställningen öppnar måndag 10:10.",
+     "The tray is empty. Ordering opens on Monday at 10:10."),
+    ("Presentkort ****1234", "Gift card ****1234"),
+    ("Hela beloppet betalas tillbaka: 200 kr till ditt presentkort ****1234 och "
+     "190 kr till ditt kort inom några bankdagar.",
+     "The full amount is refunded: 200 kr to your gift card ****1234 and "
+     "190 kr to your card within a few banking days."),
+    ("Betalningen blev inte klar och inget har dragits.",
+     "The payment was not completed and nothing has been charged."),
+    ("ANAR är stängt just nu. Öppnar 10:10. Ställ dig i kö redan nu så sms:ar vi när ett bord blir ledigt i dag.",
+     "ANAR is closed right now. Opens at 10:10. Join the queue now and we text you when a table is free today."),
+    ("ANAR är stängt just nu. Öppnar i morgon 10:10.", "ANAR is closed right now. Opens tomorrow at 10:10."),
+    ("Bord 1 + 2 + 3 + 4 hålls åt dig:", "Tables 1 + 2 + 3 + 4 are held for you:"),
+    ("Fullbokat 10:10-11:11, 12:12-13:13 den dagen.", "Fully booked 10:10-11:11 and 12:12-13:13 that day."),
+    ("Bordet bokas bara via telefon - ring 08-123 45 67.", "The table can only be booked by phone - call 08-123 45 67."),
+    ("För litet bord för 6. Bord 3 tar 1 person - ni är 6 personer. Välj ett större bord.",
+     "Table too small for 6. Table 3 seats 1 person - you are 6 people. Choose a larger table."),
+    ("Innehåller: Gluten", "Contains: Gluten"),
+    ("40 gäster · ca 7 960 kr", "40 guests · about 7 960 kr"),
+    ("Faktura, betalas 30 dagar efter att den skickats", "Invoice, due 30 days after it is sent"),
+])
+def test_new_kit_texts_as_the_site_sends_them(sv, en):
+    keep = ["ANAR"]
+    assert gloss("en", sv, keep) == en
+    for lang in ("es", "ar", "fa"):
+        assert gloss(lang, sv, keep), (lang, sv)
+
+
+def test_fragments_beside_a_link_keep_their_punctuation():
+    # The text node starts right after a link, with no space of its own.
+    for sv in (", så får du ett sms när ett bord blir ledigt.", ". Vi sms:ar när ditt bord är klart."):
+        for lang in LANGS:
+            assert gloss(lang, sv)[0] in ",.،", (lang, sv)
+
+
+def test_gift_card_digits_in_rtl_have_no_asterisks():
+    # "****1234" turns into "1234****" in a right-to-left sentence.
+    for sv, values in st.GLOSSARY.items():
+        if "****{" in sv:
+            assert "*" not in values["ar"] and "*" not in values["fa"], sv
+
+
+def test_ready_label_fits_both_a_time_and_minutes():
+    # The kit puts "18:10" or "20 min efter betalning" after the same label.
+    assert gloss("en", "Klar ca") == "Ready approx."
+    assert gloss("es", "Klar ca") == "Listo aprox."

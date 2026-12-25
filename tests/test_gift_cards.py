@@ -12,9 +12,10 @@ from types import SimpleNamespace
 
 import boto3
 import pytest
+from botocore.exceptions import ClientError
 from moto import mock_aws
 
-from shared import accounting, events
+from shared import accounting, events, orders
 from shared import stripe_client as stripe
 from shared import tenant as shared_tenant
 from shared.features import gift_cards as gc
@@ -338,6 +339,34 @@ def test_online_reserve_reverse_and_refund_once(env):
     miss = hook(env, "checkout.giftcard", tenantId=TENANT_B, op="reserve", locationId=LOC_B, orderId="o2", code=code,
                 totalOre=100)
     assert miss["code"] == "gift_card_not_found"  # A's code at B
+
+
+def test_an_order_is_refunded_in_parts_never_more_than_it_took(env):
+    code, card_id = issue(env, amount=250)
+    order = {"tenantId": TENANT_A, "locationId": LOC_A, "orderId": "ord1"}
+    hook(env, "checkout.giftcard", **order, op="reserve", code=code, totalOre=20000)
+
+    def part(n, amount):
+        return hook(env, "checkout.giftcard", **order, op="refundPart", n=n, amountOre=amount)
+    assert part(1, 5000) == {"ok": True, "reversedOre": 5000, "creditedOre": 5000}
+    assert part(1, 5000) == {"ok": True, "reversedOre": 5000, "creditedOre": 5000}  # sent again: once
+    assert hook(env, "checkout.giftcard", **order, op="reserve", code=code, totalOre=20000)["code"] == "changed_retry"
+    assert part(2, 99999)["reversedOre"] == 15000
+    assert part(3, 1) == {"ok": True, "reversedOre": 0, "creditedOre": 20000}
+    assert int(gc.get_card(TENANT_A, card_id)["balanceOre"]) == 25000
+    for bad in ({"n": 0, "amountOre": 1}, {"n": 1, "amountOre": -1}, {"n": True, "amountOre": 1}, {"n": 1}):
+        assert hook(env, "checkout.giftcard", **order, op="refundPart", **bad)["status"] == 400
+    assert hook(env, "checkout.giftcard", **{**order, "orderId": "other"}, op="refundPart", n=1,
+                amountOre=100) == {"ok": True, "reversedOre": 0, "creditedOre": 0}
+
+
+def test_a_full_refund_after_a_part_credits_only_the_rest(env):
+    code, card_id = issue(env, amount=250)
+    order = {"tenantId": TENANT_A, "locationId": LOC_A, "orderId": "ord1"}
+    hook(env, "checkout.giftcard", **order, op="reserve", code=code, totalOre=20000)
+    hook(env, "checkout.giftcard", **order, op="refundPart", n=1, amountOre=5000)
+    assert hook(env, "checkout.giftcard", **order, op="refund")["reversedOre"] == 15000
+    assert int(gc.get_card(TENANT_A, card_id)["balanceOre"]) == 25000
 
 
 # --- E6-E10 owner ---------------------------------------------------------------------------------
@@ -681,6 +710,127 @@ def test_nightly_counts_failures_per_day_and_resumes_at_the_first_failed_day(env
     assert gc.get_card(TENANT_A, card_b)["status"] == "expired"
 
 
+# --- nightly: debits whose order never came through ------------------------------------------------
+
+@pytest.fixture
+def order_rows(env, monkeypatch):
+    """shared.orders.load by order id: the status, None for an order that does not exist, or an exception."""
+    monkeypatch.setenv("ORDER_TABLE_NAME", "test-order")
+    rows = {}
+
+    def load(location_id, order_id):
+        status = rows.get((location_id, order_id))
+        if isinstance(status, Exception):
+            raise status
+        if status is None:
+            raise orders.NotFound
+        return {"status": status}
+    monkeypatch.setattr(orders, "load", load)
+    return rows
+
+
+def debit(e, code, order_id="ord1", total=10000):
+    assert hook(e, "checkout.giftcard", tenantId=TENANT_A, op="reserve", locationId=LOC_A, orderId=order_id,
+                code=code, totalOre=total)["ok"]
+
+
+def nightly(e, hours=0):
+    e.clock.value += timedelta(hours=hours)
+    counts = e.api.handler({"job": "nightly"})
+    return counts["debitsReturned"], counts["debitsStuck"]
+
+
+def followed(order_id="ord1"):
+    row = gc.table().get_item(Key=gc.txref_key(TENANT_A, f"order-{order_id}"))["Item"]
+    return "GSI2PK" in row
+
+
+def stuck(caplog):
+    return [json.loads(r.getMessage()) for r in caplog.records if "GIFT_CARD_DEBIT_STUCK" in r.getMessage()]
+
+
+@pytest.mark.parametrize("status", [None, "failed"])
+def test_nightly_returns_the_debit_of_an_order_that_never_came_through_once(env, order_rows, caplog, status):
+    code, card_id = issue(env, amount=250)
+    order_rows[(LOC_A, "ord1")] = status
+    debit(env, code)
+    assert nightly(env, hours=1) == (0, 0) and followed()  # the checkout may still be writing the order
+    assert nightly(env, hours=2) == (1, 0)
+    card = gc.get_card(TENANT_A, card_id)
+    assert int(card["balanceOre"]) == 25000 and card["status"] == "active" and not followed()
+    assert nightly(env, hours=24) == (0, 0)
+    # the order's own credit, late: the same id, so nothing more
+    hook(env, "checkout.giftcard", tenantId=TENANT_A, op="reverse", locationId=LOC_A, orderId="ord1")
+    assert int(gc.get_card(TENANT_A, card_id)["balanceOre"]) == 25000 and stuck(caplog) == []
+
+
+@pytest.mark.parametrize("status", ["confirmed", "completed", "cancelled"])
+def test_nightly_leaves_the_debit_of_an_order_that_came_through(env, order_rows, status):
+    code, card_id = issue(env, amount=250)
+    order_rows[(LOC_A, "ord1")] = status
+    debit(env, code)
+    assert nightly(env, hours=3) == (0, 0) and not followed()
+    assert int(gc.get_card(TENANT_A, card_id)["balanceOre"]) == 15000
+
+
+def test_nightly_waits_for_an_unpaid_order_and_alarms_after_a_week(env, order_rows, caplog):
+    code, card_id = issue(env, amount=250)
+    order_rows[(LOC_A, "ord1")] = "pending_payment"
+    debit(env, code)
+    assert nightly(env, hours=48) == (0, 0) and followed() and stuck(caplog) == []
+    assert nightly(env, hours=24 * 6) == (0, 1) and stuck(caplog)[0]["reason"] == "order_pending"
+    order_rows[(LOC_A, "ord1")] = None  # deleted by its ttl
+    assert nightly(env, hours=24) == (1, 0) and int(gc.get_card(TENANT_A, card_id)["balanceOre"]) == 25000
+
+
+def test_nightly_already_credited_debits_are_only_unmarked(env, order_rows):
+    code, card_id = issue(env, amount=250)
+    debit(env, code)
+    hook(env, "checkout.giftcard", tenantId=TENANT_A, op="refund", locationId=LOC_A, orderId="ord1")
+    assert nightly(env, hours=3) == (0, 0) and not followed()
+    assert int(gc.get_card(TENANT_A, card_id)["balanceOre"]) == 25000
+
+
+def test_a_credit_that_keeps_failing_alarms_from_the_second_day_and_stops_no_other(env, order_rows, caplog):
+    code, card_id = issue(env, amount=250)
+    debit(env, code, "ord1", 5000)
+    debit(env, code, "ord2", 5000)
+    order_rows[(LOC_A, "ord1")] = ClientError({"Error": {"Code": "InternalServerError"}}, "GetItem")
+    assert nightly(env, hours=3) == (1, 0) and followed("ord1") and not followed("ord2")
+    assert nightly(env, hours=48) == (0, 1)
+    assert stuck(caplog) == [{"alert": "GIFT_CARD_DEBIT_STUCK", "tenantId": TENANT_A, "txId": "order-ord1",
+                              "reason": "credit_failed"}]
+
+
+def test_a_debit_on_a_refunded_card_is_alarmed_once_and_a_voided_one_is_not(env, order_rows, caplog):
+    code, card_id = issue(env, amount=250)
+    debit(env, code)
+    assert refund_card(env, card_id)[0] == 200  # the owner paid the unused part back
+    assert nightly(env, hours=3) == (0, 1) and stuck(caplog)[0]["reason"] == "card_void" and not followed()
+    assert nightly(env, hours=24) == (0, 0)
+
+    caplog.clear()
+    code, card_id = issue(env, purchase_id=P2, amount=250)
+    debit(env, code, "ord2")
+    refunded(env, 25000, amount=25000, purchase_id=P2)  # the whole purchase back in Stripe
+    assert gc.get_card(TENANT_A, card_id)["status"] == "void"
+    assert nightly(env, hours=3) == (0, 0) and stuck(caplog) == [] and not followed("ord2")
+
+
+def test_debits_are_left_alone_without_the_orders_table(env, monkeypatch):
+    monkeypatch.delenv("ORDER_TABLE_NAME", raising=False)
+    code, card_id = issue(env, amount=250)
+    debit(env, code)
+    assert nightly(env, hours=3) == (0, 0) and followed()
+
+
+def test_a_purged_tenants_debits_are_never_returned(env, order_rows):
+    code, _ = issue(env, amount=250)
+    debit(env, code)
+    hook(env, "tenant.purge", tenantId=TENANT_A)
+    assert nightly(env, hours=3) == (0, 0) and not followed()
+
+
 def test_accounting_events_balanced_sale_online_breakage(env):
     code, card_id = issue(env)
     hook(env, "checkout.giftcard", tenantId=TENANT_A, op="reserve", locationId=LOC_A, orderId="ord9", code=code,
@@ -726,6 +876,19 @@ def test_accounting_events_a_checkout_abandoned_over_midnight_is_reversed_the_ne
     assert days["2026-11-05"] == {"stripe": 15000, "giftCardLiability": -15000}
     # the liability is what is left on the card
     assert -sum(d["giftCardLiability"] for d in days.values()) == int(gc.get_card(TENANT_A, card_id)["balanceOre"])
+
+
+def test_accounting_events_a_part_refunded_order_moves_stripe_to_the_liability(env):
+    code, _ = issue(env)
+    order = {"tenantId": TENANT_A, "locationId": LOC_A, "orderId": "ord9"}
+    hook(env, "checkout.giftcard", **order, op="reserve", code=code, totalOre=20000)
+    hook(env, "checkout.giftcard", **order, op="refundPart", n=1, amountOre=5000)
+    (event,) = hook(env, "accounting.events", tenantId=TENANT_A, locationId=LOC_A, first="2026-11-04",
+                    last="2026-11-04")["events"]
+    roles = {}
+    for p in event["postings"]:
+        roles[p["role"]] = roles.get(p["role"], 0) + p["amount"]
+    assert roles == {"stripe": 50000 - 15000, "giftCardLiability": -50000 + 15000} and event["warnings"] == []
 
 
 def test_privacy_export_and_erase_keep_the_card(env):

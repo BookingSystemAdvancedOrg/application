@@ -5,6 +5,7 @@ bookkeeping), says why, and erases everything else."""
 import json
 
 import boto3
+import pytest
 
 from test_guest_privacy import ANNA, call, env, guest  # noqa: F401 - fixtures
 from tenant_support import LOC_A, REGION, TENANT_A
@@ -103,3 +104,29 @@ def test_erase_deletes_the_unlocked_offer_files_when_it_has_the_bucket(env, gues
     left = sorted(v["Key"] for v in s3.list_object_versions(Bucket="docs")["Versions"])
     # The signed version's offer PDF, the locked package and another request stay.
     assert left == sorted([OFFERS + "v0001.pdf", SIGNED + "customer-bankid.json", f"{TENANT_A}/offers/q2/v0001.pdf"])
+
+
+@pytest.mark.parametrize("message, status", [
+    ("Access Denied because object protected by object lock.", 200), ("Access Denied", 503)])
+def test_a_locked_offer_file_stays_and_is_counted(env, guest, monkeypatch, message, status):  # noqa: F811
+    """S3 answers 200 and lists what it did not delete: a lock is reported, anything else fails the erasure."""
+    s3 = boto3.client("s3", region_name=REGION)
+    s3.create_bucket(Bucket="docs", CreateBucketConfiguration={"LocationConstraint": REGION})
+    for key in (OFFERS + "v0002.pdf", OFFERS + "v0003.pdf"):
+        s3.put_object(Bucket="docs", Key=key, Body=b"x")
+    signed_with_bankid(guest)
+    monkeypatch.setenv("CATERING_DOCUMENTS_BUCKET_NAME", "docs")
+    real = boto3.client
+
+    def client(name, *args, **kwargs):
+        made = real(name, *args, **kwargs)
+        if name == "s3":
+            made.delete_objects = lambda **_: {"Errors": [
+                {"Key": OFFERS + "v0002.pdf", "Code": "AccessDenied", "Message": message}]}
+        return made
+
+    monkeypatch.setattr(boto3, "client", client)
+    answer, body = call(env, "POST", "/privacy/guests/erase", {"email": "anna@example.se"})
+    assert answer == status
+    if status == 200:
+        assert (body["documentsDeleted"], body["documentsLocked"]) == (1, 1)

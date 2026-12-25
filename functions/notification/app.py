@@ -31,6 +31,8 @@ PURPOSE:
       fee_refunded              refund receipt (amount,   -
                                 restaurant's reason)
       fee_failed                -                         charge failed (any source)
+      fee_refund_failed         -                         a fee refund came back
+                                                          (refund.failed)
 
     * SMS only when the tenant enabled it (tenant.notifications.sms) and
       the booking has a Nordic phone number (+46, +45, +47, +358, +354;
@@ -639,6 +641,9 @@ def _reservation(record):
                 raise Retry from exc
             logger.error(json.dumps({"failed": "staff_email", "reservationId": new.get("reservationId"),
                                      "code": _error_code(exc)}))
+    elif staff_only:
+        logger.error(json.dumps({"failed": "staff_email", "reason": "no_address",
+                                 "reservationId": new.get("reservationId")}))
 
     logger.info(json.dumps({"notice": kind, "reservationId": new.get("reservationId"),
                             "tenantId": tenant_id, "sent": sent}))

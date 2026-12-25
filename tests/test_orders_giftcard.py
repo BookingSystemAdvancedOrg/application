@@ -169,8 +169,8 @@ def _reverses(*answers):
 
 
 def _markers(caplog):
-    """The log lines the gift-card-reverse-failed alarm counts (infrastructure monitoring/silent-failures)."""
-    return [json.loads(r.getMessage()) for r in caplog.records if "reverse_failed" in r.getMessage()]
+    """The log lines of a debit left to the gift-cards nightly job (test_gift_cards.py), which alarms if it can't."""
+    return [json.loads(r.getMessage()) for r in caplog.records if "reverse_left_to_nightly" in r.getMessage()]
 
 
 GIVEN_BACK = {"ok": True, "reversedOre": 10000}
@@ -184,14 +184,14 @@ REFUSED = {"ok": False, "status": 409, "code": "changed_retry"}
     ((None, GIVEN_BACK), []),
     (({"ok": True, "reversedOre": 0, "code": "card_void"},), []),
 ])
-def test_only_a_reverse_that_fails_twice_is_logged_for_the_alarm(env, monkeypatch, caplog, answers, codes):
+def test_only_a_reverse_that_fails_twice_is_left_to_the_nightly_job(env, monkeypatch, caplog, answers, codes):
     giftcards_on(env)
     calls = install_hook(monkeypatch, "gift-cards", "checkout.giftcard", _reverses(*answers))
     env["stripe"].fail = stripe_client.StripeError(400, {"message": "bad", "code": "x"})
     response = post_order(env, giftCardCode="ABCD")
     assert response["statusCode"] == 503 and body_of(response) == {"error": "payment_unavailable"}
     assert [c["op"] for c in calls] == ["reserve"] + ["reverse"] * len(answers)
-    assert _markers(caplog) == [{"giftCard": "reverse_failed", "orderId": calls[0]["orderId"], "code": code}
+    assert _markers(caplog) == [{"giftCard": "reverse_left_to_nightly", "orderId": calls[0]["orderId"], "code": code}
                                 for code in codes]
 
 
@@ -255,7 +255,7 @@ def test_failed_order_with_a_debited_card_is_logged_and_given_back_on_the_next_r
     install_hook(monkeypatch, "gift-cards", "checkout.giftcard", _reverses(None, None))
     response = post_order(env, giftCardCode="ABCD", requestId=REQUEST_ID)
     assert response["statusCode"] == 503 and body_of(response) == {"error": "gift_card_unavailable"}
-    assert _markers(caplog) == [{"giftCard": "reverse_failed", "orderId": order_id, "code": "hook_failed"}]
+    assert _markers(caplog) == [{"giftCard": "reverse_left_to_nightly", "orderId": order_id, "code": "hook_failed"}]
     assert stored(env, order_id)["status"] == "failed"
 
     caplog.clear()
@@ -357,7 +357,7 @@ def test_cancel_refunds_the_card_part_and_stripe_only_the_charged_part(env, monk
     oid, calls = _paid_gift_order(env, monkeypatch, 10000)
     result = body_of(set_status(env, oid, "cancelled"))
     assert result["status"] == "cancelled" and result["paymentStatus"] == "refunded"
-    assert [c["op"] for c in calls] == ["reserve", "refund"]
+    assert [c["op"] for c in calls] == ["reserve", "refundPart"]
     (refund,) = env["stripe"].calls
     assert refund["path"] == "/v1/refunds" and refund["key"] == f"refund-{oid}-1"
     assert refund["params"]["amount"] == TOTAL - 10000
@@ -369,7 +369,7 @@ def test_cancel_of_a_fully_covered_order_makes_no_stripe_refund(env, monkeypatch
     oid, calls = _paid_gift_order(env, monkeypatch, TOTAL)
     result = body_of(set_status(env, oid, "cancelled"))
     assert result["status"] == "cancelled" and env["stripe"].calls == []
-    assert [c["op"] for c in calls] == ["reserve", "refund"]
+    assert [c["op"] for c in calls] == ["reserve", "refundPart"]
 
 
 def test_stripe_failure_leaves_the_card_uncredited_and_a_retry_credits_it_once(env, monkeypatch):
@@ -384,7 +384,7 @@ def test_stripe_failure_leaves_the_card_uncredited_and_a_retry_credits_it_once(e
     env["stripe"].fail = None
     assert body_of(set_status(env, oid, "cancelled"))["status"] == "cancelled"
     assert set_status(env, oid, "cancelled")["statusCode"] == 409
-    assert [c["op"] for c in calls] == ["reserve", "refund"]
+    assert [c["op"] for c in calls] == ["reserve", "refundPart"]
     # a refused key is never reused (Stripe would answer the same error): failed n=1, then n=2
     assert [c["key"] for c in env["stripe"].calls if c["path"] == "/v1/refunds"] == [
         f"refund-{oid}-1", f"refund-{oid}-2"]
@@ -399,7 +399,7 @@ def test_card_failure_after_the_stripe_refund_retries_without_a_second_stripe_re
     refunds = install_hook(monkeypatch, "gift-cards", "checkout.giftcard", reserve(10000))
     env["stripe"].calls.clear()
     assert body_of(set_status(env, oid, "cancelled"))["status"] == "cancelled"
-    assert env["stripe"].calls == [] and [c["op"] for c in refunds] == ["refund"]
+    assert env["stripe"].calls == [] and [c["op"] for c in refunds] == ["refundPart"]
 
 
 def test_orders_without_a_gift_card_cancel_as_before(env, monkeypatch):

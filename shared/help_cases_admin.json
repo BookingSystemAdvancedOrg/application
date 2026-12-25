@@ -813,5 +813,23 @@
   "expect": {
    "source": "meny-serveringstider"
   }
+ },
+ {
+  "question": "Hur återbetalar jag en beställning som redan är hämtad?",
+  "role": "owner_user",
+  "features": "all",
+  "expect": {
+   "source": "bestallning-aterbetala",
+   "route": "/bestallningar"
+  }
+ },
+ {
+  "question": "Hur begränsar jag antal beställningar per kvart?",
+  "role": "owner_user",
+  "features": "all",
+  "expect": {
+   "source": "bestallning-max-per-kvart",
+   "route": "/installningar"
+  }
  }
 ]

@@ -1589,7 +1589,10 @@ paths:
         effective for the slot's whole interval. When a replacement layout has a scheduled cutover, a slot
         ending at or before the cutover uses the current layout and a slot
         starting at or after the cutover uses the replacement. A slot that
-        crosses the cutover is rejected with `409`. Ambiguous, nonexistent,
+        crosses the cutover is rejected with `409`, except one that runs past
+        midnight on a table both layouts have. A block that runs past midnight
+        (`endTime` at or before the start time) holds the table on both dates;
+        removing it from either date removes all of it. Ambiguous, nonexistent,
         and UTC-offset-transition-crossing local intervals are rejected.
 
         Creating a block reads layout activation state consistently before
@@ -3874,9 +3877,7 @@ paths:
       description: |
         Owner only. Records that the caller accepted `version`, which must be
         the current DPA version (409 `dpa_version_outdated` with
-        `currentVersion` otherwise). While a new version rolls out, the one
-        before it is taken too, as long as the current one isn't accepted;
-        `dpa.upToDate` then stays false. Each acceptance is an append-only row
+        `currentVersion` otherwise). Each acceptance is an append-only row
         (version, time, accepting user); the response is the tenant with an
         updated `dpa`. A new tenant (`dpa.required`) serves no public routes
         until a version is accepted.
@@ -5411,9 +5412,10 @@ paths:
 
         `pickupAt` (optional) is a time later today from the location's
         `pickupTimes` (GET .../ordering). It can be ordered while closed or
-        paused right now; a time that cannot be kept answers 409
-        `pickup_time_unavailable`. Without it the order is for as soon as
-        possible.
+        paused right now; a time that cannot be kept, or that is full
+        (`ordering.maxPerSlot`), answers 409 `pickup_time_unavailable`.
+        Without it the order is for as soon as possible, which is the same
+        409 when the time it would be ready is full.
 
         The order is created `pending_payment` and the answer carries a
         Stripe Checkout URL (the restaurant's own Stripe account). After
@@ -5584,6 +5586,10 @@ paths:
       description: |
         Oldest first. Orders waiting for payment or never paid are left out
         unless `all=true`. Includes whether ordering is open now.
+
+        `late=true` answers `orders` only: the last 14 days' orders that
+        were paid after their day and whose money is not all back with the
+        guest (`lateOpen`). `date` and `all` are then ignored.
       security:
         - bearerAuth: []
       x-required-groups:
@@ -5598,6 +5604,13 @@ paths:
             type: string
             format: date
         - name: all
+          in: query
+          required: false
+          schema:
+            type: string
+            enum:
+              - 'true'
+        - name: late
           in: query
           required: false
           schema:
@@ -5658,14 +5671,15 @@ paths:
       summary: Refund (part of) a paid order without cancelling it
       operationId: refundOrder
       description: |
-        Owner only. The card part of a confirmed, preparing, ready or
-        completed paid order, capped at what is left (`refundable` on the
-        order); a gift card's part comes back only on cancel. Stripe
-        refund with an explicit amount and its own idempotency key per
-        refund; `paymentStatus` becomes `partly_refunded` or `refunded`;
-        the guest gets an e-mail unless `notifyGuest` is false. 409
-        `not_paid`, `not_refundable`, `refund_in_progress`,
-        `changed_retry`, `nothing_to_refund`.
+        Owner only. (Part of) a confirmed, preparing, ready or completed
+        paid order, capped at what is left: the card part first
+        (`refundable` on the order), the rest back to the gift card
+        (`giftCard.refundableOre`; `giftCard.unreturnedOre` when the card is
+        void). One refund per call and part: a repeated or concurrent call
+        never pays twice. `paymentStatus` becomes `partly_refunded` or
+        `refunded`; the guest gets one message unless `notifyGuest` is
+        false. 409 `not_paid`, `not_refundable`, `refund_in_progress`,
+        `changed_retry` (read the order again), `nothing_to_refund`.
       security:
         - bearerAuth: []
       x-required-groups:
@@ -5682,6 +5696,13 @@ paths:
                   type: integer
                   minimum: 1
                   description: öre; default what is left
+                left:
+                  type: integer
+                  minimum: 0
+                  description: |
+                    The order's `refundLeft` as shown to the owner. 409
+                    `changed_retry` when it is no longer that, so a request
+                    sent again after a lost answer never refunds twice.
                 reason:
                   type: string
                   maxLength: 200
@@ -5708,7 +5729,63 @@ paths:
         '502':
           description: Stripe refused the refund (refund_failed); nothing changed.
         '503':
-          description: Stripe unreachable (payment_unavailable); the refund is completed by the webhook or a later retry.
+          description: |
+            Stripe unreachable (`payment_unavailable`): the refund is
+            completed by the webhook or a later retry. The gift card part
+            could not be put back (`gift_card_unavailable`): the card part is
+            refunded, the next call finishes the rest.
+
+  /locations/{locationId}/orders/{orderId}/repaid:
+    parameters:
+      - $ref: '#/components/parameters/LocationId'
+      - $ref: '#/components/parameters/OrderId'
+    post:
+      tags:
+        - Orders
+      summary: The restaurant has paid the guest back by hand
+      operationId: markOrderRepaid
+      description: |
+        For money that could not go back the way it was paid: a refund that
+        came back (`refundFailed`) or a void gift card
+        (`giftCard.unreturnedOre`). `amount` is the order's `repayOre`; 409
+        `changed_retry` when that has changed or is 0. Nothing is paid out:
+        `repayOre` becomes 0 and the guest's page says it is paid back.
+      security:
+        - bearerAuth: []
+      x-required-groups:
+        - staff_user
+        - owner_user
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [amount]
+              properties:
+                amount:
+                  type: integer
+                  minimum: 1
+                  description: öre; the order's repayOre
+      responses:
+        '200':
+          description: The updated order.
+          headers:
+            Cache-Control:
+              $ref: '#/components/headers/CacheControlNoStore'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Order'
+        '400':
+          $ref: '#/components/responses/OrderBadRequest'
+        '404':
+          $ref: '#/components/responses/OrderNotFound'
+        '409':
+          $ref: '#/components/responses/OrderConflict'
+        '503':
+          $ref: '#/components/responses/OrderServiceUnavailable'
 
   /locations/{locationId}/orders/{orderId}/status:
     parameters:
@@ -6608,6 +6685,80 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/TableOrderError'
+  /locations/{locationId}/table-orders/guests/{reservationId}/move:
+    parameters:
+    - $ref: '#/components/parameters/LocationId'
+    - $ref: '#/components/parameters/ReservationId'
+    post:
+      tags:
+      - Bordsbeställningar
+      summary: Other tables for a seated party, open orders along (Bokningar)
+      operationId: moveSeatedGuest
+      description: 'The booking''s hold and the party''s open orders change tables in one transaction; an order whose
+        table is kept stays there. The new tables must be free from now to the party''s end, with no other party
+        and no other open order. Asking for the tables they already have changes nothing, so a retry is safe.
+        Staff areas: bokningar, layout or bestallningar.'
+      security:
+      - bearerAuth: []
+      x-required-groups:
+      - staff_user
+      - owner_user
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              properties:
+                tableIds:
+                  type: array
+                  minItems: 1
+                  items:
+                    type: string
+                    maxLength: 128
+                  description: All the tables the party has afterwards.
+              required:
+              - tableIds
+      responses:
+        '200':
+          description: The booking and print warnings.
+          headers:
+            Cache-Control:
+              $ref: '#/components/headers/CacheControlNoStore'
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [reservation, warnings]
+                properties:
+                  reservation:
+                    $ref: '#/components/schemas/Reservation'
+                  warnings:
+                    type: array
+                    items:
+                      $ref: '#/components/schemas/TableOrderWarning'
+        '400':
+          description: invalid_request.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/TableOrderError'
+        '403':
+          description: No access to Bokningar, or the plan has no ordering.
+        '404':
+          description: 'not_found: unknown location (another tenant''s looks the same).'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/TableOrderError'
+        '409':
+          description: table_taken, table_has_open_order, guest_has_orders (more open orders than new tables),
+            table_not_seated, booking_not_found, booking_changed, table_not_found or no_tables. Nothing is moved.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/TableOrderError'
   /locations/{locationId}/table-orders/{tabId}/close:
     parameters:
     - $ref: '#/components/parameters/LocationId'
@@ -7341,6 +7492,7 @@ paths:
                               alsoIn: {type: array, items: {type: string}}
                               lockedUntil: {type: string}
                   documentsDeleted: {type: integer, description: Versions of unlocked offer files deleted.}
+                  documentsLocked: {type: integer, description: Versions of offer files S3 refused to delete because they are locked; they stay until the lock ends.}
                   offerRecordsAnonymised: {type: integer, description: Offer documents in the catering history stripped of the guest's contact details.}
         '400':
           description: Neither email nor phone, or an invalid one.
@@ -9748,6 +9900,11 @@ components:
         serverTime:
           type: string
           format: date-time
+        eveningClosesAt:
+          type: string
+          format: date-time
+          description: When tonight's opening hours end (UTC), only while they run past midnight. Absent means a stay
+            can be extended to midnight at most.
         tabs:
           type: array
           items:
@@ -10631,9 +10788,7 @@ components:
             `sms` (phone required): Booqy texts the link to the booking's phone at once and answers
             guaranteeLink {by, sends, textedAt, canResend, minutes, expiresAt, page, sms}, never the url; a
             Nordic mobile number only; no card is asked when the booking starts less than 47 minutes ahead
-            (guaranteeSkipped too_soon). The location's phone agent setting phoneGuarantee skip is honoured
-            only where the function is configured with PHONE_AGENT_TABLE_NAME (and read access to that
-            table); without it the card the policy asks for is asked.
+            (guaranteeSkipped too_soon).
             `waived`: book without the card the policy asks for (staff decision, history guarantee_waived).
         requestId:
           type: string
@@ -10687,8 +10842,9 @@ components:
           type: boolean
           description: |
             The guest gets a `changed` notice (false with notifyGuest false or no contact details, and when
-            the guest has no e-mail and no SMS is sent: the restaurant's guest SMS setting is off and no
-            card link SMS says it, or that card link SMS is unconfirmed).
+            the guest has no e-mail and no SMS can be sent: the restaurant's guest SMS setting is off, the
+            number is not a Nordic mobile or is a filler, or the month's SMS allowance is used up; and no
+            confirmed card link SMS says it).
 
     ReservationUpdateRequest:
       type: object
@@ -10743,7 +10899,8 @@ components:
           pattern: '^(?:[01]\d|2[0-3]):[0-5]\d$'
           description: |
             Extend or shorten a reserved/arrived booking (on its own, with
-            no other change). 15-minute steps (or 23:59), at least 15 minutes, never
+            no other change). An end at or before the start time is on the
+            next date (00:00 is stored as 23:59). 15-minute steps (or 23:59), at least 15 minutes, never
             past closing, free on every table. Longer than the rule needs the
             rule to allow it, within its maxExtensionMinutes and not into a
             window without extension; otherwise 409 `not_extendable`,
@@ -10793,6 +10950,13 @@ components:
           format: date-time
           description: >-
             Set when an arrived guest has paid and gone; the booking holds no table any more.
+        refundFailed:
+          type: array
+          description: >-
+            Refunds of the fee that Stripe could not carry out (refund.failed). The restaurant pays the guest
+            another way.
+          items:
+            $ref: '#/components/schemas/RefundFailed'
         reservationId:
           type: string
         locationId:
@@ -11781,6 +11945,14 @@ components:
           minimum: 0
           maximum: 120
           description: Stop taking orders this long before closing.
+        maxPerSlot:
+          type: integer
+          nullable: true
+          minimum: 1
+          maximum: 500
+          description: |
+            Most orders per 15 minute pickup time; absent = no limit. Left out
+            of an update it stays as it is, null removes it.
 
     OrderingState:
       type: object
@@ -11796,6 +11968,10 @@ components:
             - no_payments
             - paused
             - closed
+            - full
+          description: |
+            full (GET .../ordering only): as soon as possible has as many
+            orders as the owner allows; `pickupTimes` has the free times.
         pickup:
           type: boolean
         prepMinutes:
@@ -11812,7 +11988,8 @@ components:
           description: |
             GET .../ordering only: the times later today the guest can
             choose (`pickupAt`), 15 minute steps, also while closed or
-            paused right now. Empty when there are none.
+            paused right now. Full times (`ordering.maxPerSlot`) are left
+            out. Empty when there are none.
           items:
             type: string
             format: date-time
@@ -12181,14 +12358,23 @@ components:
             refundedOre:
               type: integer
               description: >-
-                Put back on the gift card when the order was cancelled (öre);
-                0 when the card was void (refundIssue is then true).
+                Put back on the gift card when the order was refunded or
+                cancelled (öre); 0 when the card was void (refundIssue is
+                then true).
+        refundedOre:
+          type: integer
+          description: >-
+            Paid back the way the guest paid (öre), without giftCard's part
+            and without refunds that came back. Absent when nothing is.
         refundIssue:
           type: boolean
           description: >-
             A refund came back to the restaurant (refund.failed), or the
-            gift card of a cancelled order is void; the
+            gift card of a refunded or cancelled order is void; the
             restaurant pays the guest back another way. No amounts.
+        refundHandled:
+          type: boolean
+          description: With refundIssue, the restaurant says it has paid the guest back.
         paidLate:
           type: boolean
           description: >-
@@ -12248,7 +12434,21 @@ components:
                   type: object
             refundable:
               type: integer
-              description: What an owner refund can still give back (card part, öre).
+              description: >-
+                What an owner refund can still give back to the card (öre);
+                the gift card's part is giftCard.refundableOre.
+            refundLeft:
+              type: integer
+              description: Both parts together (öre); send it back as `left` with a refund.
+            repayOre:
+              type: integer
+              description: >-
+                What the restaurant has to pay the guest by hand (refunds
+                that came back, a void gift card), öre. 0 when it is marked
+                as paid (POST .../repaid). Absent when there never was any.
+            lateOpen:
+              type: boolean
+              description: With paidLate, the guest does not have all the money back yet.
             giftCard:
               type: object
               properties:
@@ -12259,8 +12459,11 @@ components:
                 unreturnedOre:
                   type: integer
                   description: >-
-                    The order was cancelled but its gift card is void: the
+                    Refunded or cancelled but the gift card is void: the
                     restaurant pays this part (öre) back by hand.
+                refundableOre:
+                  type: integer
+                  description: What an owner refund can still put back on the gift card (öre).
             refundFailed:
               type: array
               items:
@@ -13292,6 +13495,7 @@ components:
         endTime:
           type: string
           pattern: '^(?:[01]\d|2[0-3]):[0-5]\d$'
+          description: At or before `startTime` means the next date (23:30 to 01:30). An end at midnight is 23:59.
         durationMinutes:
           type: integer
           description: Booking length for this start (its booking time rule).

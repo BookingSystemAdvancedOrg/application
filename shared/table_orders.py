@@ -117,6 +117,7 @@ MESSAGES = {
     "booking_not_found": "Bokningen finns inte längre. Välj bord igen.",
     "table_not_seated": "Ingen gäst har kommit till bordet. Markera Anlänt i Bokningar eller lägg in en drop-in.",
     "guest_has_open_order": "Gästen har en öppen beställning. Stäng den först.",
+    "guest_has_orders": "Gästen har flera öppna beställningar. Flytta dem i Beställningar.",
     "table_taken": "Bordet har bokats av någon annan, så gästen kan inte flyttas tillbaka. Välj ett annat bord.",
     "booking_changed": "Någon annan ändrade bokningen. Försök igen.",
     "guest_moved": "Gästen sitter vid ett annat bord nu. Välj bord igen.",
@@ -127,7 +128,8 @@ MESSAGES = {
 STATUS_OF = {"invalid_request": 400, "option_required": 400, "option_invalid": 400, "not_found": 404,
              "table_has_open_order": 409, "table_not_found": 409, "no_tables": 409, "menu_item_unavailable": 409,
              "changed_retry": 409, "held_items": 409, "tab_closed": 409, "reopen_expired": 409,
-             "booking_not_found": 409, "table_not_seated": 409, "guest_moved": 409, "guest_has_open_order": 409, "table_taken": 409, "booking_changed": 409, "tab_parked": 409, "tab_full": 413, "internal": 500}
+             "booking_not_found": 409, "table_not_seated": 409, "guest_moved": 409, "guest_has_open_order": 409, "guest_has_orders": 409,
+             "table_taken": 409, "booking_changed": 409, "tab_parked": 409, "tab_full": 413, "internal": 500}
 
 
 class TabError(Exception):

@@ -130,8 +130,14 @@ export books the balance coming back (`refund_failure`) to the OBS account
 with the same advice. A Dashboard refund has no order metadata: the
 webhook reads the PaymentIntent's.
 
-**A void gift card:** cancelling an order paid with a gift card that was
-voided meanwhile puts nothing back on the card (`giftCard.refundedOre` 0).
+**Paid by hand:** staff mark it with "Klart" (POST
+`.../orders/{orderId}/repaid`, the amount shown: `repayOre`). It is stored as
+`refundHandled` {amount, at, by} with a `repaid_by_hand` history entry; the
+guest's page gets `refundHandled: true`. If more comes back later, `repayOre`
+is that difference.
+
+**A void gift card:** refunding or cancelling an order paid with a gift card
+that was voided meanwhile puts nothing back on the card (`giftCard.refundedOre` 0).
 `giftCard.unreturnedOre` is what the restaurant pays the guest by hand: the
 `order_gift_card_unreturned` notice e-mails the restaurant once, the guest's
 messages say the restaurant pays it back, and the status page gets
@@ -192,11 +198,12 @@ can show the same payment again. Never a second session or order.
    orders. Two clicks: "Påbörja - skicka sms" (`preparing`, the
    confirmation SMS) and "Klar - skicka sms" (`ready`, pickup) / "Klar att
    servera" (past table orders), then `completed`; or `cancelled` (refunds what is left
-   of the order with Stripe). The owner can also refund part or all of the
-   card payment without cancelling ("Återbetala", POST
-   `.../orders/{orderId}/refund`, also on completed orders): paymentStatus
-   `partly_refunded` / `refunded`, one Stripe key per refund, rules in
-   `shared/refunds.py`.
+   of the order). The owner can also refund part or all of it without
+   cancelling ("Återbetala", POST `.../orders/{orderId}/refund`, also on
+   completed orders): the card part first, the rest back to the gift card.
+   paymentStatus `partly_refunded` / `refunded` (both parts back), one key per
+   refund and part, rules in `shared/refunds.py`. The guest gets one message
+   that names both parts; admin and the status page say the same.
 
 6. **Kitchen printer** (optional, Star CloudPRNT, e.g. mC-Print3 on
    Ethernet): the order table's stream runs `print-jobs`, which puts one
@@ -241,7 +248,10 @@ goes back before the new order reserves anything. Already paid: 409
 **Paid too late:** a payment reported after the order's day is recorded
 (`paidLate`, status `confirmed`, so the owner can refund it) but sends no
 receipt and no kitchen ticket, has no `readyEstimate`, and logs
-`PAID_ORDER_LATE`. Guest and staff views return `paidLate: true`. A paid session
+`PAID_ORDER_LATE`. Guest and staff views return `paidLate: true`. `GET
+.../orders?late=true` lists those of the last 14 days whose money is not all
+back with the guest (`lateOpen`); admin shows them on Beställningar and as a
+row on Översikt. A paid session
 whose order is gone logs `PAID_ORDER_MISSING`. Both are for an alarm; nothing
 is refunded by itself.
 
@@ -271,6 +281,23 @@ as possible, as before.
 - **Statistics:** counted at the pickup hour; the kitchen's time runs from
   kitchenAt (or an earlier start).
 
+## Orders per pickup time
+
+The owner's `ordering.maxPerSlot` (absent = no limit): the most orders in the
+same 15 minutes.
+
+- **Slot:** `slotAt` on the order: `pickupAt`, or now plus prepMinutes, down to
+  the quarter. `SLOTS#<date>` has one number per slot.
+- **Counted** in the transaction that writes the order, with the limit as its
+  condition: of two guests after the last place one gets it, the other 409
+  `pickup_time_unavailable`. Counted without a limit too, so one that is
+  turned on mid-service is right at once.
+- **Given back** in the transaction that makes the order `failed` (declined,
+  expired or replaced checkout) or `cancelled`: once, whoever comes first.
+- **Offered:** `GET .../ordering` leaves full times out of `pickupTimes`. As
+  soon as possible is full: `open: false`, `reason: full`, and the site offers
+  the first free time, as during a pause.
+
 ## Record
 
 `PK LOCATION#<locationId>`:
@@ -280,6 +307,7 @@ as possible, as before.
 | `ORDER#<date>#<orderId>` | the order |
 | `OID#<orderId>` | pointer to the date (status page, webhook) |
 | `COUNTER#<date>` | `lastNumber` - the day's order numbers |
+| `SLOTS#<date>` | orders per pickup time, an attribute per slot (UTC); TTL 7 days after it |
 | `REQ#<orderId>` | the lease of a POST with `requestId` (TTL 1 day, no guest data) |
 
 Order attributes: `orderId, tenantId, locationId, date, timezone, mode,
@@ -287,7 +315,7 @@ tableId, tableLabel, lines[{menuItemId, name, unitPrice, quantity, total,
 vatRate, category, categoryName}], totalAmount, vat[{rate, gross, net, vat}], currency,
 customerName, customerPhone, customerEmail, notes, language, prepMinutes,
 status, paymentStatus, number, stripeAccountId, checkoutSessionId,
-paymentIntentId, refund, pickupAt, readyEstimate, confirmedAt, readyAt, completedAt,
+paymentIntentId, refund, refundHandled, giftCard, pickupAt, slotAt, readyEstimate, confirmedAt, readyAt, completedAt,
 cancelledAt, notice, history, version, ttl (pending only)`. Amounts are öre.
 
 ## VAT

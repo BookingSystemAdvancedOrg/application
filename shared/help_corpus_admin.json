@@ -937,7 +937,7 @@
     "avgift",
     "debitera"
    ],
-   "answer": "Kommer gästen inte markerar du bokningen som Uteblev. Har gästen lämnat kortgaranti kan du ta ut no-show-avgiften samtidigt.",
+   "answer": "Kommer gästen inte markerar du bokningen som Uteblev. Har gästen lämnat kortgaranti kan du ta ut no-show-avgiften samtidigt. Väntar en avgift på Stripe försöker Booqy igen av sig självt; det går också att trycka Dra avgiften nu på bokningen.",
    "steps": [
     "Öppna Bokningar och tryck på bokningen.",
     "Tryck Uteblev.",
@@ -966,7 +966,7 @@
     "pengarna tillbaka",
     "återbetalning bokning"
    ],
-   "answer": "En avgift som har dragits från en gäst kan ägaren betala tillbaka från bokningen.",
+   "answer": "En avgift som har dragits från en gäst kan ägaren betala tillbaka från bokningen. Kommer pengarna inte fram till gästen får ni ett mejl och en varning på bokningen: betala då tillbaka på annat sätt, till exempel med Swish.",
    "steps": [
     "Öppna Bokningar och tryck på bokningen.",
     "Tryck Återbetala och bekräfta."
@@ -1227,8 +1227,8 @@
    "keywords": [
     "avbryta beställning",
     "avbryt",
-    "återbetala beställning",
-    "skriv ut igen"
+    "skriv ut igen",
+    "avbryta och återbetala"
    ],
    "answer": "En beställning som inte kan lagas avbryter du på tavlan. Gästen får pengarna tillbaka.",
    "steps": [
@@ -1236,6 +1236,71 @@
     "Tryck Avbryt.",
     "Bekräfta med Bekräfta: avbryt och återbetala, eller tryck Behåll.",
     "Behöver du en ny kvittolapp i köket trycker du Skriv ut igen."
+   ],
+   "actions": [
+    {
+     "id": "bestallningar-open",
+     "label": "Öppna Beställningar",
+     "to": "/bestallningar",
+     "query": {
+      "vy": "ordrar"
+     }
+    }
+   ],
+   "kind": "guide"
+  },
+  {
+   "id": "bestallning-aterbetala",
+   "route": "/bestallningar",
+   "title": "Återbetala en hämtad beställning",
+   "audience": "owner",
+   "feature": "ordering",
+   "keywords": [
+    "återbetala beställning",
+    "återbetala hämtad",
+    "återbetalning",
+    "pengar tillbaka",
+    "reklamation",
+    "återbetala presentkort beställning"
+   ],
+   "answer": "Ägaren kan återbetala hela eller en del av en beställning som redan är hämtad. Pengarna går först till gästens kort eller Swish, resten till presentkortet om gästen betalade med ett.",
+   "steps": [
+    "Öppna Beställningar, fliken Beställningar, och sedan Avslutade idag.",
+    "Tryck Återbetala på beställningen.",
+    "Skriv beloppet, eller behåll hela. Du ser vart pengarna går innan du bekräftar.",
+    "Gästen får ett mejl om återbetalningen."
+   ],
+   "actions": [
+    {
+     "id": "bestallningar-open",
+     "label": "Öppna Beställningar",
+     "to": "/bestallningar",
+     "query": {
+      "vy": "ordrar"
+     }
+    }
+   ],
+   "kind": "guide"
+  },
+  {
+   "id": "bestallning-for-sent",
+   "route": "/bestallningar",
+   "title": "Beställning betald för sent",
+   "audience": "all",
+   "feature": "ordering",
+   "keywords": [
+    "betald för sent",
+    "betalda för sent",
+    "sen betalning",
+    "återbetalningen kom inte fram",
+    "klart"
+   ],
+   "answer": "En betalning som kommer in efter beställningens dag ligger under Betalda för sent. Maten lagas inte, så gästen ska få pengarna tillbaka.",
+   "steps": [
+    "Öppna Beställningar, fliken Beställningar.",
+    "Tryck Avbryt under Betalda för sent. Gästen får pengarna tillbaka.",
+    "Kom återbetalningen inte fram betalar ni gästen på annat sätt.",
+    "Tryck Klart när gästen har fått pengarna."
    ],
    "actions": [
     {
@@ -1541,6 +1606,36 @@
     "Öppna Inställningar, välj Beställning och sedan Beställning online.",
     "Slå på Ta emot beställningar (avhämtning).",
     "Ställ in tillagningstid som gästen ser och sista beställning före stängning.",
+    "Tryck Spara beställning."
+   ],
+   "actions": [
+    {
+     "id": "inst-bestallning-open",
+     "label": "Öppna Beställning online",
+     "to": "/installningar",
+     "hash": "bestallning"
+    }
+   ],
+   "kind": "guide"
+  },
+  {
+   "id": "bestallning-max-per-kvart",
+   "route": "/installningar",
+   "title": "Max beställningar per kvart",
+   "audience": "owner",
+   "feature": "ordering",
+   "keywords": [
+    "max beställningar",
+    "begränsa beställningar",
+    "för många beställningar",
+    "per kvart",
+    "fulla tider",
+    "hämtningstid full"
+   ],
+   "answer": "Du kan begränsa hur många beställningar som ska hämtas samma kvart. Fulla tider visas inte för gästen.",
+   "steps": [
+    "Öppna Inställningar, välj Beställning och sedan Beställning online.",
+    "Skriv antalet i Max beställningar per kvart. Tomt fält betyder ingen gräns.",
     "Tryck Spara beställning."
    ],
    "actions": [
@@ -6294,9 +6389,23 @@
    "hash": "bestallning",
    "title": "Sista beställning (min före stängning)",
    "where": "Inställningar, Beställning, Beställning online",
-   "text": "",
+   "text": "Hur många beställningar som får vara klara samma kvart. Fulla tider visas inte för gästen. Tomt: ingen gräns.",
    "highlight": [
     "text:Sista beställning (min före stängning)"
+   ],
+   "audience": "owner",
+   "feature": "ordering"
+  },
+  {
+   "id": "features-installningar-OrderingCard:max-bestallningar-per-kvart:field",
+   "kind": "element",
+   "route": "/installningar",
+   "hash": "bestallning",
+   "title": "Max beställningar per kvart",
+   "where": "Inställningar, Beställning, Beställning online",
+   "text": "Hur många beställningar som får vara klara samma kvart. Fulla tider visas inte för gästen. Tomt: ingen gräns.",
+   "highlight": [
+    "text:Max beställningar per kvart"
    ],
    "audience": "owner",
    "feature": "ordering"

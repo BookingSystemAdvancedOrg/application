@@ -427,31 +427,10 @@ def test_owner_accepts_the_current_dpa_and_it_is_recorded(app):
 
 
 def test_accepting_an_old_dpa_version_is_409(app):
-    module, _ = app
-    response = module.handler(make_event("POST", "/tenant/dpa/accept", body={"version": "1999-v0"}), None)
-    assert response["statusCode"] == 409 and body_of(response)["currentVersion"] == module.dpa.CURRENT_VERSION
-
-
-def test_the_previous_dpa_is_accepted_until_the_current_one_is(app):
-    """Admin ships its text after the backend: a new restaurant can go live meanwhile."""
     module, tenants = app
-    dpa, key = module.dpa, {"PK": f"TENANT#{TENANT_A}", "SK": "PROFILE"}
-    tenants.update_item(Key=key, UpdateExpression="SET dpaRequired = :t", ExpressionAttributeValues={":t": True})
-
-    def accept(version):
-        return module.handler(make_event("POST", "/tenant/dpa/accept", body={"version": version}), None)
-
-    response = accept(dpa.PREVIOUS_VERSION)
-    assert response["statusCode"] == 200, response
-    status = body_of(response)["dpa"]
-    assert status["acceptedVersion"] == dpa.PREVIOUS_VERSION and status["upToDate"] is False
-    assert dpa.blocks_public(tenants.get_item(Key=key)["Item"]) is False
-    (record,) = tenants.query(KeyConditionExpression=Key("PK").eq(f"DPA#{TENANT_A}"))["Items"]
-    assert record["version"] == dpa.PREVIOUS_VERSION and record["SK"].startswith(f"{dpa.PREVIOUS_VERSION}#")
-
-    assert body_of(accept(dpa.CURRENT_VERSION))["dpa"]["upToDate"] is True
-    assert accept(dpa.PREVIOUS_VERSION)["statusCode"] == 409  # an old tab takes nothing back
-    assert tenants.get_item(Key=key)["Item"]["dpa"]["version"] == dpa.CURRENT_VERSION
+    response = module.handler(make_event("POST", "/tenant/dpa/accept", body={"version": "2026-10-v1"}), None)
+    assert response["statusCode"] == 409 and body_of(response)["currentVersion"] == module.dpa.CURRENT_VERSION
+    assert not tenants.query(KeyConditionExpression=Key("PK").eq(f"DPA#{TENANT_A}"))["Items"]
 
 
 def test_staff_cannot_accept_the_dpa(app):

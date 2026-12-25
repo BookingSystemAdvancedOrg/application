@@ -21,7 +21,8 @@ TRIGGER:
     Lambda invoke (no requestContext): {"hook": ...} stripe.event,
     checkout.giftcard, accounting.events, privacy.export,
     privacy.erase, tenant.purge; EventBridge Scheduler {"job": "nightly"}
-    (expiry at 02:30 Europe/Stockholm and the 24-month contact clean-up).
+    (02:30 Europe/Stockholm: expiry, the 24-month contact clean-up, and debits
+    whose order never came through go back on the card).
 
 PURPOSE:
     Presentkort (ADR-E): sold on the restaurant site, issued only from
@@ -37,7 +38,7 @@ ENV_VARS:
     LOCATION_ID_INDEX_NAME, USER_TABLE_NAME, GIFT_CARD_PEPPER_SECRET_ARN,
     STRIPE_SECRET_ARN, STRIPE_API_VERSION, BOT_CHECK_ENFORCED,
     SITE_WAF_SECRET, REQUEST_GUARD_TABLE_NAME, NOTIFICATION_FUNCTION_NAME,
-    EVENT_BUS_NAME, CLOUDFRONT_EDGE_SECRET
+    EVENT_BUS_NAME, CLOUDFRONT_EDGE_SECRET, ORDER_TABLE_NAME (read only)
 """
 
 import json
@@ -62,6 +63,10 @@ CHECKOUT_IP_LIMIT = (10, 600)
 BALANCE_IP_LIMIT = (20, 600)
 CODE_SEND_GRACE_SECONDS = 120
 VOID_ATTEMPTS = 3
+SWEEP_DAYS = 14  # how long the nightly job follows an order's debit (an unpaid order is deleted after 4 days)
+SWEEP_AFTER = timedelta(hours=2)  # younger: the checkout may still be writing the order
+DEBIT_ALARM_AFTER = timedelta(days=2)  # a credit that failed two nights running: a person looks
+PENDING_ALARM_AFTER = timedelta(days=7)
 REFUND_RECORD_SECONDS = 600  # by then a refund Stripe took is on its TX, or the answer was lost
 _clients = {}
 
@@ -811,8 +816,7 @@ def checkout_hook(event):
         if not card:
             return {"ok": False, "status": 404, "code": "gift_card_not_found"}
         done = gc.get_tx(tenant_id, card["cardId"], f"order-{order_id}")
-        if done and any(gc.get_tx(tenant_id, card["cardId"], f"{credit}-order-{order_id}")
-                        for credit in ("reverse", "refund")):
+        if done and _order_credits(tenant_id, card["cardId"], order_id):
             # The debit was given back: this order id can never be paid with it again.
             return {"ok": False, "status": 409, "code": "changed_retry"}
         if done:  # a retry of the same order: the stored debit
@@ -832,12 +836,21 @@ def checkout_hook(event):
                                            "balanceAfterOre": int(tx["balanceAfterOre"]), "channel": "online",
                                            "txId": tx["txId"]})
         return {"ok": True, "debitedOre": -int(tx["amountOre"]), "cardId": card["cardId"], "cardLast4": card["last4"]}
+    if op == "refundPart":
+        amount, n = event.get("amountOre"), event.get("n")
+        if any(isinstance(v, bool) or not isinstance(v, int) or v < 1 for v in (amount, n)):
+            return {"ok": False, "status": 400, "code": "amount_required"}
+        return _refund_part(event, tenant_id, order_id, amount, f"refund-order-{order_id}-{n}")
     if op in ("reverse", "refund"):
         # One credit per order whichever path asks (a failed order or a staff cancel after payment).
         other = "refund" if op == "reverse" else "reverse"
         card_id = gc.tx_card(tenant_id, f"order-{order_id}")
         if card_id and gc.get_tx(tenant_id, card_id, f"{other}-order-{order_id}"):
             return {"ok": True, "reversedOre": 0}
+        if op == "refund" and card_id and not gc.get_tx(tenant_id, card_id, f"refund-order-{order_id}") \
+                and _order_credits(tenant_id, card_id, order_id):
+            # Parts of it are back already: only the rest.
+            return _refund_part(event, tenant_id, order_id, None, f"refund-order-{order_id}")
         try:
             card, after = _reverse(tenant_id, f"order-{order_id}", f"{op}-order-{order_id}",
                                    event.get("locationId"), by="system")
@@ -854,6 +867,48 @@ def checkout_hook(event):
         tx = gc.get_tx(tenant_id, card["cardId"], f"{op}-order-{order_id}")
         return {"ok": True, "reversedOre": int(tx["amountOre"]) if tx else 0}
     return {"ok": False, "status": 400, "code": "unknown_op"}
+
+
+def _order_credits(tenant_id, card_id, order_id):
+    """öre already put back for an order, in one or more credits."""
+    return sum(int(tx["amountOre"]) for tx in gc.transactions(tenant_id, card_id)
+               if tx.get("kind") == "reverse" and (tx.get("ref") or {}).get("orderId") == order_id)
+
+
+def _refund_part(event, tenant_id, order_id, amount, tx_id):
+    """(Part of) an order's gift card payment back: once per tx_id, all
+    credits together at most what the order took (amount None = the rest).
+    reversedOre is what this tx_id credited, creditedOre all of the order."""
+    card_id = gc.tx_card(tenant_id, f"order-{order_id}")
+    debit = gc.get_tx(tenant_id, card_id, f"order-{order_id}") if card_id else None
+    if not debit:
+        return {"ok": True, "reversedOre": 0, "creditedOre": 0}
+    for _ in range(4):
+        version = int(gc.get_card(tenant_id, card_id)["version"])
+        done = gc.get_tx(tenant_id, card_id, tx_id)
+        credited = _order_credits(tenant_id, card_id, order_id)
+        left = -int(debit["amountOre"]) - credited
+        credit = left if amount is None else min(amount, left)
+        if done or credit <= 0:
+            return {"ok": True, "reversedOre": int(done["amountOre"]) if done else 0, "creditedOre": credited}
+        try:
+            # Only from the version the credits were summed at: two at once cannot pass the cap.
+            gc.change_balance(tenant_id, card_id, tx_id, credit, "reverse", debit["channel"],
+                              event.get("locationId") or debit["locationId"], ref=dict(debit.get("ref") or {}),
+                              by="system", allow_expired=True, expect_version=version)
+        except gc.GiftCardError as exc:
+            if exc.code == "card_void":
+                logger.warning(json.dumps({"giftCard": "reverse_on_void_card", "tenantId": tenant_id,
+                                           "orderId": order_id, "op": "refundPart"}))
+                return {"ok": True, "reversedOre": 0, "creditedOre": credited, "code": "card_void"}
+            if exc.code != "changed_retry":
+                raise
+            continue
+        _publish("GiftCard.RedemptionReversed", {"tenantId": tenant_id, "cardId": card_id,
+                                                 "locationId": debit["locationId"], "amountOre": credit,
+                                                 "txId": debit["txId"]})
+        return {"ok": True, "reversedOre": credit, "creditedOre": credited + credit}
+    return {"ok": False, "status": 409, "code": "changed_retry"}
 
 
 T_SOLD = "Sålda presentkort"
@@ -888,7 +943,9 @@ def accounting_hook(event):
             elif kind in ("refund", "void"):
                 refunded += -amount
             elif channel == "online" and kind in ("redeem", "reverse"):
-                if str(tx["txId"]).startswith("refund-order-"):
+                # Refunds in parts (refund-order-<id>-<n>): the order export takes back the sale and its
+                # VAT through Stripe, so like a redemption only Stripe and 2421 move here.
+                if tx["txId"] == f"refund-order-{(tx.get('ref') or {}).get('orderId')}":
                     order_refund += amount
                 else:
                     online -= amount  # negative when an earlier day's redemption is reversed
@@ -1054,8 +1111,74 @@ def run_nightly():
             advancing = False  # this day is retried next night, so lastDay stays before it
         elif advancing:
             gc.table().put_item(Item={**state_key, "lastDay": day, "at": gc.iso(gc.now())})
+    counts.update(sweep_debits())
     logger.info(json.dumps({"job": "nightly", **counts}))
     return counts
+
+
+def sweep_debits():
+    """Orders' debits of the last SWEEP_DAYS nobody has followed up: the
+    credit of an order that never came through is repeated here, whatever
+    stopped it at the checkout. A credit's id is per order, so the money goes
+    back once. GIFT_CARD_DEBIT_STUCK is alarmed: only what a person must fix."""
+    counts = {"debitsReturned": 0, "debitsStuck": 0}
+    if not os.environ.get("ORDER_TABLE_NAME"):
+        return counts
+    today = gc.local_day(gc.now())
+    first = (gc.parse_iso(f"{today}T00:00:00Z") - timedelta(days=SWEEP_DAYS)).date().isoformat()
+    for day in gc.days_between(first, today):
+        kwargs = {"IndexName": gc.GSI2, "KeyConditionExpression": Key("GSI2PK").eq(f"REDEEM#{day}")}
+        while True:
+            page = gc.table().query(**kwargs)
+            for row in page.get("Items") or []:
+                tenant_id, _, tx_id = str(row.get("GSI2SK") or "").partition("#")
+                try:
+                    _sweep_debit(tenant_id, tx_id, counts)
+                except (ClientError, BotoCoreError, gc.GiftCardError) as exc:
+                    logger.warning(json.dumps({"nightly": "debit_failed", "day": day, "type": type(exc).__name__}))
+                    if gc.parse_iso(f"{day}T00:00:00Z") + DEBIT_ALARM_AFTER < gc.now():
+                        _debit_stuck(tenant_id, tx_id, "credit_failed", counts)
+            if "LastEvaluatedKey" not in page:
+                break
+            kwargs["ExclusiveStartKey"] = page["LastEvaluatedKey"]
+    return counts
+
+
+def _debit_stuck(tenant_id, tx_id, reason, counts):
+    counts["debitsStuck"] += 1
+    logger.error(json.dumps({"alert": "GIFT_CARD_DEBIT_STUCK", "tenantId": tenant_id, "txId": tx_id,
+                             "reason": reason}))
+
+
+def _sweep_debit(tenant_id, tx_id, counts):
+    card_id = gc.tx_card(tenant_id, tx_id)
+    tx = gc.get_tx(tenant_id, card_id, tx_id) if card_id else None
+    if tx:
+        order_id, age = tx["ref"]["orderId"], gc.now() - gc.parse_iso(tx["at"])
+        if age < SWEEP_AFTER:
+            return
+        if not any(gc.get_tx(tenant_id, card_id, f"{credit}-order-{order_id}") for credit in ("reverse", "refund")):
+            try:
+                status = orders.load(tx["locationId"], order_id)["status"]
+            except orders.NotFound:
+                status = None  # never written, or unpaid and deleted since
+            if status == orders.PENDING_PAYMENT:
+                if age > PENDING_ALARM_AFTER:
+                    _debit_stuck(tenant_id, tx_id, "order_pending", counts)
+                return  # Stripe's answer settles it, or the order is deleted
+            if status in (None, orders.FAILED):
+                try:
+                    _reverse(tenant_id, tx_id, f"reverse-order-{order_id}", tx["locationId"], by="system")
+                    counts["debitsReturned"] += 1
+                except gc.GiftCardError as exc:
+                    if exc.code != "card_void":
+                        raise
+                    # Voided whole (refund or dispute of the purchase): the buyer has the money. The unused part
+                    # refunded: what this order took is on no card, and somebody must pay it back.
+                    if any(t["kind"] == "refund" for t in gc.transactions(tenant_id, card_id)):
+                        _debit_stuck(tenant_id, tx_id, "card_void", counts)
+    gc.table().update_item(Key=gc.txref_key(tenant_id, tx_id), UpdateExpression="REMOVE GSI2PK, GSI2SK",
+                           ConditionExpression="attribute_exists(PK)")
 
 
 def _expire(tenant_id, card_id):

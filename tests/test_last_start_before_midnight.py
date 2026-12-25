@@ -16,9 +16,8 @@ def open_hours(env, opens="17:00", closes="00:00", **rules):
                                    "extension": {"allowed": True, "maxMinutes": Decimal(60)}, "windows": [], **rules})
 
 
-@pytest.mark.parametrize("opens, closes", [("17:00", "00:00"), ("18:00", "02:00")])
-def test_the_last_start_is_two_hours_before_midnight(env, opens, closes):
-    open_hours(env, opens, closes)
+def test_the_last_start_is_two_hours_before_midnight(env):
+    open_hours(env, "17:00", "00:00")  # open past midnight: tests/test_midnight.py
     assert free_tables_at(env, "22:00") and not free_tables_at(env, "22:30")
 
 

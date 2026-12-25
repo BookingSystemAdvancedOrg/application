@@ -60,7 +60,6 @@ from shared.availability import (  # noqa: F401 - re-exported for tests
     _candidate_slots,
     _layout_slots,
     _public_availability,
-    _query_occupancies,
     _read_location,
     _schedule_name,
     _validate_activation_state,
@@ -216,10 +215,7 @@ def _request_details(event):
 def _availability_from_occupancy(context):
     occupancies = []
     if context["slots"] and context["tables"]:
-        occupancies = _query_occupancies(
-            context["locationId"],
-            context["date"],
-        )
+        occupancies = engine.context_occupancies(context)
     return _availability_response(
         HTTPStatus.OK.value,
         _public_availability(context, occupancies, party_size=context.get("partySize")),

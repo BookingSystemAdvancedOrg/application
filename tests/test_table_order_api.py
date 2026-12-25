@@ -403,13 +403,26 @@ def test_last_nights_guest_is_gone_after_the_grace(env):
     assert open_tab(env, reservationId="c" * 32)[1]["error"] == "booking_not_found"
 
 
-@pytest.mark.parametrize("status", ["reserved", "pending", "completed", "no_show"])
-def test_only_arrived_bookings_carry_over_midnight(env, status):
-    last_night(env, status=status, start=datetime(2026, 11, 19, 22, 0, tzinfo=timezone.utc))
+@pytest.mark.parametrize("status, hour", [
+    ("reserved", 21), ("pending", 21),  # 22:00-00:00: over
+    ("completed", 22), ("no_show", 22)])
+def test_only_arrived_bookings_carry_over_midnight(env, status, hour):
+    last_night(env, status=status, start=datetime(2026, 11, 19, hour, 0, tzinfo=timezone.utc))
     env.clock["now"] = AFTER_MIDNIGHT
     assert guest_at(env, "t1") is None
     not_seated(open_tab(env))
     assert open_tab(env, reservationId="c" * 32)[1]["error"] == "booking_not_found"
+
+
+@pytest.mark.parametrize("status", ["reserved", "pending"])
+def test_a_booking_running_past_midnight_waits_at_its_table(env, status):
+    """23:00-01:00, 00:30 now: the table is theirs, and needs Anlänt before an order."""
+    last_night(env, status=status, start=datetime(2026, 11, 19, 22, 0, tzinfo=timezone.utc))
+    env.clock["now"] = AFTER_MIDNIGHT
+    guest = guest_at(env, "t1")
+    assert guest["reservationId"] == "c" * 32 and guest["status"] == status
+    not_seated(open_tab(env))
+    not_seated(open_tab(env, reservationId="c" * 32))
 
 
 # --- ordering without reservations ------------------------------------------------------

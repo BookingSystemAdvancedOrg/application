@@ -118,9 +118,7 @@ location and forwards the restaurant's number.
   may book without a number; no mobile or 47-minute rule). What changes for agent bookings: they store
   `guaranteeLink` {url, page, by: `caller`, sends: 1}, so staff see the link in the booking and may send it
   again (`POST .../reservations/{r}/guarantee-link`, at most 2 staff resends; the agent's own resend comes on top), and once the card is in the
-  confirmation always goes by SMS too, also at tenants with `notifications.sms` off. `phoneGuarantee`
-  `skip` would apply to staff phone bookings as well, but only once create-pending-reservation has
-  `PHONE_AGENT_TABLE_NAME` and read access to this table (not configured: an IAM change, owner decision).
+  confirmation always goes by SMS too, also at tenants with `notifications.sms` off.
 - **Counter-offers** (decision 13): requested time; a nearby table (`adjacent_pair` within 1.0 m on the
   same floor, `larger`, `phone_only`, each switchable per location); the three closest same-day times;
   the next day once; then a callback. `counterOffer` on the call row and `PhoneCall.Ended`: the accepted

@@ -336,7 +336,7 @@ def date_spans(business_hours, special_by_date, day, online=False):
 def date_intervals(business_hours, special_by_date, day):
     """The HH:MM intervals bookable within ``day``: after midnight from
     00:00 until the previous evening's closing, and this evening's hours
-    cut at 23:59 (a booking ends on the date it starts)."""
+    cut at 23:59. For reading only: bookings use ``date_spans``."""
     out = []
     for opens, closes in date_spans(business_hours, special_by_date, day):
         opens, closes = max(opens, 0), min(closes, _LAST_MINUTE)
@@ -718,10 +718,12 @@ def shortest_duration_minutes(rules, fallback_minutes):
 
 def blocking_window(rules, local_date, from_minute, to_minute):
     """A window without extension that the added time [from, to) of an
-    extension would run into, or None."""
-    for window in day_windows(rules, local_date):
-        if (not window["extension"]["allowed"]
-                and from_minute < minute_of_day(window["endTime"])
-                and minute_of_day(window["startTime"]) < to_minute):
-            return window
+    extension would run into, or None. Minutes from ``local_date``'s
+    midnight; above 1440 the next date's windows count."""
+    for days in (0, 1):
+        for window in day_windows(rules, local_date + timedelta(days=days)):
+            if (not window["extension"]["allowed"]
+                    and from_minute < minute_of_day(window["endTime"]) + days * 1440
+                    and minute_of_day(window["startTime"]) + days * 1440 < to_minute):
+                return window
     return None

@@ -7,7 +7,8 @@ Table `<prefix>gift-cards` (GIFT_CARDS_TABLE_NAME), partition `TENANT#<t>`:
     CARD#<cardId>                  balanceOre, status, expiresAt, contact fields (GSI2 = expiry or cleanup day)
     CODE#<codeHmac>                cardId (uniqueness and lookup)
     CARD#<cardId>#TX#<txId>        append-only balance changes (GSI1 = location + day, for Bokföring)
-    TXREF#<txId>                   cardId (find a TX by its id)
+    TXREF#<txId>                   cardId (find a TX by its id); a debit for an order is in GSI2 (REDEEM#<day>)
+                                   until the nightly job has seen what became of the order
     JOB / NIGHTLY                  (PK "JOB") lastDay: resume point of the nightly job
 
 The code is 16 Crockford base32 characters (80 bits), stored only as
@@ -155,6 +156,10 @@ def tx_key(tenant_id, card_id, tx_id) -> dict:
 
 def txref_key(tenant_id, tx_id) -> dict:
     return {"PK": pk(tenant_id), "SK": f"TXREF#{tx_id}"}
+
+
+def redeem_gsi(tenant_id, tx_id, at) -> dict:
+    return {"GSI2PK": f"REDEEM#{local_day(at)}", "GSI2SK": f"{tenant_id}#{tx_id}"}
 
 
 def card_id_for(purchase_id) -> str:
@@ -464,6 +469,8 @@ def change_balance(tenant_id, card_id, tx_id, delta, kind, channel, location_id,
         tx = tx_item(tenant_id, card, tx_id, kind, delta, balance, channel, location_id, at, ref=ref, by=by,
                      reason=reason)
         txref = {**txref_key(tenant_id, tx_id), "tenantId": tenant_id, "cardId": card_id}
+        if kind == "redeem" and (ref or {}).get("orderId"):
+            txref.update(redeem_gsi(tenant_id, tx_id, at))
         try:
             dynamo.client().transact_write_items(TransactItems=[
                 {"Update": update},

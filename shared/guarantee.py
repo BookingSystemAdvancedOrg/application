@@ -935,6 +935,39 @@ def refund(item, amount, now, actor, *, reason=None, notify=True):
 
 
 def record_stripe_refund(item, amount_refunded, now):
-    """charge.refunded on the fee's PaymentIntent. Returns the result string."""
-    _, result = refunds.from_stripe(_Fees(item), item, amount_refunded, now)
+    """charge.refunded on the fee's PaymentIntent. Returns the result string.
+    A failed refund stays in our total while Stripe drops it from
+    amount_refunded, so it is added back before comparing."""
+    failed = sum(int(e.get("amount") or 0) for e in item.get("refundFailed") or [])
+    _, result = refunds.from_stripe(_Fees(item), item, int(amount_refunded or 0) + failed, now)
     return result
+
+
+def record_refund_failure(item, refund, now):
+    """refund.failed on the fee's PaymentIntent: Stripe took the refund and
+    could not carry it out (a closed card). As for orders
+    (order_payments.record_refund_failure) the refund stays recorded, the
+    guest is still owed it, and the failure is listed once per refund id with
+    a history entry and the notice that e-mails the restaurant what to do. On
+    the booking itself, not in `payment`, which refunds write whole."""
+    refund_id = refund.get("id")
+    if not isinstance(refund_id, str) or not refund_id.startswith("re_"):
+        return "ignored"
+    failed = {"refundId": refund_id, "amount": int(refund.get("amount") or 0), "at": r.iso(now)}
+    entry = r.history_entry("refund_failed", "stripe", now, amount=failed["amount"],
+                            reason=refund.get("failure_reason"))
+    try:
+        dynamo.table(r.reservation_table()).update_item(
+            Key=_key(item),
+            UpdateExpression=("SET refundFailed = list_append(if_not_exists(refundFailed, :empty), :failed), "
+                              "history = list_append(if_not_exists(history, :empty), :entry), "
+                              "updatedAt = :now, notice = :notice ADD refundFailedIds :ids"),
+            ConditionExpression="attribute_exists(PK) AND NOT contains(refundFailedIds, :id)",
+            ExpressionAttributeValues={":failed": [failed], ":entry": [entry], ":empty": [], ":now": r.iso(now),
+                                       ":notice": r.notice(r.NOTICE_FEE_REFUND_FAILED, now),
+                                       ":ids": {refund_id}, ":id": refund_id})
+    except ClientError as exc:
+        if dynamo.conditional_failed(exc):
+            return "already_recorded"
+        raise
+    return "refund_failed"

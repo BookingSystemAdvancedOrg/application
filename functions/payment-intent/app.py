@@ -352,9 +352,9 @@ def _reserve_gift_card(ctx, location_id, order_id, code, total):
 
 
 def _give_back(order_id, reverse):
-    """Runs a reversal that no job or Stripe event repeats. Tried twice (the credit's id is per order, so it is
-    made once). The logged reverse_failed raises the gift-card-reverse-failed alarm: the card may still be
-    debited for an order that does not exist."""
+    """Runs a reversal that no Stripe event repeats. Tried twice (the credit's id is per order, so it is made
+    once). Failing that, the gift-cards nightly job finds the debit without an order and gives it back; it
+    alarms when it can't, so this is only a warning."""
     started = time.monotonic()
     try:
         return reverse()
@@ -365,7 +365,7 @@ def _give_back(order_id, reverse):
             return reverse()
         except feature_hooks.HookFailed as exc:
             failure = exc
-    logger.error(json.dumps({"giftCard": "reverse_failed", "orderId": order_id,
+    logger.warning(json.dumps({"giftCard": "reverse_left_to_nightly", "orderId": order_id,
                              "code": getattr(failure, "code", None) or "hook_failed"}))
     raise failure
 
@@ -387,7 +387,7 @@ def _reverse_gift_card(tenant_id, location_id, order_id):
 
 
 def _note_given_back(key, answer, now):
-    """Marks the order, if it was written, so a repeat does not reverse again (and raise a false alarm)."""
+    """Marks the order, if it was written, so a repeat does not reverse again."""
     try:
         dynamo.table(o.order_table()).update_item(
             Key=key,

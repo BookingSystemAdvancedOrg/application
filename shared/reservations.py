@@ -140,11 +140,13 @@ NOTICE_REMINDER = "reminder"
 NOTICE_FEE_CHARGED = "fee_charged"   # guest receipt for a no-show / late-cancel fee
 NOTICE_FEE_FAILED = "fee_failed"     # restaurant only: the fee could not be charged
 NOTICE_FEE_REFUNDED = "fee_refunded"  # guest: the restaurant refunded (part of) the fee
+NOTICE_FEE_REFUND_FAILED = "fee_refund_failed"  # restaurant only: a refund came back (refund.failed)
 NOTICE_CHANGED_BY_GUEST = "changed_by_guest"  # guest changed it from the manage link: guest + restaurant
 NOTICE_CARD_ADDED = "card_added"  # guest: the card of a booking that grew past the threshold is saved
 NOTICE_TYPES = frozenset({NOTICE_CONFIRMED, NOTICE_CHANGED, NOTICE_CANCELLED_BY_GUEST,
                           NOTICE_CANCELLED_BY_RESTAURANT, NOTICE_REMINDER,
                           NOTICE_FEE_CHARGED, NOTICE_FEE_FAILED, NOTICE_FEE_REFUNDED,
+                          NOTICE_FEE_REFUND_FAILED,
                           NOTICE_CHANGED_BY_GUEST, NOTICE_CARD_ADDED})
 
 
@@ -611,7 +613,7 @@ _STAFF_FIELDS = (
     "customerName", "customerEmail", "customerPhone", "notes", "language",
     "marketingOptIn", "source", "status", "createdAt", "createdBy", "updatedAt",
     "updatedBy", "history", "guarantee", "payment", "pendingExpiresAt", "extendedMinutes",
-    "cardNeeded", "leftAt",
+    "cardNeeded", "leftAt", "refundFailed",
 )
 
 

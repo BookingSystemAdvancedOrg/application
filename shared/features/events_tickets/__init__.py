@@ -18,6 +18,7 @@ Table `<prefix>events-tickets` (EVENTS_TICKETS_TABLE_NAME), partition `TENANT#<t
                                     refund whose Stripe refund is still owed carries a sparse GSI1 REFUNDS row.
                                     Kinds: sale, refund, resale_sale (the buyer's payment), resale_refund
                                     (the seller's money back, same amount, same day: net zero)
+    MAIL#<orderId>                  the tickets' e-mail is not sent yet (GSI1 MAILS row), gone once it is
     JOB#<jobId>                     mass refund progress (GSI1 JOBS row while open), ttl 7 days
 
 `<start>` is the compact UTC start (`20261201T1900Z`); occurrenceId is
@@ -26,7 +27,7 @@ series generation is idempotent by key. Ticket ids are deterministic too
 (`ticket_id_for(orderId, n)`, `gift_ticket_id(transferId)`), so an order's
 tickets are key lookups, never a partition scan. The sweep finds open
 holds, owed Stripe refunds and open jobs through sparse GSI1 rows
-(`GSI1PK = HOLD` / `REFUNDS` / `JOBS`).
+(`GSI1PK = HOLD` / `MAILS` / `REFUNDS` / `JOBS`).
 
 Prices are öre incl. VAT. VAT rates come from a list the accountant must
 approve (ADR-K "Swedish legal notes"): NEEDS ACCOUNTANT REVIEW.
@@ -290,6 +291,16 @@ def transfer_key(tenant_id, transfer_id) -> dict:
 
 def tx_key(tenant_id, tx_id) -> dict:
     return {"PK": pk(tenant_id), "SK": f"TX#{tx_id}"}
+
+
+def mail_key(tenant_id, order_id) -> dict:
+    return {"PK": pk(tenant_id), "SK": f"MAIL#{order_id}"}
+
+
+def mail_row(order, at: str) -> dict:
+    tenant_id, order_id = order["tenantId"], order["orderId"]
+    return {**mail_key(tenant_id, order_id), "tenantId": tenant_id, "orderId": order_id, "eventId": order["eventId"],
+            "occurrenceId": order["occurrenceId"], "at": at, "GSI1PK": "MAILS", "GSI1SK": f"{at}#{tenant_id}#{order_id}"}
 
 
 def job_key(tenant_id, job_id) -> dict:

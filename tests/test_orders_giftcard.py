@@ -357,7 +357,7 @@ def test_cancel_refunds_the_card_part_and_stripe_only_the_charged_part(env, monk
     oid, calls = _paid_gift_order(env, monkeypatch, 10000)
     result = body_of(set_status(env, oid, "cancelled"))
     assert result["status"] == "cancelled" and result["paymentStatus"] == "refunded"
-    assert [c["op"] for c in calls] == ["reserve", "refund"]
+    assert [c["op"] for c in calls] == ["reserve", "refundPart"]
     (refund,) = env["stripe"].calls
     assert refund["path"] == "/v1/refunds" and refund["key"] == f"refund-{oid}-1"
     assert refund["params"]["amount"] == TOTAL - 10000
@@ -369,7 +369,7 @@ def test_cancel_of_a_fully_covered_order_makes_no_stripe_refund(env, monkeypatch
     oid, calls = _paid_gift_order(env, monkeypatch, TOTAL)
     result = body_of(set_status(env, oid, "cancelled"))
     assert result["status"] == "cancelled" and env["stripe"].calls == []
-    assert [c["op"] for c in calls] == ["reserve", "refund"]
+    assert [c["op"] for c in calls] == ["reserve", "refundPart"]
 
 
 def test_stripe_failure_leaves_the_card_uncredited_and_a_retry_credits_it_once(env, monkeypatch):
@@ -384,7 +384,7 @@ def test_stripe_failure_leaves_the_card_uncredited_and_a_retry_credits_it_once(e
     env["stripe"].fail = None
     assert body_of(set_status(env, oid, "cancelled"))["status"] == "cancelled"
     assert set_status(env, oid, "cancelled")["statusCode"] == 409
-    assert [c["op"] for c in calls] == ["reserve", "refund"]
+    assert [c["op"] for c in calls] == ["reserve", "refundPart"]
     # a refused key is never reused (Stripe would answer the same error): failed n=1, then n=2
     assert [c["key"] for c in env["stripe"].calls if c["path"] == "/v1/refunds"] == [
         f"refund-{oid}-1", f"refund-{oid}-2"]
@@ -399,7 +399,7 @@ def test_card_failure_after_the_stripe_refund_retries_without_a_second_stripe_re
     refunds = install_hook(monkeypatch, "gift-cards", "checkout.giftcard", reserve(10000))
     env["stripe"].calls.clear()
     assert body_of(set_status(env, oid, "cancelled"))["status"] == "cancelled"
-    assert env["stripe"].calls == [] and [c["op"] for c in refunds] == ["refund"]
+    assert env["stripe"].calls == [] and [c["op"] for c in refunds] == ["refundPart"]
 
 
 def test_orders_without_a_gift_card_cancel_as_before(env, monkeypatch):

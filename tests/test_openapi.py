@@ -133,6 +133,7 @@ EXPECTED_OPERATIONS = {
     "/locations/{locationId}/orders/{orderId}": frozenset({"get"}),
     "/locations/{locationId}/orders/{orderId}/status": frozenset({"put"}),
     "/locations/{locationId}/orders/{orderId}/refund": frozenset({"post"}),
+    "/locations/{locationId}/orders/{orderId}/repaid": frozenset({"post"}),
     "/locations/{locationId}/orders/pause": frozenset({"put"}),
     "/locations/{locationId}/table-orders": frozenset({"get", "post"}),
     "/locations/{locationId}/table-orders/menu": frozenset({"get"}),

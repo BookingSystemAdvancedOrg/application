@@ -402,12 +402,8 @@ count). No card is asked (reserved at once, the normal confirmation) when
 the booking starts less than 47 minutes ahead (30 minute lead time, the
 32 minute hold and a 15 minute buffer, so a pending hold never lapses
 while the guest is seated): the 201 says `guaranteeSkipped: too_soon` and
-the `created` history entry `cardSkipped: too_soon`. The location's phone
-agent setting `phoneGuarantee` `skip` (the agent's rule) is honoured only
-where the function has `PHONE_AGENT_TABLE_NAME` and read access to the
-phone agent table; neither is configured today (an IAM change, owner
-decision), so staff phone bookings ask the card the policy asks for. The
-agent's `link` mode keeps its own rules (no lead or mobile rule).
+the `created` history entry `cardSkipped: too_soon`. The agent's `link`
+mode keeps its own rules (no lead or mobile rule).
 
 A failed SMS (an invoke error such as AccessDenied, a timeout, a
 FunctionError, a dropped notice, or too little Lambda time left to send
@@ -506,10 +502,8 @@ the restaurant's own site, or on `SHORT_LINK_BASE` when that saves an SMS part. 
 row cannot be written the SMS carries the long link.
 A move never texts a pending booking's link: any party change of a booking
 waiting for its card is a callback (a reserved booking that grows into a
-card size gets the card link above). The phone
-agent's location setting `phoneGuarantee` (`link` default, `skip` = phone
-bookings never need a card) and hidden or foreign numbers (restaurant
-calls back) decide whether the agent asks for it.
+card size gets the card link above). A hidden or foreign number cannot get
+the SMS: the agent makes it a callback.
 
 ## Admin
 
@@ -548,7 +542,11 @@ start is 14:30. Exceptions, all staff-only:
   and for an offer later today, the half-hour grid). A walk-in is always booked for today
   in the location's timezone and is never moved to another day;
 - a seated guest of any source may change tables (`tableIds`), never date or
-  time (`409 not_movable`);
+  time (`409 not_movable`). The new table must be free from now to the
+  booking's end, with nobody else sitting there (`409 table_taken`), and a
+  guest who stays past the end may still change. Where the restaurant takes
+  table orders the admin calls table-order `guests/{r}/move`, so the open
+  order follows (docs/TABLE_ORDERS.md);
 - editing a booking that keeps its own date and time (new tables, more
   guests) works right up to and during the visit, even when that time
   predates the grid (a booking made under an older schedule).

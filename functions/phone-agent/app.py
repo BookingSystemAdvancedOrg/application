@@ -301,19 +301,18 @@ def put_location(event, ctx):
     _owner(ctx)
     body = http.body(event, allowed=("enabled", "mode", "agentHours", "greetingExtraSv", "greetingExtraEn",
                                      "transferTo", "maxCallSeconds", "counterOffers", "shareNumberWith",
-                                     "phoneMaxPartySize", "phoneGuarantee", "version"))
+                                     "phoneMaxPartySize", "version",
+                                     "phoneGuarantee"))  # removed setting: an older caller may still send it, ignored
     version = _version(body)
     clean = pa.validate_location(body, restaurant_phone=ctx.location.get("phoneNumber"))
     loc = pa.get_loc(ctx.tenant_id, ctx.location_id)
     if int(loc.get("version") or 0) != version:
         raise pa.PhoneAgentError(409, "changed_retry")
     if ctx.super:
-        # Calls are never redirected and money rules never changed; and only a
-        # location that already has its own number can be switched on (a new
-        # number costs money).
-        for key in ("transferTo", "phoneGuarantee"):
-            if key in clean:
-                clean[key] = pa.plain(loc.get(key)) if loc.get(key) is not None else None
+        # Calls are never redirected, and only a location that already has its
+        # own number can be switched on (a new number costs money).
+        if "transferTo" in clean:
+            clean["transferTo"] = pa.plain(loc.get("transferTo")) if loc.get("transferTo") is not None else None
         clean.pop("shareNumberWith", None)
         number = pa.plain(loc.get("number") or {})
         if clean["enabled"] and (not number or number.get("shared")):

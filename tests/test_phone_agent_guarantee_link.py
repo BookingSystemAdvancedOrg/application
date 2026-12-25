@@ -2,8 +2,7 @@
 availability and hold say the card link will be texted, create_reservation
 asks the manual route for a pending booking with a Stripe link and texts it
 to the caller ID, the fixed sentence; hidden or foreign numbers and no SMS
-sender get the callback; phoneGuarantee "skip" books reserved; the
-location switch is validated and returned. The route and webhook side:
+sender get the callback. The route and webhook side:
 tests/test_phone_guarantee_link.py."""
 
 import json
@@ -105,16 +104,6 @@ def test_english_call_gets_the_english_sentence(needs_card):
     hold = ex.run("hold_table", {"date": TOMORROW, "time": "19:00", "partySize": 4})["holdId"]
     done = ex.run("create_reservation", {"holdId": hold, "name": "Anna", "confirmed": True})
     assert done["sentence"] == copy.GUARANTEE_LINK_SENT["en"] and _booked(needs_card)[0]["language"] == "en"
-
-
-def test_skip_books_the_guarantee_party_reserved_without_a_link(needs_card):
-    texts = Texts()
-    ex = _ex(needs_card, sms=texts, loc={"phoneGuarantee": "skip"})
-    hold = ex.run("hold_table", {"date": TOMORROW, "time": "19:00", "partySize": 4})
-    assert "guaranteeRequired" not in hold
-    done = ex.run("create_reservation", {"holdId": hold["holdId"], "name": "Anna", "confirmed": True})
-    assert done["booked"] is True and "guaranteeLinkSent" not in done
-    assert "guarantee" not in _booked(needs_card)[0] and texts.sent == []
 
 
 @pytest.mark.parametrize("caller", [None, "anonymous", "+12025550123"])
@@ -308,31 +297,6 @@ def test_live_call_over_the_sms_allowance_releases_the_tables_and_asks_for_a_cal
     phone.hang_up()
     row = phone.row()
     assert row["outcome"] != "booked" and not row.get("guaranteePending")
-
-
-# --- the location switch -------------------------------------------------------------------------------
-
-def test_phone_guarantee_setting_is_validated_returned_and_kept(env):
-    assert enable(env)["phoneGuarantee"] == "link"                                    # default
-    assert enable(env, version=1, phoneGuarantee="skip")["phoneGuarantee"] == "skip"
-    assert enable(env, version=2)["phoneGuarantee"] == "skip"                         # absent: kept
-    _, body = call(env, "GET", L)
-    assert (body.get("location") or body)["phoneGuarantee"] == "skip"
-    status, body = call(env, "PUT", L, body={"enabled": True, "mode": "always", "agentHours": {},
-                                                "transferTo": "+46812345678", "version": 3,
-                                                "phoneGuarantee": "card"})
-    assert status == 400 and body["field"] == "phoneGuarantee"
-    assert enable(env, version=3, phoneGuarantee=None)["phoneGuarantee"] == "link"
-
-
-def test_validate_location_accepts_only_link_and_skip():
-    base = {"enabled": False, "mode": "always"}
-    assert pa.validate_location({**base, "phoneGuarantee": "skip"})["phoneGuarantee"] == "skip"
-    assert "phoneGuarantee" not in pa.validate_location(base)
-    with pytest.raises(pa.PhoneAgentError) as exc:
-        pa.validate_location({**base, "phoneGuarantee": True})
-    assert exc.value.code == "invalid_phone_guarantee"
-    assert pa.phone_guarantee({}) == "link" and pa.phone_guarantee({"phoneGuarantee": "skip"}) == "skip"
 
 
 # --- the terms said before the read-back, from the location's real policy (owner 2026-11-18) ----------

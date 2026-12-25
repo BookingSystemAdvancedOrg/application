@@ -76,6 +76,7 @@ Not dependent on online ordering being on, the pause flag or Stripe.
 | `POST /{tabId}/reopen` | Undo a close within 15 minutes |
 | `POST /guests/{reservationId}/left` | "Har gått": a seated guest without an open order leaves |
 | `POST /guests/{reservationId}/returned` | Undo it, while the table is still free |
+| `POST /guests/{reservationId}/move` | Other tables (`tableIds`) for a seated party, its open orders along: Bokningar's table change (staff areas `bokningar`, `layout` or `bestallningar`) |
 | `POST /{tabId}/rounds/{n}/dispatch` | Tickets for a round that was not dispatched |
 
 With the plan feature `reservations`, a new tab opens only where a guest has
@@ -180,6 +181,15 @@ in the same transaction (`departure.move_table`): same start and end, the old
 table free, the new one taken. The new table must be free from now to the
 booking's end (`409 table_taken` with the time it is taken from). A table
 another open order of the party stands on is kept.
+
+Bokningar goes the other way: `POST /guests/{reservationId}/move` with all
+the tables the party should have. The booking's hold and its open orders
+change in one transaction and the kitchen gets the same moved slip. An order
+on a kept table stays; the others go to the new tables, one per table (more
+orders than tables: `409 guest_has_orders`, nothing moves). The answer has
+the booking and print warnings, never an order. The same request again
+changes nothing. Without the plan feature `ordering` the admin uses the
+booking PATCH (mark-arrived, which cannot see orders).
 
 ## Stay over: tables free themselves
 

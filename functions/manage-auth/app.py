@@ -438,11 +438,14 @@ def _cognito_auth_response(response, challenge_username=None, cookie_mode=False)
             or challenge_username
         )
 
+        session = response.get("Session")
+        if response["ChallengeName"] == TOTP:
+            session = _signed_session(challenge_username, session)
         response_body = {
             "status": "challenge",
             "challengeName": response["ChallengeName"],
             "challengeParameters": challenge_parameters,
-            "session": response.get("Session"),
+            "session": session,
         }
 
         if challenge_username:
@@ -530,6 +533,9 @@ def handle_challenge(body, cookie_mode=False):
 
     if challenge_name == TOTP:
         code = _totp_code(responses, "SOFTWARE_TOKEN_MFA_CODE")
+        session = _login_session(username, session)
+        if session is None:
+            return _auth_error_response(HTTPStatus.UNAUTHORIZED.value, "session expired")
         counted = _count_code(username)
         try:
             response = _answer_totp(username, session, code)
@@ -778,6 +784,22 @@ def _totp_code(source, field):
     if not _CODE_PATTERN.fullmatch(code):
         raise ValueError(f"{field} must be the 6 digits from the authenticator app")
     return code
+
+
+def _signed_session(username, session):
+    """The login session for the code step, tied to the user it was made for:
+    only someone who passed the password step has one, so nobody else can use
+    up a user's tries, and one user is always counted under one name."""
+    mac = hmac.new(COGNITO_CLIENT_SECRET.encode("utf-8"),
+                   f"two-step:{username}:{session}".encode("utf-8"), hashlib.sha256)
+    return f"{session}.{mac.hexdigest()}"
+
+
+def _login_session(username, signed):
+    """Cognito's session out of a signed one; None when we didn't make it."""
+    session = signed.rpartition(".")[0]
+    expected = _signed_session(username, session)
+    return session if hmac.compare_digest(expected.encode("utf-8"), signed.encode("utf-8")) else None
 
 
 def _count_code(username):

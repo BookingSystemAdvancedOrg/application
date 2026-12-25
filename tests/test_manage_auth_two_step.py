@@ -71,9 +71,10 @@ def call(app, action, body=None, access_token=None):  # noqa: F811
     return response["statusCode"], json.loads(response["body"])
 
 
-def answer_code(app, code=CODE, username=SUB):  # noqa: F811
+def answer_code(app, code=CODE, username=SUB, session=None):  # noqa: F811
+    session = session or app._signed_session(username, "s" * 20)
     response = app.handler(auth_event("challenge", {
-        "challengeName": "SOFTWARE_TOKEN_MFA", "session": "s" * 20, "username": username,
+        "challengeName": "SOFTWARE_TOKEN_MFA", "session": session, "username": username,
         "responses": {"SOFTWARE_TOKEN_MFA_CODE": code}}), None)
     return response["statusCode"], json.loads(response["body"])
 
@@ -166,6 +167,20 @@ def test_five_wrong_codes_per_user_whatever_the_route(app, cognito, guard):  # n
     assert answer_code(app, username="another-user")[0] == 400
 
 
+@pytest.mark.parametrize("username", ["owner+1@example.com", SUB.upper(), f"{SUB} ", "another-user"])
+def test_a_login_session_works_only_for_its_own_user_id(app, cognito, guard, username):  # noqa: F811
+    session = app._signed_session(SUB, "s" * 20)
+    status, body = answer_code(app, username=username, session=session)
+    assert (status, body["code"]) == (401, "session_expired")
+    cognito.respond_to_auth_challenge.assert_not_called()
+
+
+def test_nobody_without_the_password_uses_up_the_tries(app, cognito, guard):  # noqa: F811
+    cognito.respond_to_auth_challenge.side_effect = cognito_error("CodeMismatchException")
+    assert [answer_code(app, session="A" * 200)[0] for _ in range(8)] == [401] * 8
+    assert answer_code(app)[0] == 400
+
+
 def test_right_codes_are_not_counted(app, cognito, guard):  # noqa: F811
     assert [answer_code(app)[0] for _ in range(8)] == [200] * 8
 
@@ -186,8 +201,9 @@ def test_login_asks_for_the_code_and_the_code_signs_in(app, cognito):  # noqa: F
     assert (body["status"], body["challengeName"], body["challengeUsername"]) == (
         "challenge", "SOFTWARE_TOKEN_MFA", SUB)
 
-    assert answer_code(app, "123 456")[1]["status"] == "authenticated"
+    assert answer_code(app, "123 456", session=body["session"])[1]["status"] == "authenticated"
     sent = cognito.respond_to_auth_challenge.call_args.kwargs
+    assert sent["Session"] == "s" * 20
     assert sent["ChallengeResponses"] == {
         "USERNAME": SUB, "SECRET_HASH": app._secret_hash(SUB), "SOFTWARE_TOKEN_MFA_CODE": CODE}
 
@@ -206,6 +222,13 @@ def test_what_the_code_step_answers(app, cognito, error, message, status, code):
     cognito.respond_to_auth_challenge.side_effect = cognito_error(error, message)
     got, body = answer_code(app)
     assert (got, body.get("code", body["error"])) == (status, code)
+
+
+@pytest.mark.parametrize("session", ["x", ".", "s" * 20, "s" * 20 + "." + "0" * 64, "s" * 20 + ".\u00e5"])
+def test_a_made_up_session_is_not_a_fault_of_ours(app, cognito, session):  # noqa: F811
+    status, body = answer_code(app, session=session)
+    assert (status, body["code"]) == (401, "session_expired")
+    cognito.respond_to_auth_challenge.assert_not_called()
 
 
 @pytest.mark.parametrize("code", ["", "12345", "1234567", "abcdef"])

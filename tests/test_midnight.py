@@ -13,18 +13,18 @@ from shared import availability, calendar_invite, guarantee, messages, table_ord
 from shared import reservations as shared_r
 from test_guest_change import booked, confirm, item_of, let_go, options, pick, slot_rows
 from test_last_start_before_midnight import open_hours
-from test_reservations import (DAY, LOC_A, OCCUPANCY_TABLE, OWNER_A, RESERVATION_TABLE, SNAPSHOT_TABLE,  # noqa: F401
+from test_reservations import (DAY, LOC_A, OCCUPANCY_TABLE, RESERVATION_TABLE, SNAPSHOT_TABLE, STAFF_A,  # noqa: F401
                                body_of, edit, env, event, free_tables_at, guest_booking, guest_cancel,
-                               load, set_location, set_status, staff_booking, stored_item, table_element)
+                               load, set_location, set_status, staff_booking, stored_item, table_element,
+                               without_table_orders)
 
 NEXT = "2026-09-21"
 STOCKHOLM_SUMMER = timezone(timedelta(hours=2))
 
 
 @pytest.fixture
-def late(env, monkeypatch):
+def late(env):
     """Open 18:00 to 02:00 every day, 2 hour bookings."""
-    monkeypatch.setenv("USER_TABLE_NAME", "test-user")
     open_hours(env, "18:00", "02:00")
     return env
 
@@ -201,6 +201,7 @@ def test_a_cancel_frees_both_dates(late):
 
 
 def test_a_late_guest_arrives_after_midnight_leaves_and_comes_back(late):
+    without_table_orders(late)
     rid, _ = booked(late, start="23:00")
     late["clock"].value = local(NEXT, 0, 10)
     assert set_status(late, rid, "arrived")["statusCode"] == 200
@@ -408,18 +409,18 @@ def test_the_night_the_clocks_change(late, day, now):
     slots = slots_of(late, day)
     assert [(t, slots[t]["endTime"]) for t in ("22:30", "23:00", "23:30")] == [
         ("22:30", "00:30"), ("23:00", "01:00"), ("23:30", "01:30")]
-    # Closing at 02:00 is the minute the clocks change: still two real hours.
-    assert slots_of(late, following)["00:00"]["endTime"] == "02:00"
-    for on, start in ((day, "23:30"), (following, "00:00")):
-        response = book(late, start, on, tables=("table-b",) if on == day else ("table-c",), party=4,
-                        email=f"{start[:2]}@example.se")
-        assert response["statusCode"] == 201, response
-        item = stored_item(late, body_of(response)["reservationId"], day=on)
-        length = shared_r.parse_iso(item["endsAt"]) - shared_r.parse_iso(item["bookedFor"])
-        assert length == timedelta(hours=2)
+    # 02:00 is the minute the clocks change (skipped or repeated): no booking ends there.
+    assert "00:00" not in slots_of(late, following)
+    response = book(late, "23:30", day)
+    assert response["statusCode"] == 201, response
+    item = stored_item(late, body_of(response)["reservationId"], day=day)
+    length = shared_r.parse_iso(item["endsAt"]) - shared_r.parse_iso(item["bookedFor"])
+    assert length == timedelta(hours=2)
+    assert [x["SK"] for x in slot_rows(late, following)] == [f"SLOT#{following}#00:00-01:30#table-b"]
     rid = body_of(book(late, "22:00", day, tables=("table-a",), party=2, email="x@example.se",
                        phone="070-999 88 77"))["reservationId"]
     assert edit(late, rid, {"endTime": "01:00"})["statusCode"] == 200
+    assert edit(late, rid, {"endTime": "02:00", "overrideRule": True})["statusCode"] == 400
 
 
 def test_a_booking_across_the_change_itself_is_not_offered(env):
@@ -476,7 +477,7 @@ def blocks(late, monkeypatch):
     monkeypatch.setattr(app, "_utc_now", late["clock"])
 
     def call(start, day=DAY, blocked=True):
-        e = event("POST", "/locations/{locationId}/tables/{tableId}/block", staff=OWNER_A,
+        e = event("POST", "/locations/{locationId}/tables/{tableId}/block", staff=STAFF_A,
                   body={"date": day, "startTime": start, "blocked": blocked})
         e["pathParameters"]["tableId"] = "table-b"
         return app.handler(e, None)

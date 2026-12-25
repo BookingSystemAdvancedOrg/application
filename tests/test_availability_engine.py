@@ -200,15 +200,13 @@ def test_hours_past_midnight_offer_the_evening_and_the_night_after():
     loc["businessHours"] = {d: [] for d in WEEK}
     loc["businessHours"]["saturday"] = [{"opensAt": "18:00", "closesAt": "02:00"}]
     saturday = starts(engine.candidate_slots({"date": "2026-09-26"}, loc, AT_13_32))
-    # 23:00 with 60 minutes runs to midnight and is stored as 23:00-23:59: only
-    # a start whose booking would run into the next date is left out (it was
-    # 22:30 when the one minute between 23:59 and midnight cost the last start).
-    assert saturday[0] == "18:00" and saturday[-1] == "23:00"
+    # 23:30 runs to 00:30: the evening's bookings may end after midnight (tests/test_midnight.py).
+    assert saturday[0] == "18:00" and saturday[-1] == "23:30"
     sunday = starts(engine.candidate_slots({"date": "2026-09-27"}, loc, AT_13_32))
     assert sunday == ["00:00"]  # last seating (default 2 h) before 02:00
     assert starts(engine.candidate_slots({"date": "2026-09-28"}, loc, AT_13_32)) == []
     assert engine.closing_minute(loc, "2026-09-27", 30) == 120
-    assert engine.closing_minute(loc, "2026-09-26", 22 * 60) == 23 * 60 + 59
+    assert engine.closing_minute(loc, "2026-09-26", 22 * 60) == 26 * 60
 
 
 def test_a_special_day_after_midnight_does_not_offer_a_start_twice():

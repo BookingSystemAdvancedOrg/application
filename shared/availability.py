@@ -408,7 +408,7 @@ def _resolve_local_instant(naive_value, location_timezone):
         if round_trip.replace(tzinfo=None) == naive_value:
             candidates.add(utc_candidate)
     if len(candidates) != 1:
-        raise ValueError
+        raise ValueError("slot time is ambiguous or does not exist")
     return candidates.pop()
 
 
@@ -422,19 +422,13 @@ def booking_instants(location, date_str, start_minute, end_minute):
     """(start, end) in UTC of a booking on ``date_str``, both in minutes from
     that date's local midnight (an end above 1440 is on the next date).
 
-    The end is always the real time after the start, so on a night when the
-    clocks change a booking is offered only when its clock times also say so:
-    ending in the repeated hour means its first pass, ending on the very
-    minute the clocks jump forward (02:00 that reads 03:00) is allowed, and
-    ValueError for one that would run across the change."""
+    ValueError on a night when the clocks change if either time is skipped or
+    repeated, or if the change falls inside the booking: its clock times
+    would not say how long it is."""
     zone, day = location["timezone"], date.fromisoformat(date_str)
-    start = _local_utc(zone, day, start_minute)
-    end = start + timedelta(minutes=end_minute - start_minute)
-    wanted = datetime.combine(day, time()) + timedelta(minutes=end_minute)
-    minute = timedelta(minutes=1)
-    if (end.astimezone(zone).replace(tzinfo=None) != wanted
-            and (end - minute).astimezone(zone).replace(tzinfo=None) + minute != wanted):
-        raise ValueError("the booking runs across a clock change")
+    start, end = (_local_utc(zone, day, minute) for minute in (start_minute, end_minute))
+    if end - start != timedelta(minutes=end_minute - start_minute):
+        raise ValueError("slot crosses a timezone transition")
     return start, end
 
 

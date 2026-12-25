@@ -582,9 +582,9 @@ offered and end 00:30, 01:00 and 01:30.
   date and never double-books. It cannot release a booking that ends past
   midnight, though (both rows stay until their `ttl`): fix forward, do not
   roll back while such bookings are ahead.
-- **Clock changes.** A booking keeps its real length. It may end in the
-  repeated hour (its first pass) or on the minute the clocks jump forward; one
-  that would run across the change is not offered.
+- **Clock changes.** A booking is always as long as its clock times say:
+  one that starts or ends in the skipped or repeated hour, or runs across the
+  change, is not offered. With two hours 22:30 to 23:30 are not affected.
 - **New floor plan.** A plan takes over at midnight. On the evening before, a
   booking that runs past it is offered only the tables both plans have. A
   drop-in with no such table ends 23:59.

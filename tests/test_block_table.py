@@ -2820,7 +2820,9 @@ def test_the_last_start_before_midnight_can_be_blocked(app_and_tables, closes):
     assert response["statusCode"] == 201, response
     assert response_body(response)["endTime"] == "23:59"
     late = app.handler(make_event(body=valid_body(startTime="22:30")), None)
-    assert response_body(late) == err("requested slot is outside the booking schedule")
+    # Open to 02:00 it is a slot of its own (22:30-00:30), here on a table already blocked.
+    assert response_body(late) == err("requested slot is outside the booking schedule" if closes == "00:00"
+                                      else "slot is already occupied")
 
 
 def test_a_closed_special_day_has_nothing_to_block(app_and_tables):

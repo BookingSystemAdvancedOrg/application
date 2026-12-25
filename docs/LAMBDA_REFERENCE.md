@@ -843,6 +843,8 @@ A missing state item, a state item with no pending transition, or a different au
 **Purpose:** Handles the staff login flow itself (sign-in, MFA/challenge responses, token refresh - whatever sub-paths the front-end needs) and "forgot password". Necessarily `NONE`-auth: you can't require a valid JWT to obtain one. Only staff/owner accounts exist in Cognito - customers never authenticate.
 
 **Forgot password:** `POST /auth/forgot-password {username}` runs Cognito `ForgotPassword` and always answers `202 {"status": "sent"}` - also for an address without an account, an account still on its invitation's temporary password, a disabled account or one without a verified email - so the form can't reveal which addresses have accounts (the reason is logged, never the address). Cognito emails a 6-digit code; when the user pool sends through SES its custom message trigger (infrastructure `compute/lambda/cognito-custom-message`) turns it into a link to the admin app's `/aterstall-losenord#code=…&email=…`. `POST /auth/reset-password {username, code, newPassword}` runs `ConfirmForgotPassword`: `200 {"status": "reset"}`, or `400` `invalid code` / `code expired` / `password does not meet requirements`, `403 account_disabled`, `429 too many attempts`. A broken reset email (trigger or SES error) is a `502`, never hidden. Per IP address: 5 reset emails and 10 new-password attempts per 15 minutes (`shared/request_guard.py`, `429` with `Retry-After`), on top of Cognito's per-account limits.
+
+**Two-step login (optional, off until the user turns it on):** a 6-digit code from an authenticator app (Cognito TOTP). With the caller's own access token, which must carry `aws.cognito.signin.user.admin` (every token from `/auth/login` does; the pre-token-generation trigger does not change scopes): `POST /auth/mfa/status`, `/start` (new key and `otpauth://` address, nothing is on yet), `/verify {code}` (on) and `/off {password, code}`. The function lets Cognito `GetUser` check the token, and refuses tokens from another app client and Booqy support. `/off` checks password and code with a full sign-in, whose session is revoked. At sign-in the code goes to `/auth/challenge` (`SOFTWARE_TOKEN_MFA`): `400 invalid code` / `code already used`, `401 session expired`. At most 5 wrong codes per user per 15 minutes over all of them (`MFA_CODE_LIMIT`). A forgotten password never skips the code. Lost phone: "Reset two-step login" in Booqy Console, Users tab. The key and the codes are never logged.
 **Environment variables:**
 | Name | Meaning |
 |---|---|
@@ -850,7 +852,7 @@ A missing state item, a state item with no pending transition, or a different au
 | `COGNITO_USER_POOL_ID` | Target user pool for auth calls |
 | `COGNITO_CLIENT_ID` | App client ID to use with `InitiateAuth`/`RespondToAuthChallenge`/`ForgotPassword`/`ConfirmForgotPassword` |
 | `COGNITO_CLIENT_SECRET` | App client secret used to calculate Cognito `SECRET_HASH` values |
-| `REQUEST_GUARD_TABLE_NAME` | Per-IP attempt counters for forgot/reset password (optional - unset means no per-IP limit) |
+| `REQUEST_GUARD_TABLE_NAME` | Attempt counters: sign-in and forgot/reset password per IP, authenticator codes per user (optional - unset means no limits) |
 | `AUTH_COOKIE_PATH` | Browser path of the auth routes, the refresh cookie's `Path` (default `/api/auth`) |
 | `REFRESH_COOKIE_MAX_AGE` | Cookie lifetime in seconds, equal to the refresh token validity (default `43200`) |
 | `COOKIE_ALLOWED_ORIGINS` | Extra origins allowed to use the cookie routes, comma-separated (optional; local dev) |
@@ -858,7 +860,7 @@ A missing state item, a state item with no pending transition, or a different au
 
 **Cookie sessions:** with the header `X-Booqy-Session: cookie` (the admin app, which reaches the API at `/api` on its own address), login/challenge/refresh put the refresh token in the `__Secure-booqy_rt` cookie (HttpOnly, Secure, SameSite=Strict, host-only, `Path=/api/auth`) instead of the body. `POST /auth/refresh {}` reads and rotates it, `POST /auth/logout {}` revokes it and clears it. Both require the header, and the Origin must be the host the browser used (passed by the admin app's CloudFront) or an extra allowed origin. Refresh uses `GetTokensFromRefreshToken`, which works with refresh token rotation.
 
-**AWS resource access:** Cognito `InitiateAuth`, `RespondToAuthChallenge`, `GetTokensFromRefreshToken`, `RevokeToken`, `ForgotPassword` and `ConfirmForgotPassword`, scoped to the user pool; `dynamodb:UpdateItem` on the request-guard table only.
+**AWS resource access:** Cognito `InitiateAuth`, `RespondToAuthChallenge`, `GetTokensFromRefreshToken`, `RevokeToken`, `ForgotPassword` and `ConfirmForgotPassword`, scoped to the user pool (`GetUser`, `AssociateSoftwareToken`, `VerifySoftwareToken` and `SetUserMFAPreference` are authorized by the user's access token, IAM is not evaluated); `dynamodb:UpdateItem` on the request-guard table only.
 
 ---
 

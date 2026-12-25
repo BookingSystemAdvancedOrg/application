@@ -16,6 +16,10 @@ HTTP_METHODS = frozenset(
 EXPECTED_OPERATIONS = {
     "/auth/login": frozenset({"post"}),
     "/auth/challenge": frozenset({"post"}),
+    "/auth/mfa/status": frozenset({"post"}),
+    "/auth/mfa/start": frozenset({"post"}),
+    "/auth/mfa/verify": frozenset({"post"}),
+    "/auth/mfa/off": frozenset({"post"}),
     "/auth/refresh": frozenset({"post"}),
     "/auth/logout": frozenset({"post"}),
     "/t": frozenset({"post"}),
@@ -255,6 +259,10 @@ ADMIN_GROUPS = ["owner_user"]
 STAFF_GROUPS = ["staff_user", "owner_user"]
 STAFF_OPERATIONS = frozenset(
     {
+        ("/auth/mfa/status", "post"),
+        ("/auth/mfa/start", "post"),
+        ("/auth/mfa/verify", "post"),
+        ("/auth/mfa/off", "post"),
         ("/users/me/guide", "get"),
         ("/users/me/guide", "put"),
         ("/me/backdrops", "get"),

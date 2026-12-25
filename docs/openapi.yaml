@@ -130,6 +130,11 @@ paths:
         Use the returned `challengeUsername` as `username` when it is present.
         Do not include `USERNAME` or `SECRET_HASH` in `responses`; the Lambda
         supplies both values.
+
+        `SOFTWARE_TOKEN_MFA` comes for a user who turned on two-step login.
+        Errors: `invalid code` (the session still works, try again), `code
+        already used` (400), `session expired` (401, sign in again). At most 5
+        wrong codes per user per 15 minutes.
       security: []
       x-required-groups: []
       requestBody:
@@ -165,7 +170,231 @@ paths:
         '403':
           $ref: '#/components/responses/AuthForbidden'
         '429':
-          $ref: '#/components/responses/AuthTooManyRequests'
+          $ref: '#/components/responses/TwoStepTooManyRequests'
+        '502':
+          $ref: '#/components/responses/AuthBadGateway'
+
+  /auth/mfa/status:
+    post:
+      tags:
+        - Authentication
+      summary: Is two-step login on for the caller
+      operationId: authTwoStepStatus
+      description: |
+        Two-step login is optional and off until the user turns it on. All
+        `/auth/mfa/*` routes work on the caller's own account: Cognito checks the
+        access token. Booqy support accounts are refused.
+      security:
+        - bearerAuth: []
+      x-required-groups:
+        - staff_user
+        - owner_user
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+            example: {}
+      responses:
+        '200':
+          description: The state.
+          headers:
+            Cache-Control:
+              $ref: '#/components/headers/CacheControlNoStore'
+          content:
+            application/json:
+              schema:
+                type: object
+                required:
+                  - enabled
+                properties:
+                  enabled:
+                    type: boolean
+              example: {enabled: false}
+        '400':
+          $ref: '#/components/responses/AuthBadRequest'
+        '401':
+          $ref: '#/components/responses/AuthUnauthorized'
+        '403':
+          $ref: '#/components/responses/AuthForbidden'
+        '502':
+          $ref: '#/components/responses/AuthBadGateway'
+
+  /auth/mfa/start:
+    post:
+      tags:
+        - Authentication
+      summary: Get a key for the authenticator app
+      operationId: authTwoStepStart
+      description: |
+        Returns a new key to show as a QR code (drawn in the browser, never sent to
+        another service) and as text. Nothing is on before `/auth/mfa/verify`.
+      security:
+        - bearerAuth: []
+      x-required-groups:
+        - staff_user
+        - owner_user
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+            example: {}
+      responses:
+        '200':
+          description: The key. Never cached or logged.
+          headers:
+            Cache-Control:
+              $ref: '#/components/headers/CacheControlNoStore'
+          content:
+            application/json:
+              schema:
+                type: object
+                required:
+                  - secret
+                  - otpauthUri
+                properties:
+                  secret:
+                    type: string
+                  otpauthUri:
+                    type: string
+              example: {secret: JBSWY3DPEHPK3PXP, otpauthUri: 'otpauth://totp/Booqy:owner%40example.com?secret=JBSWY3DPEHPK3PXP&issuer=Booqy'}
+        '400':
+          $ref: '#/components/responses/AuthBadRequest'
+        '401':
+          $ref: '#/components/responses/AuthUnauthorized'
+        '403':
+          $ref: '#/components/responses/AuthForbidden'
+        '409':
+          description: Two-step login is already on. The running second step is never replaced.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+              example:
+                error: two_step_already_on
+        '429':
+          $ref: '#/components/responses/TwoStepTooManyRequests'
+        '502':
+          $ref: '#/components/responses/AuthBadGateway'
+
+  /auth/mfa/verify:
+    post:
+      tags:
+        - Authentication
+      summary: Turn two-step login on with a first code
+      operationId: authTwoStepVerify
+      description: |
+        Errors: `invalid code`, `code already used` (400; wait for the next code).
+      security:
+        - bearerAuth: []
+      x-required-groups:
+        - staff_user
+        - owner_user
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required:
+                - code
+              properties:
+                code:
+                  type: string
+                  description: The 6 digits from the authenticator app (spaces allowed).
+            example: {code: '123456'}
+      responses:
+        '200':
+          description: Two-step login is on.
+          headers:
+            Cache-Control:
+              $ref: '#/components/headers/CacheControlNoStore'
+          content:
+            application/json:
+              schema:
+                type: object
+                required:
+                  - enabled
+                properties:
+                  enabled:
+                    type: boolean
+              example: {enabled: true}
+        '400':
+          $ref: '#/components/responses/AuthBadRequest'
+        '401':
+          $ref: '#/components/responses/AuthUnauthorized'
+        '403':
+          $ref: '#/components/responses/AuthForbidden'
+        '409':
+          description: Two-step login is already on. The running second step is never replaced.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+              example:
+                error: two_step_already_on
+        '429':
+          $ref: '#/components/responses/TwoStepTooManyRequests'
+        '502':
+          $ref: '#/components/responses/AuthBadGateway'
+
+  /auth/mfa/off:
+    post:
+      tags:
+        - Authentication
+      summary: Turn two-step login off
+      operationId: authTwoStepOff
+      description: |
+        Needs the password and a current code. Errors: `wrong password`,
+        `invalid code`, `code already used` (400).
+      security:
+        - bearerAuth: []
+      x-required-groups:
+        - staff_user
+        - owner_user
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required:
+                - password
+                - code
+              properties:
+                password:
+                  type: string
+                code:
+                  type: string
+                  description: The 6 digits from the authenticator app (spaces allowed).
+            example: {password: Example123!, code: '123456'}
+      responses:
+        '200':
+          description: Two-step login is off.
+          headers:
+            Cache-Control:
+              $ref: '#/components/headers/CacheControlNoStore'
+          content:
+            application/json:
+              schema:
+                type: object
+                required:
+                  - enabled
+                properties:
+                  enabled:
+                    type: boolean
+              example: {enabled: false}
+        '400':
+          $ref: '#/components/responses/AuthBadRequest'
+        '401':
+          $ref: '#/components/responses/AuthUnauthorized'
+        '403':
+          $ref: '#/components/responses/AuthForbidden'
+        '429':
+          $ref: '#/components/responses/TwoStepTooManyRequests'
         '502':
           $ref: '#/components/responses/AuthBadGateway'
 
@@ -15738,6 +15967,23 @@ components:
             $ref: '#/components/schemas/ErrorResponse'
           example:
             error: too many authentication attempts
+    TwoStepTooManyRequests:
+      description: |
+        Five wrong authenticator codes (or passwords, when turning it off) for
+        this user within 15 minutes, or Cognito throttled the attempt.
+      headers:
+        Cache-Control:
+          $ref: '#/components/headers/CacheControlNoStore'
+        Retry-After:
+          description: Seconds until the user's limit ends (only for that limit).
+          schema:
+            type: integer
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorResponse'
+          example:
+            error: too many attempts
     LoginTooManyRequests:
       description: |
         Too many failed sign-ins from this IP address (30 per 5 minutes, 100

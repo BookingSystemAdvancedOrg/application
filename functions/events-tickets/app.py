@@ -2040,8 +2040,16 @@ def _notify_seller(tenant_id, seller, count, ore, ev):
 
 
 def _refund_late(tenant_id, order, intent, reason="sold_out"):
-    """Paid after the hold expired and the seats are gone: the whole payment back."""
-    key, refused, result = et.order_key(tenant_id, order["orderId"]), int(order.get("stripeRefused") or 0), None
+    """Paid after the hold expired and the seats are gone: the whole payment back.
+    Read again first: the webhook and the sweep can work on the same payment
+    at once, and an order the other one just issued is never refunded."""
+    key, result = et.order_key(tenant_id, order["orderId"]), None
+    order = et.get(key) or order
+    if order["status"] in ("paid", "partly_refunded", "refunded"):
+        return "already_issued"
+    if order.get("lateRefundAt"):
+        return "ignored:late_refunded"
+    refused = int(order.get("stripeRefused") or 0)
     try:
         result = stripe.request("POST", "/v1/refunds", {"payment_intent": intent["id"],
                                                         "metadata": {"kind": "ticket", "tenantId": tenant_id,
@@ -2050,9 +2058,13 @@ def _refund_late(tenant_id, order, intent, reason="sold_out"):
                                 idempotency_key=_refund_key(f"ticket-late-{order['orderId']}", refused))
         _check_refund(result)
     except (stripe.StripeError, stripe.StripeUnavailable) as exc:
-        if _new_key_needed(exc):
-            _refund_refused(key, refused, result)
-        raise RuntimeError("late payment refund failed") from exc
+        if getattr(exc, "code", None) != "charge_already_refunded":  # that one: the guest has it all back already
+            if _new_key_needed(exc):
+                _refund_refused(key, refused, result)
+                if refused + 1 == REFUND_MAX_REFUSED:  # once, alarmed: nothing else tells anyone about this money
+                    logger.error(json.dumps({"event": "ticket.refund", "stripe": "stuck", "tenantId": tenant_id,
+                                             "orderId": order["orderId"], "attempts": refused + 1, "refused": True}))
+            raise RuntimeError("late payment refund failed") from exc
     at = et.now()
     et.table().update_item(Key=key, UpdateExpression="SET lateRefundAt = :at, #ttl = :ttl",
                            ExpressionAttributeNames={"#ttl": "ttl"},

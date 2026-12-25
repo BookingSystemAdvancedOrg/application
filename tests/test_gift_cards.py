@@ -1049,6 +1049,11 @@ def test_a_refund_that_fails_before_we_recorded_it_is_delivered_again(env):
         refund_failed(env, "re_fast", cardId=card_id, txId=R1)
     env.clock.value = NOW + timedelta(hours=1)  # the answer was lost: the owner still sees refundPending
     assert refund_failed(env, "re_fast", cardId=card_id, txId=R1)["result"] == "ignored:still_owed"
+    assert refund_failed(env, "re_fast", cardId=card_id, txId=R1)["result"] == "ignored:still_owed"
+    # the old key would repeat Stripe's first answer ("pending") for a refund that has failed since
+    env.stripe.fail = False
+    assert refund_card(env, card_id, R2)[0] == 200
+    assert [key for _, key in money(env)][-1] == f"giftcard-refund-{R1}-r1"
 
 
 # --- the same purchaseId with other content ---------------------------------------------------------

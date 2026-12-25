@@ -659,7 +659,7 @@ def _refund_failed(tenant_id, account, refund):
         if not done:
             created = int(refund.get("created") or 0)
             if gc.now().timestamp() - created > REFUND_RECORD_SECONDS:
-                return "ignored:still_owed"  # its answer was lost: the card shows refundPending, the owner sends it again
+                return _lost_refund_failed(tenant_id, card_id, meta["txId"], refund_id)
             raise RuntimeError("the refund is not recorded yet")  # Stripe was faster than our own write: again later
         if done not in (refund_id, "missing"):
             return "ignored:replaced"
@@ -684,6 +684,23 @@ def _refund_failed(tenant_id, account, refund):
                                ExpressionAttributeValues={":ids": {refund_id}})
         raise
     return "flagged:refund_failed"
+
+
+def _lost_refund_failed(tenant_id, card_id, tx_id, refund_id):
+    """A failed refund whose first answer never reached us: still owed (the card shows refundPending). Counted as
+    refused, so the owner's next try has a new key: the old one would repeat Stripe's first, good answer."""
+    try:
+        gc.table().update_item(Key=gc.tx_key(tenant_id, card_id, tx_id),
+                               UpdateExpression="ADD stripeRefused :one, refusedRefundIds :ids",
+                               ConditionExpression="attribute_exists(PK) AND attribute_not_exists(stripeRefundId) AND "
+                                                   "(attribute_not_exists(refusedRefundIds) "
+                                                   "OR NOT contains(refusedRefundIds, :id))",
+                               ExpressionAttributeValues={":one": 1, ":ids": {refund_id}, ":id": refund_id})
+    except ClientError as exc:
+        if not dynamo.conditional_failed(exc):
+            raise
+        raise RuntimeError("the refund was recorded meanwhile") from exc  # the next delivery sees which one counts
+    return "ignored:still_owed"
 
 
 def _notify_refund_failed(tenant_id, card, amount):

@@ -1642,6 +1642,34 @@ def test_a_late_refund_stripe_answers_as_failed_is_sent_again_with_a_new_key(env
     assert [r["key"] for r in env.stripe.refunds()] == [late, f"{late}-r1"]
 
 
+def _late_refund_answers(env, monkeypatch, **error):
+    published(env)
+    buy(env, qty=4)
+    env.clock.value = NOW + timedelta(minutes=16)
+    env.api.handler({"job": "sweep"})
+    buy(env, order_id="01ORDERLATERAAAAAAAAAAAAAA", qty=4)
+
+    def request(method, path, params=None, **kw):
+        if path == "/v1/refunds":
+            raise stripe.StripeError(400, error)
+        return env.stripe(method, path, params, **kw)
+    monkeypatch.setattr(stripe, "request", request)
+
+
+def test_a_late_payment_refunded_by_hand_in_stripe_is_done(env, monkeypatch):
+    _late_refund_answers(env, monkeypatch, code="charge_already_refunded")
+    assert pay(env)["result"] == "refunded:sold_out" and order_row(env)["lateRefundAt"]
+    assert pay(env)["result"] == "ignored:late_refunded"
+
+
+def test_a_late_refund_stripe_keeps_refusing_is_alarmed_once(env, monkeypatch, caplog):
+    _late_refund_answers(env, monkeypatch, code="balance_insufficient")
+    for _ in range(env.api.REFUND_MAX_REFUSED + 2):
+        with pytest.raises(RuntimeError):
+            pay(env)
+    assert len([r for r in caplog.records if r.levelname == "ERROR" and '"stuck"' in r.getMessage()]) == 1
+
+
 def test_full_refund_in_stripe_voids_and_own_refund_ignored(env):
     sold(env)
     order = env.table.get_item(Key=et.order_key(TENANT_A, "01ORDERAAAAAAAAAAAAAAAAAAA"))["Item"]

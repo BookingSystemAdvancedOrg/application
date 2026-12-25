@@ -84,6 +84,9 @@ ADR: `infrastructure/docs/adr/ADR-K-events-tickets.md`. Contract:
   Stripe answers as `failed` or `canceled` at once is still owed instead:
   the next try has a new key (`-r<n>`), and its event is ignored
   (`refusedRefundIds`).
+- A late payment's refund reads the order again first (webhook and sweep can
+  meet: an issued order is never refunded), counts `charge_already_refunded`
+  as done, and logs the same `stuck` line once after 6 refusals.
 - A transaction that only collides with other writes (`TransactionConflict`)
   is sent up to 5 times; then checkout answers 409 `changed_retry` and the
   webhook fails so Stripe delivers again, never a refund.

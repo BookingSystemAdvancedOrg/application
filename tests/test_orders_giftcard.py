@@ -458,7 +458,32 @@ def test_the_guests_page_says_the_restaurant_pays_back(env, monkeypatch):
     install_hook(monkeypatch, "gift-cards", "checkout.giftcard", _void)
     set_status(env, body["orderId"], "cancelled")
     page = body_of(env["m"]["get"].handler(status_event(body["orderId"], body["statusToken"]), None))
-    assert page["refundIssue"] is True and "giftCard" not in page
+    assert page["refundIssue"] is True
+    assert page["giftCard"] == {"last4": page["giftCard"]["last4"], "debitedOre": TOTAL, "refundedOre": 0}
+
+
+def test_the_guests_page_says_what_each_card_paid_and_got_back(env, monkeypatch):
+    oid, _ = _paid_gift_order(env, monkeypatch, 10000)
+    token = o.status_token(stored(env, oid))
+
+    def page():
+        return body_of(env["m"]["get"].handler(status_event(oid, token), None))
+    last4 = stored(env, oid)["giftCard"]["last4"]
+    assert page()["giftCard"] == {"last4": last4, "debitedOre": 10000}
+    assert page()["totalAmount"] == TOTAL
+    result = body_of(set_status(env, oid, "cancelled"))
+    assert page()["giftCard"] == {"last4": last4, "debitedOre": 10000, "refundedOre": 10000}
+    assert result["giftCard"]["refundedAt"]  # staff keep the whole record
+
+
+def test_the_guest_view_hides_an_unpaid_gift_card_part_and_the_restaurants_debt():
+    item = {"orderId": "o", "locationId": "l", "status": "cancelled", "mode": "pickup", "totalAmount": 30000,
+            "giftCard": {"cardId": "c", "last4": "4321", "debitedOre": 20000, "refundedOre": 0,
+                         "refundedAt": "2026-12-25T10:00:00Z", "unreturnedOre": 20000}}
+    assert o.guest_view(item)["giftCard"] == {"last4": "4321", "debitedOre": 20000, "refundedOre": 0}
+    assert "giftCard" not in o.guest_view({**item, "status": "failed"})
+    assert "giftCard" not in o.guest_view({**item, "giftCard": None})
+    assert o.staff_view(item)["giftCard"]["unreturnedOre"] == 20000
 
 
 def test_a_normal_cancel_owes_the_guest_nothing(env, monkeypatch):

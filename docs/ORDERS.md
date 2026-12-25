@@ -135,7 +135,9 @@ voided meanwhile puts nothing back on the card (`giftCard.refundedOre` 0).
 `giftCard.unreturnedOre` is what the restaurant pays the guest by hand: the
 `order_gift_card_unreturned` notice e-mails the restaurant once, the guest's
 messages say the restaurant pays it back, and the status page gets
-`refundIssue: true`.
+`refundIssue: true`, never `unreturnedOre`. The page's own `giftCard` is
+{last4, debitedOre, refundedOre?}: what the gift card paid of `totalAmount`
+(the payment method paid the rest) and what went back to it.
 
 **A payment the guest left** (a cancelled Swish payment): while the
 Checkout Session is open, `GET .../order-status/{orderId}` answers

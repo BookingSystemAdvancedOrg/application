@@ -12169,6 +12169,20 @@ components:
           type: string
         paidWith:
           $ref: '#/components/schemas/PaidWith'
+        giftCard:
+          type: object
+          description: >-
+            Paid (partly) with a gift card: debitedOre of totalAmount came
+            from the card ending in last4, the payment method in paidWith
+            paid the rest. Absent without a gift card and on a failed order.
+          properties:
+            last4: {type: string}
+            debitedOre: {type: integer, description: öre}
+            refundedOre:
+              type: integer
+              description: >-
+                Put back on the gift card when the order was cancelled (öre);
+                0 when the card was void (refundIssue is then true).
         refundIssue:
           type: boolean
           description: >-

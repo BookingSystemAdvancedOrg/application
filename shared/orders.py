@@ -721,6 +721,11 @@ def _lines_view(item):
                                   "allergy", "options") if k in line} for line in item.get("lines") or []]
 
 
+# unreturnedOre is the restaurant's to do: the guest gets refundIssue instead.
+GUEST_GIFT_FIELDS = ("last4", "debitedOre", "refundedOre")
+STAFF_GIFT_FIELDS = (*GUEST_GIFT_FIELDS, "refundedAt", "unreturnedOre")
+
+
 def guest_view(item, location=None):
     view = {
         "orderId": item["orderId"],
@@ -746,6 +751,9 @@ def guest_view(item, location=None):
         "language": item.get("language", "sv"),
         # How it was paid (Swish, Klarna, Apple Pay, "Visa ****4242"...).
         "paidWith": payment_methods.view(item.get("paidWith")),
+        # The gift card's part of totalAmount; the card paid the rest. A failed
+        # order took nothing (its debit is given back).
+        "giftCard": _gift_view(item.get("giftCard"), GUEST_GIFT_FIELDS) if item["status"] != FAILED else None,
         # A refund came back to the restaurant (refund.failed), or the gift card
         # of a cancelled order is void: the site then says the restaurant pays
         # back another way, never a method promise.
@@ -769,10 +777,10 @@ def _refund_view(record):
     return view
 
 
-def _gift_view(gift):
+def _gift_view(gift, fields=STAFF_GIFT_FIELDS):
     if not isinstance(gift, dict):
         return None
-    return {k: gift[k] for k in ("last4", "debitedOre", "refundedOre", "refundedAt", "unreturnedOre") if k in gift}
+    return {k: gift[k] for k in fields if k in gift}
 
 
 def staff_view(item):

@@ -139,7 +139,7 @@ Slot Occupancy table:
 
 | Key | Item |
 |---|---|
-| `LOCATION#<l>` / `SLOT#<date>#<s>-<e>#<table>` | hold per booked table (`reservationId`, `ttl` = end). Exactly the rows availability excludes. |
+| `LOCATION#<l>` / `SLOT#<date>#<s>-<e>#<table>` | hold per booked table (`reservationId`, `ttl` = end). Exactly the rows availability excludes. Two rows when the booking runs past midnight ("Past midnight"). |
 | `LOCATION#<l>` / `LOCK#<date>#<table>` | lock counter (`version`) |
 
 `ttl` on a booking = visit end + `RESERVATION_RETENTION_DAYS` (default 395,
@@ -521,7 +521,8 @@ retry a failed charge, refund (owner), and new phone / walk-in bookings.
 
 Bookings start on the clock's half hours (14:00, 14:30 - never 14:02),
 every 30 minutes inside opening hours, with the whole booking before
-closing (a booking that runs to midnight is stored as ending 23:59, one
+closing (also when closing is after midnight, see "Past midnight"; a booking
+that runs exactly to midnight is stored as ending 23:59, one
 minute under its rule: 22:00 with two hours is 22:00-23:59) and no start later than `lastSeatingMinutes` before it (`shared/availability.py`, `SLOT_STEP_MINUTES`). A booking must
 start at least 30 minutes from now (`LEAD_TIME`) - online, by phone and
 when staff move a booking to another time. At 13:32 the first bookable
@@ -530,7 +531,8 @@ start is 14:30. Exceptions, all staff-only:
 - a walk-in (the guest is there) sits down now: its start is the local time
   rounded down to 5 minutes (12:38 -> 12:35), whatever the opening hours,
   special days, lead time or last seating. Its length is the booking time
-  rule of that minute, ending at 23:59 at the latest, on tables free from
+  rule of that minute, past midnight only on an evening open past it (else it
+  ends 23:59), on tables free from
   that start until the end; a clock change inside it leaves no slot.
   `?walkIn=true` on GET availability returns exactly that slot and POST
   manual with `source: walk_in` accepts it or one up to 10 minutes older,
@@ -555,6 +557,42 @@ Manual table blocks (block-table) use the same half-hour starts. Holds
 are checked by interval overlap and serialised by the per-table lock, so
 overlapping half-hour starts can never double-book a table.
 
+## Past midnight
+
+Open 18:00 to 02:00 with two hour bookings: 22:30, 23:00 and 23:30 are
+offered and end 00:30, 01:00 and 01:30.
+
+- **One booking, one date.** A booking belongs to the date it starts: its
+  key, the day list, statistics and messages use that date. `endTime` at or
+  before `startTime` is on the next date; `endsAt` is the real instant. A
+  start after midnight belongs to the new date, as before.
+- **Two slot rows, two locks.** 22:30-00:30 on the 20th claims
+  `SLOT#<20th>#22:30-23:59#<table>` and `SLOT#<21st>#00:00-00:30#<table>` and
+  bumps the table's lock on both dates, in the booking's one transaction
+  (`slot_rows`, `read_locks`, `bump_locks` in shared/reservations.py). Every
+  writer reads the locks of both dates first, then the rows
+  (`availability.context_occupancies`). So availability under either date
+  excludes the table, and two writers that overlap on either side of midnight
+  always meet on a lock: one gets 409 `table_taken`. Cancel, no-show, leaving,
+  expiry, moves and extensions give back or swap both rows together. A manual
+  block's two rows name each other in `otherRow`; unblocking either removes both.
+- **Bookings from before** (cut at 23:59, one row) stay as they are and need
+  no migration: 23:59 is still how an end at midnight is stored. Each row on its
+  own has the old format, so a release before this one reads the rows of either
+  date and never double-books. It cannot release a booking that ends past
+  midnight, though (both rows stay until their `ttl`): fix forward, do not
+  roll back while such bookings are ahead.
+- **Clock changes.** A booking keeps its real length. It may end in the
+  repeated hour (its first pass) or on the minute the clocks jump forward; one
+  that would run across the change is not offered.
+- **New floor plan.** A plan takes over at midnight. On the evening before, a
+  booking that runs past it is offered only the tables both plans have. A
+  drop-in with no such table ends 23:59.
+- **Closing.** Guests, staff and blocks stay within closing time. Hours
+  after midnight follow `closed_hours` and the special days of both dates.
+- `GET table-order tabs` carries `eveningClosesAt` (UTC) while tonight's
+  hours pass midnight: how far the admin offers to extend a stay.
+
 ## Booking length and extension
 
 `bookingTimeRules` on the location (`shared/booking_rules.py`, edited in
@@ -578,9 +616,11 @@ the admin's Inställningar > Profil "Bokningstid"):
   the party keeps the booking's own end; a move to another time takes the
   rule of that time.
 - **Extension (staff only).** `PATCH .../reservations/{r}` `{endTime,
-  overrideRule?}` for `reserved`/`arrived`: 15-minute steps (or 23:59), at least 15
+  overrideRule?}` for `reserved`/`arrived`: 15-minute steps (or 23:59), an end
+  at or before the start is on the next date, at least 15
   minutes long, never past closing (`after_closing`; a walk-in or a party seated from
-  the waitlist may pass it, and its quarters may also count from its own start), free on every table
+  the waitlist may pass it, over midnight only on an evening open past it and to 06:00,
+  and its quarters may also count from its own start), free on every table
   of the booking (`table_taken`). Longer than the rule needs the rule to
   allow it (`not_extendable`), within its max (`extension_too_long`) and not
   into a window without extension (`window_not_extendable`); staff may
@@ -596,7 +636,7 @@ the admin's Inställningar > Profil "Bokningstid"):
 - `gracePeriodHours` must stay shorter than the shortest booking length.
 - Availability slots carry `durationMinutes`, `extendable` and `ruleName`;
   so do the hold and the guest view. Manual blocks (block-table) take the
-  same length as a booking starting then, to midnight stored as 23:59 too.
+  same length as a booking starting then, past midnight or to it (23:59) too.
 
 ## Online table rules
 

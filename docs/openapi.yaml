@@ -1589,7 +1589,10 @@ paths:
         effective for the slot's whole interval. When a replacement layout has a scheduled cutover, a slot
         ending at or before the cutover uses the current layout and a slot
         starting at or after the cutover uses the replacement. A slot that
-        crosses the cutover is rejected with `409`. Ambiguous, nonexistent,
+        crosses the cutover is rejected with `409`, except one that runs past
+        midnight on a table both layouts have. A block that runs past midnight
+        (`endTime` at or before the start time) holds the table on both dates;
+        removing it from either date removes all of it. Ambiguous, nonexistent,
         and UTC-offset-transition-crossing local intervals are rejected.
 
         Creating a block reads layout activation state consistently before
@@ -9748,6 +9751,11 @@ components:
         serverTime:
           type: string
           format: date-time
+        eveningClosesAt:
+          type: string
+          format: date-time
+          description: When tonight's opening hours end (UTC), only while they run past midnight. Absent means a stay
+            can be extended to midnight at most.
         tabs:
           type: array
           items:
@@ -10743,7 +10751,8 @@ components:
           pattern: '^(?:[01]\d|2[0-3]):[0-5]\d$'
           description: |
             Extend or shorten a reserved/arrived booking (on its own, with
-            no other change). 15-minute steps (or 23:59), at least 15 minutes, never
+            no other change). An end at or before the start time is on the
+            next date (00:00 is stored as 23:59). 15-minute steps (or 23:59), at least 15 minutes, never
             past closing, free on every table. Longer than the rule needs the
             rule to allow it, within its maxExtensionMinutes and not into a
             window without extension; otherwise 409 `not_extendable`,
@@ -13292,6 +13301,7 @@ components:
         endTime:
           type: string
           pattern: '^(?:[01]\d|2[0-3]):[0-5]\d$'
+          description: At or before `startTime` means the next date (23:30 to 01:30). An end at midnight is 23:59.
         durationMinutes:
           type: integer
           description: Booking length for this start (its booking time rule).

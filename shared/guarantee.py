@@ -34,6 +34,7 @@ stripeCustomerId, setupIntentId, stripePaymentMethodId, payment = {kind,
 status, amount, attempt, paymentIntentId, error, chargedAt, refundedAmount}.
 """
 
+import time
 from datetime import timedelta
 from decimal import Decimal
 
@@ -70,6 +71,10 @@ RESEND_MIN_MINUTES = 3
 # A fee Stripe could not answer for is sent again with the same idempotency
 # key for this long; Stripe forgets a key after 24 hours.
 FEE_RETRY = timedelta(hours=23)
+# A charge younger than this may still be running where it was started, and
+# retry_fees stops asking after this long: the job has other work to do.
+FEE_RUNNING = timedelta(minutes=2)
+FEE_RETRY_SECONDS = 5
 
 # payment.status
 PAY_PENDING = "pending"          # charge started / outcome unknown - retry is safe
@@ -777,13 +782,19 @@ def run_charge(item, kind, now, actor, amount=None):
         if (fresh.get("payment") or {}).get("status") not in (PAY_SUCCEEDED, PAY_REFUNDED):
             raise
         return fresh
+    # Before Stripe is asked, so that a function stopped in the middle of the
+    # call leaves its fee to retry_fees too (which also removes the row).
+    dynamo.table(r.reservation_table()).put_item(Item={
+        "PK": r.location_pk(item["locationId"]), "SK": f"FEE#{item['reservationId']}",
+        "reservationId": item["reservationId"], "tenantId": item["tenantId"], "startedAt": r.iso(now),
+        "ttl": int((now + timedelta(days=7)).timestamp())})
+    return _charge_and_record(item, kind, now, actor)
+
+
+def _charge_and_record(item, kind, now, actor):
     try:
         pay_status, intent_id, error = charge(item, kind)
     except stripe.StripeUnavailable:
-        dynamo.table(r.reservation_table()).put_item(Item={
-            "PK": r.location_pk(item["locationId"]), "SK": f"FEE#{item['reservationId']}",
-            "reservationId": item["reservationId"], "tenantId": item["tenantId"],
-            "ttl": int((now + timedelta(days=7)).timestamp())})
         return item
     try:
         return record_outcome(item, kind, pay_status, intent_id, error, now, actor)
@@ -794,13 +805,17 @@ def run_charge(item, kind, now, actor, amount=None):
 
 
 def retry_fees(location_id, now):
-    """Charges the location's fees that Stripe could not answer for (their
-    FEE# marker rows), called by reservation-reminders. After FEE_RETRY the
-    fee is recorded as failed: the restaurant is told and can charge again."""
+    """Charges the location's fees that Stripe could not answer for (found by
+    their FEE# marker rows), called by reservation-reminders. After FEE_RETRY
+    the fee is recorded as failed: the restaurant is told and can charge
+    again. The rows of settled fees are removed."""
     table = dynamo.table(r.reservation_table())
     markers = table.query(KeyConditionExpression=Key("PK").eq(r.location_pk(location_id))
                           & Key("SK").begins_with("FEE#")).get("Items") or []
+    stop_at = time.monotonic() + FEE_RETRY_SECONDS
     for marker in markers:
+        if now - r.parse_iso(marker["startedAt"]) < FEE_RUNNING:
+            continue
         try:
             item = r.load(location_id, marker["reservationId"])
         except r.NotFound:
@@ -811,9 +826,10 @@ def retry_fees(location_id, now):
         if payment.get("status") == PAY_PENDING and item["status"] in (
                 _BASE_STATUS[kind], _FINAL_STATUS[(kind, False)]):
             if now - r.parse_iso(payment["startedAt"]) < FEE_RETRY:
-                item = run_charge(item, kind, now, "system", int(payment["amount"]))
-                if item["payment"]["status"] == PAY_PENDING:
-                    return  # Stripe still does not answer: the next run goes on
+                if time.monotonic() >= stop_at:
+                    return  # Stripe is slow: the next run goes on
+                if _charge_and_record(item, kind, now, "system")["payment"]["status"] == PAY_PENDING:
+                    continue  # still no answer for this one: the next run asks again
             else:
                 try:
                     record_outcome(item, kind, PAY_FAILED, payment.get("paymentIntentId"),

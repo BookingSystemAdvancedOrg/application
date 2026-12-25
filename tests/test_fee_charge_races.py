@@ -201,5 +201,57 @@ def test_a_guest_who_came_after_all_is_not_charged(g, waiting):
 def test_the_reminder_job_retries_waiting_fees(g, waiting, monkeypatch):
     monkeypatch.setenv("STRIPE_SECRET_ARN", "arn:stripe")
     g["stripe"].charge = "succeeded"
+    g["clock"].value += timedelta(minutes=15)
     load("reservation-reminders", "fee_reminders").handler({}, None)
     assert stored(g, waiting)["status"] == "no_show_charged"
+
+
+def test_the_retry_only_needs_the_rights_the_job_has(g, waiting, monkeypatch):
+    """reservation-reminders may not PutItem on the reservation table: a retry Stripe does not answer
+    writes nothing, and it keeps who started the fee."""
+    before = stored(g, waiting)
+    table = r.dynamo.table(r.reservation_table())
+    monkeypatch.setattr(type(table), "put_item", lambda *a, **k: pytest.fail("PutItem"), raising=False)
+    guarantee.retry_fees(LOC_A, g["clock"].value + timedelta(minutes=15))
+    assert stored(g, waiting) == before and len(markers_of_fees()) == 1
+
+
+def test_a_function_stopped_during_the_stripe_call_leaves_its_fee_to_the_job(g, monkeypatch):
+    rid, item = no_show(g)
+    failing(g, monkeypatch, KeyboardInterrupt())  # the Lambda timeout: nothing after the call runs
+    with pytest.raises(KeyboardInterrupt):
+        charge(g, item)
+    monkeypatch.setattr(stripe_client, "request", g["stripe"])
+    guarantee.retry_fees(LOC_A, g["clock"].value + timedelta(minutes=1))  # it may still be running
+    assert stored(g, rid)["payment"]["status"] == "pending" and len(markers_of_fees()) == 1
+    guarantee.retry_fees(LOC_A, g["clock"].value + timedelta(minutes=15))
+    assert stored(g, rid)["status"] == "no_show_charged" and markers_of_fees() == []
+
+
+def test_one_fee_without_an_answer_does_not_hold_up_the_others(g, monkeypatch):
+    waiting_ids = []
+    g["stripe"].charge = "unavailable"
+    now = START + timedelta(minutes=30)
+    for _ in range(2):
+        g["clock"].value = now - timedelta(days=3)
+        rid, _ = confirmed_booking(g)
+        g["clock"].value = now
+        assert staff_status(g, rid, "no_show")["statusCode"] == 200
+        waiting_ids.append(rid)
+    stuck, other = sorted(waiting_ids)
+    g["stripe"].charge = "succeeded"
+    fake = g["stripe"]
+
+    def request(method, path, *args, **kwargs):
+        if kwargs.get("idempotency_key") == f"no_show-{stuck}-1":
+            raise stripe_client.StripeUnavailable("idempotency key already used")
+        return fake(method, path, *args, **kwargs)
+    monkeypatch.setattr(stripe_client, "request", request)
+    guarantee.retry_fees(LOC_A, now + timedelta(minutes=15))
+    assert stored(g, stuck)["payment"]["status"] == "pending" and stored(g, other)["status"] == "no_show_charged"
+    assert [m["reservationId"] for m in markers_of_fees()] == [stuck]
+
+    monkeypatch.setattr(guarantee, "FEE_RETRY_SECONDS", 0)  # out of time: nothing more is asked
+    monkeypatch.setattr(stripe_client, "request", lambda *a, **k: pytest.fail("Stripe asked"))
+    guarantee.retry_fees(LOC_A, now + timedelta(minutes=30))
+    assert len(markers_of_fees()) == 1

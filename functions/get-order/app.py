@@ -4,7 +4,9 @@ TRIGGER:
     API Gateway -- Auth: NONE (guests)
     GET /locations/{locationId}/ordering[?table=<QR code>]
         Can the guest order right now: {open, reason, pickup, prepMinutes,
-        lastOrderAt, pausedUntil}. QR ordering at the table is off (owner
+        lastOrderAt, pausedUntil, pickupTimes}. pickupTimes: the times
+        later today the guest can choose (UTC), also while closed or
+        paused. QR ordering at the table is off (owner
         decision 2026-11-17): ?table= from an old printed QR code answers
         410 table_ordering_off with a guest text that sends them to the till.
     GET /locations/{locationId}/order-status/{orderId}
@@ -51,7 +53,11 @@ def _ordering(event):
         raise ValueError(f"unsupported query parameters: {', '.join(unknown)}")
     if "table" in params:
         return o.table_ordering_off()
-    return http.respond(200, o.availability(ctx.location, ctx.tenant, o.now_utc()))
+    now = o.now_utc()
+    return http.respond(200, {
+        **o.availability(ctx.location, ctx.tenant, now),
+        "pickupTimes": [o.iso(at) for at in o.pickup_times(ctx.location, ctx.tenant, now)],
+    })
 
 
 def _status(event):

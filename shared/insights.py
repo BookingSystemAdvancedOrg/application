@@ -317,10 +317,11 @@ def _order(row, item, tz):
     # partly_refunded (owner refund of part of a kept order): still an order, revenue less the refund
     if item.get("paymentStatus") not in ("paid", "partly_refunded") or item.get("status") in NOT_AN_ORDER:
         return
-    created = _parse_iso(item.get("createdAt"))
+    created, pickup = _parse_iso(item.get("createdAt")), _parse_iso(item.get("pickupAt"))
     if not created:
         return
-    hour = str(created.astimezone(tz).hour)
+    # An order for later is the kitchen's work at its pickup time, not when it was placed.
+    hour = str((pickup or created).astimezone(tz).hour)
     cell = row["o"].setdefault(hour, {"n": 0, "rev": 0, "tbl": 0, "pk": 0, "tn": 0, "prep": 0, "prepN": 0, "late": 0})
     gross = _int(item.get("totalAmount"))
     total = max(gross - _int((item.get("refund") or {}).get("amount")), 0)
@@ -332,6 +333,9 @@ def _order(row, item, tz):
     else:
         cell["pk"] += total
     confirmed, ready = _parse_iso(item.get("confirmedAt")), _parse_iso(item.get("readyAt"))
+    if confirmed and pickup:
+        start = pickup - timedelta(minutes=_int(item.get("prepMinutes")) or 20)
+        confirmed = max(confirmed, min(start, _parse_iso(item.get("preparingAt")) or start))
     if confirmed and ready and ready >= confirmed:
         cell["prep"] += round((ready - confirmed).total_seconds() / 60)
         cell["prepN"] += 1

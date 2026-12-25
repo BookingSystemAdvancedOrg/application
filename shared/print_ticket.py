@@ -154,6 +154,21 @@ def _tz(location):
         return ZoneInfo("Europe/Stockholm")
 
 
+def _times(t, placed, ready, pickup):
+    """"HÄMTAS 18:00" big for an order for later, then "Beställd 10:02". The
+    ready time ("klar ca") for one as soon as possible, or when the chosen
+    time could not be kept."""
+    if pickup:
+        t.line(f"HÄMTAS {pickup:%H:%M}", bold=True, big=True, center=True)
+    when = [f"Beställd {placed:%H:%M}"] if placed else []
+    if ready and not (pickup and ready <= pickup):
+        when.append(f"klar ca {ready:%H:%M}")
+    if when:
+        t.line(", ".join(when))
+    if placed:
+        t.line(f"{placed:%Y-%m-%d}")
+
+
 def order_ticket(order, location, *, width=80, copy=False, retry=False, fmt="star"):
     """The kitchen ticket for a paid order. `copy`: printed again on request
     ("Skriv ut igen"); `retry`: an earlier attempt may have printed already."""
@@ -173,16 +188,8 @@ def order_ticket(order, location, *, width=80, copy=False, retry=False, fmt="sta
     else:
         t.line("AVHÄMTNING", bold=True, big=True, center=True)
     placed = _local(order.get("confirmedAt") or order.get("createdAt"), tz)
-    ready = _local(order.get("readyEstimate"), tz)
-    when = []
-    if placed:
-        when.append(f"Beställd {placed:%H:%M}")
-    if ready and order.get("mode") != "table":
-        when.append(f"klar ca {ready:%H:%M}")
-    if when:
-        t.line(", ".join(when))
-    if placed:
-        t.line(f"{placed:%Y-%m-%d}")
+    ready = None if order.get("mode") == "table" else _local(order.get("readyEstimate"), tz)
+    _times(t, placed, ready, _local(order.get("pickupAt"), tz))
     t.rule()
     for line in order.get("lines") or []:
         t.item(int(line.get("quantity") or 1), clean(line.get("name")))
@@ -384,14 +391,8 @@ def station_ticket(ticket, order, location, *, width=80, copy=False, retry=False
         t.line(f"#{ticket['number']}", bold=True, big=True, center=True)
     t.line(_where(ticket.get("mode"), ticket.get("tableLabel")), bold=True, big=True, center=True)
     placed = _local(ticket.get("placedAt") or ticket.get("createdAt"), tz)
-    ready = _local(ticket.get("readyEstimate"), tz)
-    when = [f"Beställd {placed:%H:%M}"] if placed else []
-    if ready and ticket.get("mode") != "table":
-        when.append(f"klar ca {ready:%H:%M}")
-    if when:
-        t.line(", ".join(when))
-    if placed:
-        t.line(f"{placed:%Y-%m-%d}")
+    ready = None if ticket.get("mode") == "table" else _local(ticket.get("readyEstimate"), tz)
+    _times(t, placed, ready, _local(ticket.get("pickupAt"), tz))
     _entries(t, ticket, allergy)
     notes = clean(ticket.get("notes"))
     if notes:

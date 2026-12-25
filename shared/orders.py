@@ -40,6 +40,11 @@ Location policy (location item, ``ordering``, edited by the owner):
     lastOrderMinutes 0-120  stop taking orders this long before closing
 Staff can pause ordering for a while (``orderingPausedUntil`` on the
 location) when the kitchen is full.
+
+Pickup later the same day (``pickupAt`` on the order, optional): one of
+``pickup_times``. The kitchen starts at ``kitchen_at`` (pickupAt less
+prepMinutes): until then the order waits. Without pickupAt an order is for
+as soon as possible.
 """
 
 import base64
@@ -71,6 +76,10 @@ CHECKOUT_MINUTES = 30
 # so it is recorded and a reserved gift card part is given back.
 PENDING_TTL_MINUTES = 4 * 24 * 60
 MAX_PAUSE_MINUTES = 240
+PICKUP_STEP_MINUTES = 15
+# The guest fills in the form and pays, and the kitchen presses "Påbörja", a few minutes after the time
+# was offered or the ticket came: the chosen time still holds this much later.
+PICKUP_GRACE = timedelta(minutes=10)
 
 PICKUP = "pickup"
 TABLE = "table"  # past QR table orders only; new orders cannot use it
@@ -363,6 +372,66 @@ def require_open(location, tenant_row, mode, now):
     return policy_of(location)
 
 
+def pickup_times(location, tenant_row, now, *, grace=timedelta(0)):
+    """The times today (aware UTC, 15 minute steps on the wall clock) a guest
+    can choose to collect at: the kitchen, starting prepMinutes before, starts
+    while open, not before now and not during a pause, and the time is at the
+    last order at the latest. Also while closed or paused right now, so lunch
+    can be ordered in the morning."""
+    policy = policy_of(location)
+    if not policy or not stripe_account(tenant_row, location):
+        return []
+    prep = timedelta(minutes=policy["prepMinutes"])
+    earliest = max(now - grace, paused_until(location, now) or now - grace) + prep
+    local = local_now(location, now)
+    midnight = local.replace(hour=0, minute=0, second=0, microsecond=0, fold=0)
+    times = []
+    for opens, closes in _spans_today(location, local):
+        first = max(opens + policy["prepMinutes"], 0)
+        first += -first % PICKUP_STEP_MINUTES
+        for minute in range(first, min(closes - policy["lastOrderMinutes"], 1439) + 1, PICKUP_STEP_MINUTES):
+            at = (midnight + timedelta(minutes=minute)).astimezone(timezone.utc)
+            if at >= earliest and at not in times:  # twice when the clock skips an hour
+                times.append(at)
+    return times
+
+
+def require_pickup_time(location, tenant_row, mode, raw, now):
+    """The guest's pickupAt as aware UTC. ValueError when it is not a time;
+    Closed when nothing can be ordered or that time cannot be kept."""
+    try:
+        wanted = menu.parse_utc(raw)
+    except ValueError:
+        raise ValueError("pickupAt must be a UTC date-time ending in Z") from None
+    state = availability(location, tenant_row, now)
+    if state.get("reason") in ("disabled", "no_payments"):
+        raise Closed(f"ordering_{state['reason']}")
+    if not state.get(mode):
+        raise Closed(f"ordering_{mode}_off")
+    if wanted not in pickup_times(location, tenant_row, now, grace=PICKUP_GRACE):
+        raise Closed("pickup_time_unavailable")
+    return wanted
+
+
+def _prep(item):
+    return timedelta(minutes=int(item.get("prepMinutes") or 20))
+
+
+def kitchen_at(item):
+    """When the kitchen starts on an order for later (aware UTC), or None."""
+    return parse_iso(item["pickupAt"]) - _prep(item) if item.get("pickupAt") else None
+
+
+def ready_estimate(item, now):
+    """When an order the kitchen can start on now is ready: the guest's
+    chosen time, or now + prepMinutes without one or when it can no longer
+    be kept (paid or started too late)."""
+    soonest = now + _prep(item)
+    if item.get("pickupAt") and soonest <= parse_iso(item["pickupAt"]) + PICKUP_GRACE:
+        return item["pickupAt"]
+    return iso(soonest)
+
+
 # --- VAT -----------------------------------------------------------------------------
 
 def vat_rate(alcohol, mode, on_date):
@@ -476,11 +545,11 @@ def _price_ore(value):
     return int(ore)
 
 
-def price_lines(location_id, wanted, mode, on_date, *, timezone_name):
+def price_lines(location_id, wanted, mode, on_date, *, timezone_name, at=None):
     """Reads the dishes from the menu and prices the order. Unknown,
     inactive or out-of-schedule dishes, and dishes outside their serving
-    periods (own, else the category's) now in the location's
-    ``timezone_name``, ->
+    periods (own, else the category's) now (or ``at``, the pickup time) in
+    the location's ``timezone_name``, ->
     ValueError("menu_item_unavailable").
     The location's categories row comes in the same read: each line keeps
     its category's name, so the kitchen routing can send a category that
@@ -506,7 +575,7 @@ def price_lines(location_id, wanted, mode, on_date, *, timezone_name):
         raise ClientError({"Error": {"Code": "ProvisionedThroughputExceededException",
                                      "Message": "menu read incomplete"}}, "BatchGetItem")
     category_names = menu.category_names(categories_row)
-    now = now_utc()
+    now = at or now_utc()
     lines = []
     for item_id, quantity, *rest in wanted:
         item = found.get(item_id)
@@ -670,6 +739,8 @@ def guest_view(item, location=None):
         "customerName": item.get("customerName"),
         "createdAt": item.get("createdAt"),
         "confirmedAt": item.get("confirmedAt"),
+        # The guest's chosen time later the same day; absent = as soon as possible.
+        "pickupAt": item.get("pickupAt"),
         "readyEstimate": item.get("readyEstimate"),
         "readyAt": item.get("readyAt"),
         "language": item.get("language", "sv"),
@@ -706,7 +777,10 @@ def _gift_view(gift):
 
 def staff_view(item):
     view = guest_view(item)
+    kitchen = kitchen_at(item)
     view.update({
+        # Until then an order for later waits: its ticket shows and prints at this time.
+        "kitchenAt": iso(kitchen) if kitchen else None,
         "date": item.get("date"),
         "customerPhone": item.get("customerPhone"),
         "customerEmail": item.get("customerEmail"),

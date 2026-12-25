@@ -5171,8 +5171,14 @@ paths:
         follow the item onto its station's kitchen ticket. Prices and VAT are taken from the menu,
         never from the request. Alcohol can't be ordered for pickup. A dish
         that is switched off, outside its schedule or outside its serving
-        periods (its own, else its category's) at the time of the request answers 400
-        `menu_item_unavailable`.
+        periods (its own, else its category's) at the time of the request (at
+        `pickupAt` when sent) answers 400 `menu_item_unavailable`.
+
+        `pickupAt` (optional) is a time later today from the location's
+        `pickupTimes` (GET .../ordering). It can be ordered while closed or
+        paused right now; a time that cannot be kept answers 409
+        `pickup_time_unavailable`. Without it the order is for as soon as
+        possible.
 
         The order is created `pending_payment` and the answer carries a
         Stripe Checkout URL (the restaurant's own Stripe account). After
@@ -5183,7 +5189,7 @@ paths:
 
         409 when ordering isn't possible now: `ordering_disabled`,
         `ordering_no_payments`, `ordering_paused`, `ordering_closed`,
-        `ordering_pickup_off`, `ordering_no_site`.
+        `ordering_pickup_off`, `ordering_no_site`, `pickup_time_unavailable`.
 
         `requestId` makes the call safe to repeat: the same order posted
         again gets the first answer (`chargedAmount: 0` when nothing is left
@@ -9715,6 +9721,8 @@ components:
         mode: {type: string, enum: [pickup, table]}
         tableLabel: {type: string}
         placedAt: {type: string, format: date-time}
+        pickupAt: {type: string, format: date-time, description: The guest's chosen time (an order for later the same day).}
+        kitchenAt: {type: string, format: date-time, description: When the ticket of an order for later came to the kitchen.}
         entries:
           type: array
           items:
@@ -11561,6 +11569,15 @@ components:
         pausedUntil:
           type: string
           format: date-time
+        pickupTimes:
+          type: array
+          description: |
+            GET .../ordering only: the times later today the guest can
+            choose (`pickupAt`), 15 minute steps, also while closed or
+            paused right now. Empty when there are none.
+          items:
+            type: string
+            format: date-time
 
     OrderCreateRequest:
       type: object
@@ -11588,6 +11605,13 @@ components:
           type: string
           deprecated: true
           description: From an old table QR code; any value answers 410 `table_ordering_off`.
+        pickupAt:
+          type: string
+          format: date-time
+          nullable: true
+          description: |
+            Collect later today, one of the location's `pickupTimes`. Absent
+            or null = as soon as possible.
         items:
           type: array
           minItems: 1
@@ -11884,9 +11908,22 @@ components:
         confirmedAt:
           type: string
           format: date-time
+        pickupAt:
+          type: string
+          format: date-time
+          description: The guest's chosen time later the same day. Absent = as soon as possible.
+        kitchenAt:
+          type: string
+          format: date-time
+          description: |
+            Staff only, with `pickupAt`: when the kitchen starts (pickupAt
+            less prepMinutes). The kitchen ticket shows and prints then.
         readyEstimate:
           type: string
           format: date-time
+          description: |
+            `pickupAt` while it can be kept, else the payment or start plus
+            prepMinutes.
         readyAt:
           type: string
           format: date-time

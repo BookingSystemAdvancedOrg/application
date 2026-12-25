@@ -712,6 +712,8 @@ def test_ordering_follows_hours_past_midnight(env):
 def test_ordering_state_has_no_table_and_old_qr_codes_get_410(env):
     event = {"routeKey": "GET /locations/{locationId}/ordering", "pathParameters": {"locationId": LOC_A}}
     body = body_of(env["m"]["get"].handler(event, None))
+    times = body.pop("pickupTimes")  # test_order_pickup_later.py
+    assert times[0] == "2026-09-08T12:30:00Z"
     assert body == {"open": True, "pickup": True, "prepMinutes": 20, "closesAt": "22:00", "lastOrderAt": "21:45"}
     # An old printed table QR code (?table= from /bestall?bord=...): the till, never an error page.
     for code in ("A" * 22, "payload.signature", ""):

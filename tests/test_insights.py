@@ -275,3 +275,18 @@ def test_refunds_are_taken_off_dish_catering_and_fee_figures():
     s = ins.summarize([row])
     assert s["feesCharged"] == 30000 and s["feesRefunded"] == 20000
     assert s["cateringRevenue"] == 380000 and s["revenue"] == 395000
+
+
+def test_an_order_for_later_counts_at_its_pickup_hour_and_from_the_kitchens_start():
+    later = dict(mode="pickup", pickupAt="2026-10-20T16:00:00Z", readyEstimate="2026-10-20T16:00:00Z", prepMinutes=20,
+                 confirmedAt="2026-10-20T08:01:00Z")
+    row = build(orders=[
+        order("2026-10-20T08:00:00Z", 10000, [line("a", "Pasta", 1, 10000)], readyAt="2026-10-20T16:05:00Z", **later),
+        # Started before its time: counted from when the kitchen began, and not late.
+        order("2026-10-20T08:00:00Z", 10000, [line("a", "Pasta", 1, 10000)], preparingAt="2026-10-20T15:00:00Z",
+              readyAt="2026-10-20T15:15:00Z", **later),
+    ])
+    assert list(row["o"]) == ["18"]  # 16:00Z = 18:00 in Stockholm, not 10 in the morning
+    cell = row["o"]["18"]
+    assert cell["n"] == 2 and cell["prepN"] == 2 and cell["prep"] == 25 + 15 and cell["late"] == 1
+    assert row["d"]["a"]["q"] == {"18": 2}

@@ -32,6 +32,10 @@ PURPOSE:
                                      its guest notice) and records Dashboard
                                      refunds; never counts one twice
                                      (shared/refunds.py)
+      refund.failed                  a refund of a fee that came back: listed
+                                     on the booking once per refund id and
+                                     mailed to the restaurant, who pays the
+                                     guest another way (as for orders)
 
     Every event is matched to its reservation by metadata (reservationId,
     locationId) AND the event's connected account must be the booking's
@@ -191,6 +195,18 @@ def _charge_refunded(obj, account, now):
     return guarantee.record_stripe_refund(item, obj.get("amount_refunded"), now)
 
 
+def _refund_failed(obj, account, now):
+    item = _booking(obj, account)
+    intent = obj.get("payment_intent")
+    if not item or not intent or (item.get("payment") or {}).get("paymentIntentId") != intent:
+        return "ignored"
+    result = guarantee.record_refund_failure(item, obj, now)
+    if result == "refund_failed":
+        logger.error(json.dumps({"refundFailed": item["reservationId"], "locationId": item["locationId"],
+                                 "refundId": obj["id"], "reason": obj.get("failure_reason")}))
+    return result
+
+
 def _with_intent_metadata(obj, account):
     """A Dispute carries no metadata of its own (Stripe does not copy the
     PaymentIntent's), nor does a refund made in the Stripe Dashboard, so the
@@ -264,6 +280,8 @@ def handler(event, context):
             result = _payment_settled(obj, account, now, False)
         elif kind == "charge.refunded":
             result = _charge_refunded(obj, account, now)
+        elif kind == "refund.failed":
+            result = _refund_failed(obj, account, now)
         else:
             result = "ignored:type"
     except (BotoCoreError, ClientError, stripe.StripeUnavailable, r.Conflict, feature_hooks.HookFailed,

@@ -131,3 +131,50 @@ def test_refund_messages_in_swedish_and_english():
     subject, text, _ = messages.guest_email("fee_refunded", {**item, "language": "en"}, tenant_row, location, None)
     assert subject == "Refund: No-show fee - Roma Södermalm" and "has refunded 150 kr" in text
     assert "fee_refunded" in messages.GUEST_NOTICES
+
+
+# --- refund.failed: Stripe took the refund and it came back ----------------------------------------
+
+def failed_refund(g, rid, refund_id="re_1", amount=20000, **over):
+    return {"id": refund_id, "object": "refund", "status": "failed", "amount": amount,
+            "payment_intent": stored(g, rid)["payment"]["paymentIntentId"], "failure_reason": "lost_or_stolen_card",
+            "metadata": {"reservationId": rid, "locationId": LOC_A, "kind": "fee_refund"}, **over}
+
+
+def test_a_failed_fee_refund_is_listed_once_and_mailed_to_the_restaurant(g, hook, caplog):
+    rid = charged(g)
+    body_of(staff_payment(g, rid, action="refund", amount=20000))
+    event = stripe_event("refund.failed", failed_refund(g, rid))
+    assert body_of(hook(event))["result"] == "refund_failed"
+    item = stored(g, rid)
+    assert [(e["refundId"], int(e["amount"])) for e in item["refundFailed"]] == [("re_1", 20000)]
+    assert item["notice"]["type"] == "fee_refund_failed" and item["history"][-1]["action"] == "refund_failed"
+    assert item["payment"]["refundedAmount"] == 20000  # still owed to the guest, never refunded twice by the app
+    assert any(r.levelname == "ERROR" and "refundFailed" in r.getMessage() for r in caplog.records)
+
+    assert body_of(hook(event))["result"] == "already_recorded"
+    assert len(stored(g, rid)["refundFailed"]) == 1 and stored(g, rid)["notice"] == item["notice"]
+    # Stripe has dropped it from amount_refunded; a new Dashboard refund counts from there
+    obj = {"payment_intent": item["payment"]["paymentIntentId"], "amount_refunded": 10000,
+           "metadata": {"reservationId": rid, "locationId": LOC_A}}
+    assert body_of(hook(stripe_event("charge.refunded", obj)))["result"] == "recorded"
+    payment = stored(g, rid)["payment"]
+    assert payment["refundedAmount"] == 30000 and len(stored(g, rid)["refundFailed"]) == 1
+
+
+def test_a_failed_refund_of_another_payment_or_restaurant_changes_nothing(g, hook):
+    rid = charged(g)
+    other = stripe_event("refund.failed", failed_refund(g, rid, payment_intent="pi_other"))
+    assert body_of(hook(other))["result"] == "ignored"
+    foreign = {**stripe_event("refund.failed", failed_refund(g, rid)), "account": "acct_somebodyelse00"}
+    assert body_of(hook(foreign))["result"] == "ignored"
+    assert "refundFailed" not in stored(g, rid)
+
+
+def test_the_restaurant_is_told_what_to_do_and_the_guest_nothing():
+    item = {"date": "2026-09-20", "startTime": "18:00", "endTime": "20:00", "partySize": 3, "customerName": "Anna Svensson",
+            "refundFailed": [{"refundId": "re_0", "amount": 5000}, {"refundId": "re_1", "amount": 15000}]}
+    subject, text = messages.staff_email("fee_refund_failed", item, {"name": "Roma"}, {"name": "Södermalm"}, None)
+    assert subject.startswith("Återbetalningen kom inte fram")
+    assert "150 kr" in text and "Stripe-saldo" in text and "Swish" in text
+    assert "fee_refund_failed" in messages.STAFF_ONLY_NOTICES

@@ -76,6 +76,10 @@ ADR: `infrastructure/docs/adr/ADR-E-gift-cards.md`. Contract: CONTRACTS.md 6.E, 
   payment's refunds, so a refund whose answer was lost, or one made in the
   Dashboard meanwhile, is never paid twice. The accounting posting is the
   whole amount taken off the card: Dashboard part and Booqy's part together.
+- `refund.failed` puts `refundFailed` on the card and mails the restaurant
+  once per refund id (`gift-cards.refund-failed`); the card stays void.
+- A payment without its purchase, or with another amount, logs
+  `PAID_GIFT_CARD_MISSING` (alarmed).
 - The code email stamps `codeSentAt` on the card once notification has it.
   A `payment_intent.succeeded` replay for an issued card without
   `codeSentAt` (older than 2 minutes) rotates the code and sends it again.

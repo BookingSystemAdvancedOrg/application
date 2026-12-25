@@ -90,11 +90,12 @@ _DAY = re.compile(r"\d{4}-\d{2}-\d{2}")
 
 
 class EventsError(Exception):
-    def __init__(self, status: int, code: str, field: Optional[str] = None):
+    def __init__(self, status: int, code: str, field: Optional[str] = None, message: Optional[str] = None):
         super().__init__(code)
         self.status = status
         self.code = code
         self.field = field
+        self.message = message  # a Swedish text for the guest, when the code alone does not say what to do
 
 
 def table():

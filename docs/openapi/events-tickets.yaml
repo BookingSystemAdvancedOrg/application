@@ -1064,7 +1064,9 @@ paths:
         '409':
           description: sold_out, type_sold_out, sales_closed (also a resale window that has closed), no_stripe_account,
             changed_retry, resale_taken (a listed ticket another buyer claimed or that was withdrawn),
-            previous_order_paid (the order in replacesOrderId is paid or being paid; nothing is released)
+            previous_order_paid (the order in replacesOrderId is paid or being paid; nothing is released),
+            free_tickets_sent (this free order is already issued to another e-mail; `message` asks the guest to
+            contact the restaurant). The same orderId with another choice or e-mail is changed_retry.
           content:
             application/json:
               schema: *id002

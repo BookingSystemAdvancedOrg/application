@@ -133,10 +133,12 @@ def _client(name):
     return _clients[name]
 
 
-def _err(status, code, field=None):
+def _err(status, code, field=None, message=None):
     body = {"error": code, "code": code}
     if field:
         body["field"] = field
+    if message:
+        body["message"] = message
     return http.respond(status, body)
 
 
@@ -1697,7 +1699,13 @@ def _resale_lines(ctx, ev, occ, raw_ids, at, order_id, buyer_hash):
     return lines, len(lines), hold, list(raw_ids)
 
 
+FREE_ALREADY_SENT = ("Biljetterna är redan skickade till den första e-postadressen. "
+                     "Kontakta restaurangen så hjälper de dig.")
+
+
 def _checkout_retry(ctx, order, body):
+    """The same order id again: the stored order, for the same choice and the
+    same e-mail only (the tickets go to the stored address)."""
     if order.get("resale"):
         same = (order.get("occurrenceId") == body.get("occurrenceId") and not body.get("lines")
                 and sorted(order["resaleTransferIds"]) == sorted(body.get("resaleTransferIds") or [])
@@ -1709,8 +1717,17 @@ def _checkout_retry(ctx, order, body):
                 and order.get("locationId") == ctx.location_id)
     if not same:
         raise et.EventsError(409, "changed_retry")
+    if body["buyerEmail"].strip().lower() != order.get("buyerEmail"):
+        if not int(order["amountOre"]) and order["status"] in ("paid", "partly_refunded"):
+            # changed_retry would make the site order again: a second set of free tickets
+            raise et.EventsError(409, "free_tickets_sent", message=FREE_ALREADY_SENT)
+        raise et.EventsError(409, "changed_retry")
     if order["status"] == "expired":
         raise et.EventsError(409, "sales_closed")
+    if order["status"] == "pending" and not int(order["amountOre"]):
+        # The first request held the seats and stopped before the tickets were issued: finish it.
+        if _issue(ctx.tenant_id, order, None).startswith("ignored"):
+            raise et.EventsError(409, "sales_closed")
     out = {"amountSek": int(order["amountOre"]) / 100, "expiresAt": order["expiresAt"]}
     if order["status"] == "pending" and order.get("paymentIntentId"):
         try:
@@ -2814,7 +2831,7 @@ def handler(event, context=None):
     except et.EventsError as exc:
         if " " in exc.code:
             return http.respond(exc.status, {"error": exc.code, **({"field": exc.field} if exc.field else {})})
-        return _err(exc.status, exc.code, exc.field)
+        return _err(exc.status, exc.code, exc.field, exc.message)
     except bot_check.Unavailable:
         return _err(503, "service_unavailable")
     except ValueError as exc:

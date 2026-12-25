@@ -781,6 +781,42 @@ def test_stripe_down_releases_the_hold(env):
     assert occ_row(env)["held"] == 0 and occ_row(env)["seatsLeft"] == 4
 
 
+def test_the_same_order_id_with_another_email_is_changed_retry(env):
+    published(env)
+    first = buy(env)[1]
+    status, body = buy(env, buyerEmail="annan@example.se")
+    assert (status, body["code"]) == (409, "changed_retry")
+    status, again = buy(env, buyerEmail=" SARA@example.SE ")
+    assert status == 200 and again["clientSecret"] == first["clientSecret"]
+    assert order_row(env)["buyerEmail"] == "sara@example.se" and occ_row(env)["held"] == 2
+
+
+FREE = [{"typeId": T1, "name": "Quiz", "priceOre": 0, "vatRate": 25}]
+
+
+def test_a_free_order_is_never_issued_twice(env):
+    published(env, ticketTypes=FREE)
+    assert buy(env)[0] == 200
+    status, body = buy(env, buyerEmail="annan@example.se")
+    assert (status, body["code"]) == (409, "free_tickets_sent") and "Kontakta restaurangen" in body["message"]
+    assert buy(env, buyerEmail="SARA@example.se")[0] == 200
+    assert len(tickets(env)) == 2 and occ_row(env)["sold"] == 2
+    assert env.mail.kinds() == ["events-tickets.tickets"]
+
+
+def test_a_free_order_that_stopped_halfway_is_finished_by_the_retry(env, monkeypatch):
+    published(env, ticketTypes=FREE)
+    real = env.api._issue
+
+    def busy(*args, **kwargs):
+        raise et.EventsError(409, "changed_retry")
+    monkeypatch.setattr(env.api, "_issue", busy)
+    assert buy(env)[0] == 409 and occ_row(env)["held"] == 2 and tickets(env) == []
+    monkeypatch.setattr(env.api, "_issue", real)
+    assert buy(env)[0] == 200 and len(tickets(env)) == 2
+    assert occ_row(env)["held"] == 0 and occ_row(env)["sold"] == 2
+
+
 # --- the guest changes a held order ---------------------------------------------------------------
 
 FIRST, SECOND = "01ORDERAAAAAAAAAAAAAAAAAAA", "01ORDERBBBBBBBBBBBBBBBBBBB"

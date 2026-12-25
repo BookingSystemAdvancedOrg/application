@@ -8,7 +8,7 @@ import pytest
 from shared import marketing as m
 from shared import marketing_offer as offer
 from tenant_support import LOC_A, TENANT_A
-from test_marketing import (ORDER_TABLE, admin, body_of, draft, env, load, make_subscribers,  # noqa: F401  env: fixture
+from test_marketing import (ORDER_TABLE, TEMPLATE, admin, body_of, draft, env, load, make_subscribers,  # noqa: F401  env: fixture
                             outbox, stream)
 
 CTX = SimpleNamespace(get_remaining_time_in_millis=lambda: 120000)

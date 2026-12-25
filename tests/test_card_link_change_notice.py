@@ -11,7 +11,7 @@ from shared import tenant as shared_tenant
 from test_card_link import cl, edit, env, g, grown, no_card_booking  # noqa: F401
 from test_guarantee import stored
 from test_reservations import TENANT_A, body_of
-from tenant_support import TENANT_TABLE
+from tenant_support import LOC_A, TENANT_TABLE
 
 
 def set_sms(cl, on):
@@ -119,7 +119,11 @@ def test_a_new_date_and_address_names_the_old_subscriber_by_hash(cl):
     old = stored(cl, rid)["customerEmail"]
     day = (date.fromisoformat(stored(cl, rid)["date"]) + timedelta(days=1)).isoformat()
     assert edit(cl, rid, {"date": day, "email": "ny@example.se"})["statusCode"] == 200
-    item = stored(cl, rid)
+    def moved():
+        return cl["res"].Table("test-reservation").get_item(
+            Key={"PK": f"LOCATION#{LOC_A}", "SK": f"RESERVATION#{day}#{rid}"})["Item"]
+
+    item = moved()
     assert item[marketing.MOVED_FROM] == marketing.subscriber_id(TENANT_A, old) and old not in str(item)
     assert edit(cl, rid, {"notes": "Fönster"})["statusCode"] == 200
-    assert marketing.MOVED_FROM not in stored(cl, rid)
+    assert marketing.MOVED_FROM not in moved()

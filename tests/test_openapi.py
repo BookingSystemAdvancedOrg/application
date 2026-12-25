@@ -324,6 +324,7 @@ STAFF_OPERATIONS = frozenset(
         ("/locations/{locationId}/table-orders/{tabId}/send", "post"),
         ("/locations/{locationId}/table-orders/{tabId}/void", "post"),
         ("/locations/{locationId}/table-orders/{tabId}/move", "post"),
+        ("/locations/{locationId}/table-orders/guests/{reservationId}/move", "post"),
         ("/locations/{locationId}/table-orders/{tabId}/close", "post"),
         ("/locations/{locationId}/table-orders/{tabId}/reopen", "post"),
         ("/locations/{locationId}/table-orders/{tabId}/rounds/{round}/dispatch", "post"),

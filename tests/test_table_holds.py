@@ -8,6 +8,7 @@ from datetime import timedelta
 
 from boto3.dynamodb.conditions import Key
 
+from shared import reservations as shared_r
 from test_guarantee import ACCOUNT, g, markers, stored  # noqa: F401
 from test_reservations import (DAY, LOC_A, OCCUPANCY_TABLE, OWNER_A, body_of, env, event,  # noqa: F401
                                free_tables_at, guest_booking, load, staff_list)

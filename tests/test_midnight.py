@@ -17,6 +17,7 @@ from test_reservations import (DAY, LOC_A, OCCUPANCY_TABLE, RESERVATION_TABLE, S
                                body_of, edit, env, event, free_tables_at, guest_booking, guest_cancel,
                                load, set_location, set_status, staff_booking, stored_item, table_element,
                                without_table_orders)
+from tenant_support import STAFF_A_SUB, USER_TABLE_DEFAULT
 
 NEXT = "2026-09-21"
 STOCKHOLM_SUMMER = timezone(timedelta(hours=2))
@@ -473,6 +474,9 @@ def test_a_drop_in_is_still_seated_when_tonight_has_the_last_of_the_tables(late)
 
 @pytest.fixture
 def blocks(late, monkeypatch):
+    late["res"].Table(USER_TABLE_DEFAULT).update_item(  # block-table checks the profile's own sub
+        Key={"PK": f"USER#{STAFF_A_SUB}", "SK": "PROFILE"}, UpdateExpression="SET cognitoSub = :s",
+        ExpressionAttributeValues={":s": STAFF_A_SUB})
     app = load("block-table", "midnight_block")
     monkeypatch.setattr(app, "_utc_now", late["clock"])
 

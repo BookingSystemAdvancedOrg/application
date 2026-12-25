@@ -891,6 +891,8 @@ The managed Cognito group names are `staff_user`, `owner_user`, and `super_user`
 | `DELETE` | `<cognitoSub>` | No body | `204` with an empty body |
 | `PUT` | `<cognitoSub>/group` | `group`, plus conditional `locationId` | `200` with the updated logical user |
 
+**Self-service for every role (`/users/me/guide`, the caller's own row only):** `GET` returns `{completed, completedAt, phoneApps?}`. `PUT` without a body (or `{}`) finishes the intro guide; `PUT` with `{"phoneApp": "ios" | "android"}` notes that the app is installed on that kind of phone and changes nothing else. Each keeps its first time (`guideCompletedAt`, `iosAppAt`, `androidAppAt`), so repeats are harmless; `phoneApps` is left out when there are none. Any other body is `400`; a caller without a profile row in the token's tenant gets `404`, and no row is ever created.
+
 The invitation and an email change both set `email_verified=true` (in the same Cognito call): the owner vouches for the address, the reset link of "forgot password" only goes to a verified email, and Cognito doesn't send a verification code nobody can enter.
 
 `PUT /users/<cognitoSub>` is intentionally a partial update even though it uses `PUT`: the infrastructure's CORS configuration does not permit `PATCH`. At least one supported field is required. Server-controlled fields (`PK`, `SK`, `cognitoSub`, `role`, `status`, `createdBy`, and `createdAt`) and unknown fields are rejected. A group change uses the same location rule as creation: a target `staff_user` needs a non-empty `locationId`; privileged targets get an empty location.

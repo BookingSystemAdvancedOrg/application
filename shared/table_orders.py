@@ -52,6 +52,7 @@ OPEN, CLOSED = "open", "closed"
 STATUSES = (OPEN, CLOSED)
 
 ORDER, FIRE, VOID_ROUND, MOVE = "order", "fire", "void", "move"
+READY_SHOWN_MINUTES = 15  # a Klar nobody marks Serverad clears by itself
 ROUND_KINDS = (ORDER, FIRE, VOID_ROUND, MOVE)
 
 VOID_REASONS = ("wrong", "guest_changed", "other")
@@ -815,9 +816,47 @@ def _plain(value):
     return value
 
 
-def tab_view(tab, tickets=None):
+def _latest_course(courses):
+    """How late in the meal these courses are; "other" says nothing."""
+    return max((COURSES.index(c) for c in courses if c in COURSES and c != OTHER), default=-1)
+
+
+def _served_at(tab, number, ticket, now):
+    """When a ready ticket stopped waiting on the pass without anyone
+    pressing Serverad (the tab was paid or closed, a later course was sent,
+    or READY_SHOWN_MINUTES passed); None while it still waits. A MAKULERAD
+    or FLYTTAD slip carries no food, so it never waits."""
+    ready_at = parse_iso(ticket["readyAt"])
+    if any(r.get("round") == number and r.get("kind") in (VOID_ROUND, MOVE) for r in tab.get("rounds") or []):
+        return ticket["readyAt"]
+    own = [i.get("course") for i in tab.get("items") or []
+           if i.get("round") == number and i.get("stationId") == ticket.get("stationId")]
+    rounds = tab.get("rounds") or []
+    own = own or next((r.get("courses") or [] for r in rounds if r.get("round") == number), [])
+    ends = [ready_at + timedelta(minutes=READY_SHOWN_MINUTES)]
+    if tab.get("status") == CLOSED and tab.get("closedAt"):
+        ends.append(parse_iso(tab["closedAt"]))
+    ends += [parse_iso(r["at"]) for r in rounds
+             if r.get("kind") in (ORDER, FIRE) and r.get("round") > number and parse_iso(r["at"]) >= ready_at
+             and _latest_course(r.get("courses") or []) > _latest_course(own)]
+    end = min(ends)
+    return iso(end) if end <= now else None
+
+
+def _ticket_views(tab, number, tickets, now):
+    out = []
+    for ticket in tickets:
+        if ticket.get("readyAt") and not ticket.get("servedAt"):
+            served = _served_at(tab, number, ticket, now)
+            ticket = {**ticket, **({"servedAt": served} if served else {})}
+        out.append(ticket)
+    return out
+
+
+def tab_view(tab, tickets=None, now=None):
     """The API view: no keys, ttl, tenant or user ids. ``tickets`` =
-    {round: [{stationId, stationName, status}]} (tab_tickets)."""
+    {round: [{stationId, stationName, status, readyAt?, servedAt?}]}
+    (tab_tickets). A ready ticket with servedAt no longer waits."""
     tab = _plain(tab)
     view = {k: v for k, v in tab.items() if k not in _TAB_HIDDEN}
     view.setdefault("covers", None)
@@ -828,7 +867,8 @@ def tab_view(tab, tickets=None):
     for r in tab.get("rounds") or []:
         out = {k: r[k] for k in _ROUND_VIEW if k in r}
         if tickets is not None:
-            out["tickets"] = list(tickets.get(r["round"]) or tickets.get(str(r["round"])) or [])
+            found = tickets.get(r["round"]) or tickets.get(str(r["round"])) or []
+            out["tickets"] = _ticket_views(tab, r["round"], found, now or now_utc())
         rounds.append(out)
     view["rounds"] = rounds
     view["history"] = [{k: v for k, v in h.items() if k != "by"} for h in tab.get("history") or []]

@@ -29,6 +29,8 @@ ROUTES:
     PUT    /users/{cognitoSub}
     POST   /users/{cognitoSub}/deactivate
     POST   /users/{cognitoSub}/reactivate
+    POST   /users/{cognitoSub}/resend-invite  -- the invitation again, until
+                                           the first login (409 after it)
     PUT    /users/{cognitoSub}/group
     DELETE /users/{cognitoSub}
     DELETE /users/{cognitoSub}/avatar   -- remove a user's optional profile
@@ -88,7 +90,8 @@ import json
 import logging
 import os
 import re
-from datetime import datetime, timezone
+import time
+from datetime import datetime, timedelta, timezone
 from http import HTTPStatus
 
 import boto3
@@ -127,6 +130,10 @@ _ROLE_TO_GROUP = {role: group for group, role in _GROUP_TO_ROLE.items()}
 # Profiles written by Booqy Console / the spec use the group name as the role.
 _ROLE_TO_GROUP["staff_user"] = "staff_user"
 _MANAGED_GROUPS = frozenset(_GROUP_TO_ROLE)
+# Cognito's status until the invited person has chosen their own password.
+_INVITE_PENDING = "FORCE_CHANGE_PASSWORD"
+_RESEND_WAIT = timedelta(minutes=5)
+_INVITED_LOOKUP_SECONDS = 5  # the user list never waits longer for Cognito
 
 _INVITE_FIELDS = {"name", "email", "phone", "group", "locationId"}
 _PROFILE_FIELDS = {"name", "email", "phone", "locationId"}
@@ -180,6 +187,11 @@ _COGNITO_ERROR_MAPPING = {
     "TooManyRequestsException": (
         HTTPStatus.TOO_MANY_REQUESTS.value,
         "too many user-management requests",
+    ),
+    # RESEND for someone who logged in a moment ago.
+    "UnsupportedUserStateException": (
+        HTTPStatus.CONFLICT.value,
+        "user has already logged in",
     ),
     "LimitExceededException": (
         HTTPStatus.TOO_MANY_REQUESTS.value,
@@ -506,6 +518,8 @@ def _match_route(proxy_path):
             return "group", target_sub, ("PUT",)
         if suffix == "avatar":
             return "avatar", target_sub, ("DELETE",)
+        if suffix == "resend-invite":
+            return "resend", target_sub, ("POST",)
 
     return None
 
@@ -631,6 +645,7 @@ def _list_users(caller_sub, caller_groups):
         "KeyConditionExpression": Key("tenantId").eq(_TENANT_ID.get()),
     }
     users = []
+    confirmed = set()
     seen_last_keys = []
     is_super_user = _is_super_user(caller_groups)
 
@@ -658,6 +673,8 @@ def _list_users(caller_sub, caller_groups):
                 and (own_location is None or public_user.get("locationId") == own_location)
             ):
                 users.append(public_user)
+                if item.get("inviteConfirmed") is True:
+                    confirmed.add(public_user["cognitoSub"])
 
         last_key = response.get("LastEvaluatedKey")
         if last_key is None:
@@ -670,7 +687,7 @@ def _list_users(caller_sub, caller_groups):
             avatars = _avatar_urls([user["cognitoSub"] for user in users])
             return _user_response(
                 HTTPStatus.OK.value,
-                {"items": [_with_avatar(user, avatars) for user in users]},
+                {"items": _with_invited([_with_avatar(user, avatars) for user in users], confirmed)},
             )
 
         if (
@@ -686,6 +703,111 @@ def _list_users(caller_sub, caller_groups):
 
         seen_last_keys.append(last_key)
         request["ExclusiveStartKey"] = last_key
+
+
+def _mark_confirmed(target_sub):
+    """Best effort: later lists skip the Cognito lookup for this user."""
+    try:
+        table(USER_TABLE_NAME).update_item(
+            Key={"PK": f"USER#{target_sub}", "SK": "PROFILE"},
+            UpdateExpression="SET inviteConfirmed = :yes",
+            ConditionExpression="attribute_exists(PK)",
+            ExpressionAttributeValues={":yes": True},
+        )
+    except (BotoCoreError, ClientError):
+        _logger.warning("invite state not stored")
+
+
+def _cognito_status(target_sub):
+    """(UserStatus, email) of the account; raises when Cognito can't say."""
+    response = _get_cognito_client().admin_get_user(
+        UserPoolId=COGNITO_USER_POOL_ID,
+        Username=target_sub,
+    )
+    status = response.get("UserStatus") if isinstance(response, dict) else None
+    if not isinstance(status, str):
+        raise _UserServiceFailure
+    email = next((a.get("Value") for a in response.get("UserAttributes") or []
+                  if a.get("Name") == "email"), None)
+    return status, email
+
+
+def _with_invited(users, confirmed):
+    """``invited``: true until the first login; absent when confirmed or when
+    Cognito could not be asked. The list matters more than the flag: after a
+    failing call or _INVITED_LOOKUP_SECONDS the rest is left out (the next
+    list goes on, as confirmed users are stored)."""
+    out = []
+    give_up_at = time.monotonic() + _INVITED_LOOKUP_SECONDS
+    asking = True
+    for user in users:
+        out.append(user)
+        if user["cognitoSub"] in confirmed or not asking or time.monotonic() > give_up_at:
+            continue
+        try:
+            status, _ = _cognito_status(user["cognitoSub"])
+        except (BotoCoreError, ClientError, _UserServiceFailure) as exc:
+            _logger.warning("invite state unavailable")
+            # An account missing in Cognito says nothing about the others.
+            asking = (isinstance(exc, ClientError)
+                      and exc.response.get("Error", {}).get("Code") == "UserNotFoundException")
+            continue
+        if status == _INVITE_PENDING:
+            out[-1] = {**user, "invited": True}
+        else:
+            _mark_confirmed(user["cognitoSub"])
+    return out
+
+
+def _resend_invite(caller_sub, caller_groups, target_sub):
+    target = _load_user(target_sub)
+    if target is None:
+        return _user_error(HTTPStatus.NOT_FOUND.value, "user not found")
+    _authorize_target(caller_sub, caller_groups, target, action="resend")
+    if target["status"] != "active":
+        return _user_error(HTTPStatus.CONFLICT.value, "user is disabled")
+    status, email = _cognito_status(target_sub)
+    if status != _INVITE_PENDING:
+        _mark_confirmed(target_sub)
+        return _user_error(HTTPStatus.CONFLICT.value, "user has already logged in")
+    if not email:
+        raise _UserServiceFailure
+
+    # One resend per person per _RESEND_WAIT, claimed before the mail goes.
+    now = datetime.fromisoformat(_utc_now().replace("Z", "+00:00"))
+    key = {"PK": f"USER#{target_sub}", "SK": "PROFILE"}
+    try:
+        table(USER_TABLE_NAME).update_item(
+            Key=key,
+            UpdateExpression="SET inviteResentAt = :now",
+            ConditionExpression="attribute_exists(PK) AND "
+                                "(attribute_not_exists(inviteResentAt) OR inviteResentAt <= :before)",
+            ExpressionAttributeValues={":now": int(now.timestamp()),
+                                       ":before": int((now - _RESEND_WAIT).timestamp())},
+        )
+    except ClientError as exc:
+        if not dynamo.conditional_failed(exc):
+            raise
+        return _user_response(
+            HTTPStatus.TOO_MANY_REQUESTS.value,
+            {"error": "invitation was just sent"},
+            headers={"Retry-After": str(int(_RESEND_WAIT.total_seconds()))},
+        )
+    try:
+        _get_cognito_client().admin_create_user(
+            UserPoolId=COGNITO_USER_POOL_ID,
+            Username=email,
+            MessageAction="RESEND",
+            DesiredDeliveryMediums=["EMAIL"],
+        )
+    except (BotoCoreError, ClientError):
+        try:  # nothing was sent: allow another try
+            table(USER_TABLE_NAME).update_item(Key=key, UpdateExpression="REMOVE inviteResentAt",
+                                               ConditionExpression="attribute_exists(PK)")
+        except (BotoCoreError, ClientError):
+            _logger.warning("resend limit not released")
+        raise
+    return _empty_response(HTTPStatus.NO_CONTENT.value)
 
 
 def _expected_item_condition(expected):
@@ -1549,6 +1671,8 @@ def handler(event, context):
             )
         if route_name == "user" and method == "DELETE":
             return _delete_user(caller_sub, caller_groups, target_sub)
+        if route_name == "resend":
+            return _resend_invite(caller_sub, caller_groups, target_sub)
         if route_name == "avatar":
             return _delete_avatar(caller_sub, caller_groups, target_sub)
         if route_name == "deactivate":

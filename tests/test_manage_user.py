@@ -132,6 +132,11 @@ def user_item(
     }
 
 
+def confirmed(item):
+    """A row the list already knows has logged in: no Cognito lookup."""
+    return {**item, "inviteConfirmed": True}
+
+
 def public_user(item):
     return {
         field: item[field]
@@ -510,7 +515,7 @@ def test_owner_list_contains_staff_and_self_but_not_other_privileged_users(
         name="Super User",
     )
     for stored in (caller, staff, other_owner, super_user):
-        put_user(user_table, stored)
+        put_user(user_table, confirmed(stored))
 
     response = app.handler(
         make_event(method="GET", proxy=""),
@@ -534,7 +539,7 @@ def test_owner_list_skips_system_principals(app_state):
     caller = user_item(sub=CALLER_SUB, role="owner_user", location_id="", name="Owner Caller")
     staff = user_item(sub="staff-target", name="Staff Member")
     for stored in (caller, staff):
-        put_user(user_table, stored)
+        put_user(user_table, confirmed(stored))
     user_table.put_item(
         Item={
             "PK": "USER#agent:location-id",
@@ -590,8 +595,8 @@ def test_list_users_reads_every_scan_page_consistently(
     last_key = {"PK": "USER#first", "SK": "PROFILE"}
     scanning_table = Mock()
     scanning_table.query.side_effect = [
-        {"Items": [first], "LastEvaluatedKey": last_key},
-        {"Items": [second]},
+        {"Items": [confirmed(first)], "LastEvaluatedKey": last_key},
+        {"Items": [confirmed(second)]},
     ]
     monkeypatch.setattr(app, "table", lambda _: scanning_table)
 
@@ -2500,3 +2505,122 @@ def test_console_call_mixed_with_api_gateway_fields_is_refused(app_state):
     assert app.handler(event, None)["statusCode"] == 400
     # and an ordinary owner token afterwards is an owner again, not an operator
     assert app.handler(make_event(body=invite_body("owner_user", None)), None)["statusCode"] == 403
+
+
+# --- invitation state and "send again" --------------------------------------------------
+
+def refused(response, status_code, error):
+    assert response["statusCode"] == status_code
+    assert response_body(response)["error"] == error
+
+
+def pending(cognito, status="FORCE_CHANGE_PASSWORD"):
+    cognito.admin_get_user.return_value = {
+        "Enabled": True, "UserStatus": status,
+        "UserAttributes": [{"Name": "email", "Value": "test.user@example.com"}],
+    }
+
+
+def listed(app):
+    response = app.handler(make_event(method="GET", proxy=""), None)
+    assert response["statusCode"] == 200
+    return {u["cognitoSub"]: u for u in response_body(response)["items"]}
+
+
+def resend(app, **event):
+    return app.handler(make_event(proxy=f"{TARGET_SUB}/resend-invite", **event), None)
+
+
+def test_list_marks_invited_until_the_first_login_and_then_stops_asking(app_state):
+    app, user_table, cognito = app_state
+    put_user(user_table)
+    pending(cognito)
+    assert listed(app)[TARGET_SUB]["invited"] is True
+    pending(cognito, "CONFIRMED")
+    assert "invited" not in listed(app)[TARGET_SUB]
+    cognito.admin_get_user.reset_mock()
+    assert "invited" not in listed(app)[TARGET_SUB]
+    cognito.admin_get_user.assert_not_called()
+
+
+def test_a_failed_status_lookup_leaves_the_field_out_and_asks_again(app_state):
+    app, user_table, cognito = app_state
+    put_user(user_table)
+    cognito.admin_get_user.side_effect = client_error("TooManyRequestsException", "AdminGetUser")
+    assert "invited" not in listed(app)[TARGET_SUB]
+    assert "inviteConfirmed" not in get_user(user_table)
+
+
+def test_the_list_stops_asking_a_failing_cognito_but_not_for_a_missing_account(app_state):
+    app, user_table, cognito = app_state
+    for sub in ("a-user", "b-user", "c-user"):
+        put_user(user_table, user_item(sub=sub))
+    cognito.admin_get_user.side_effect = client_error("InternalErrorException", "AdminGetUser")
+    assert len(listed(app)) == 3
+    assert cognito.admin_get_user.call_count == 1
+    invited = {"UserStatus": "FORCE_CHANGE_PASSWORD", "UserAttributes": []}
+    cognito.admin_get_user.side_effect = [client_error("UserNotFoundException", "AdminGetUser"), invited, invited]
+    assert sum(u.get("invited") is True for u in listed(app).values()) == 2
+
+
+def test_the_list_does_not_wait_long_for_cognito(app_state, monkeypatch):
+    app, user_table, cognito = app_state
+    put_user(user_table)
+    pending(cognito)
+    monkeypatch.setattr(app, "_INVITED_LOOKUP_SECONDS", -1)
+    assert "invited" not in listed(app)[TARGET_SUB]
+    cognito.admin_get_user.assert_not_called()
+
+
+def test_resend_invite_sends_once_and_is_rate_limited(app_state, monkeypatch):
+    app, user_table, cognito = app_state
+    put_user(user_table)
+    pending(cognito)
+    assert_response(resend(app), 204)
+    cognito.admin_create_user.assert_called_once_with(
+        UserPoolId=USER_POOL_ID, Username="test.user@example.com", MessageAction="RESEND",
+        DesiredDeliveryMediums=["EMAIL"])
+    limited = resend(app)
+    refused(limited, 429, "invitation was just sent")
+    assert limited["headers"]["Retry-After"] == "300"
+    assert cognito.admin_create_user.call_count == 1
+    monkeypatch.setattr(app, "_utc_now", lambda: "2026-12-31T00:00:00Z")
+    assert_response(resend(app), 204)
+
+
+def test_a_resend_that_fails_can_be_tried_again(app_state):
+    app, user_table, cognito = app_state
+    put_user(user_table)
+    pending(cognito)
+    cognito.admin_create_user.side_effect = client_error("CodeDeliveryFailureException", "AdminCreateUser")
+    assert resend(app)["statusCode"] == 503
+    cognito.admin_create_user.side_effect = None
+    assert_response(resend(app), 204)
+
+
+def test_resend_after_the_first_login_is_409(app_state):
+    app, user_table, cognito = app_state
+    put_user(user_table)
+    pending(cognito, "CONFIRMED")
+    refused(resend(app), 409, "user has already logged in")
+    cognito.admin_create_user.assert_not_called()
+
+
+def test_a_first_login_during_the_resend_is_409(app_state):
+    app, user_table, cognito = app_state
+    put_user(user_table)
+    pending(cognito)
+    cognito.admin_create_user.side_effect = client_error("UnsupportedUserStateException", "AdminCreateUser")
+    refused(resend(app), 409, "user has already logged in")
+
+
+def test_resend_has_the_tenant_and_role_checks_of_the_other_routes(app_state):
+    app, user_table, cognito = app_state
+    pending(cognito)
+    put_user(user_table, user_item(tenant_id=TENANT_B))
+    refused(resend(app), 404, "user not found")
+    put_user(user_table, user_item(role="owner_user", location_id=""))
+    assert_response(resend(app), 403)
+    put_user(user_table)
+    assert_response(resend(app, groups='["staff_user"]'), 403)
+    cognito.admin_create_user.assert_not_called()

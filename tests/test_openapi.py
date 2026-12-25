@@ -79,6 +79,7 @@ EXPECTED_OPERATIONS = {
     "/users/me/guide": frozenset({"get", "put"}),
     "/users/{cognitoSub}/deactivate": frozenset({"post"}),
     "/users/{cognitoSub}/reactivate": frozenset({"post"}),
+    "/users/{cognitoSub}/resend-invite": frozenset({"post"}),
     "/users/{cognitoSub}/group": frozenset({"put"}),
     "/tenant": frozenset({"get", "patch"}),
     "/insights": frozenset({"get"}),

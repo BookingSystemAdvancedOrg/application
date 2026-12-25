@@ -59,6 +59,7 @@ NONE = menu.STATION_NONE
 COURSES = ("starters", "mains", "desserts", "drinks")
 COURSE_NAMES = {"starters": "Förrätt", "mains": "Varmrätt", "desserts": "Efterrätt", "drinks": "Dryck"}
 SENT, PREPARING, READY, CANCELLED = "sent", "preparing", "ready", "cancelled"
+SERVED = "served"  # accepted by set_status; stored as servedAt, the ticket stays ready
 STATUSES = (SENT, PREPARING, READY)
 MAX_STATIONS = 16  # Kök, Dryck and one per Annat printer (12 printers at most)
 MAX_CATEGORIES = 40
@@ -73,7 +74,8 @@ VIEW_FIELDS = ("sourceId", "stationId", "stationName", "entries", "allergy", "st
                "mode", "tableLabel", "placedAt", "createdAt", "updatedAt",
                # staff table orders (shared/tab_tickets.py)
                "tableId", "kind", "tabId", "round", "covers", "waiter", "fire", "waiting", "fromLabel", "toLabel",
-               "voidReason")
+               "voidReason", "readyAt", "servedAt")
+_TAB_SOURCE = re.compile(r"[0-9a-f]{32}r[0-9]{1,4}")
 # A note that mentions an allergy makes the whole order an allergy order.
 _ALLERGY = re.compile(r"allerg|celiaki|glutenfri|laktosfri|mjölkprotein|jordnöt|nötter|nötfri|skaldjur|"
                       r"anafylax|epipen", re.IGNORECASE)
@@ -349,21 +351,38 @@ def relabel(location_id, source_prefix, table_id, table_label, now):
 
 
 def set_status(location_id, source_id, station_id, status, actor, now):
+    """The kitchen's sent/preparing/ready, or the waiter's "served" on a
+    ready table-order ticket. readyAt keeps the first Klar; leaving ready
+    takes both stamps away."""
     from shared import printing
-    if status not in STATUSES:
-        raise ValueError("status must be sent, preparing or ready")
+    served = status == SERVED
+    if status not in STATUSES and not served:
+        raise ValueError("status must be sent, preparing, ready or served")
+    if served and not _TAB_SOURCE.fullmatch(source_id):
+        raise ValueError("only table order tickets can be served")
+    key = {"PK": printing.pk(location_id), "SK": f"TICKET#{source_id}#{station_id}"}
+    names, values = {"#s": "status"}, {":now": printing.iso(now), ":by": actor}
+    if served:
+        expression = "SET servedAt = if_not_exists(servedAt, :now), updatedAt = :now, updatedBy = :by"
+        condition = "attribute_exists(PK) AND #s = :ready"
+        values[":ready"] = READY
+    else:
+        expression = "SET #s = :s, updatedAt = :now, updatedBy = :by"
+        condition = "attribute_exists(PK) AND #s <> :cancelled"
+        values.update({":s": status, ":cancelled": CANCELLED})
+        expression += ", readyAt = if_not_exists(readyAt, :now)" if status == READY else " REMOVE readyAt, servedAt"
     try:
-        return _table().update_item(
-            Key={"PK": printing.pk(location_id), "SK": f"TICKET#{source_id}#{station_id}"},
-            UpdateExpression="SET #s = :s, updatedAt = :now, updatedBy = :by",
-            ConditionExpression="attribute_exists(PK) AND #s <> :cancelled",
-            ExpressionAttributeNames={"#s": "status"},
-            ExpressionAttributeValues={":s": status, ":now": printing.iso(now), ":by": actor, ":cancelled": CANCELLED},
-            ReturnValues="ALL_NEW")["Attributes"]
+        return _table().update_item(Key=key, UpdateExpression=expression, ConditionExpression=condition,
+                                    ExpressionAttributeNames=names, ExpressionAttributeValues=values,
+                                    ReturnValues="ALL_NEW")["Attributes"]
     except ClientError as exc:
-        if dynamo.conditional_failed(exc):
-            raise printing.NotFound from None
-        raise
+        if not dynamo.conditional_failed(exc):
+            raise
+        if served:
+            current = _table().get_item(Key=key, ConsistentRead=True).get("Item")
+            if current and current.get("status") != CANCELLED:
+                raise printing.Conflict("not_ready") from None
+        raise printing.NotFound from None
 
 
 def cancel(location_id, source_id, now):

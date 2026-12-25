@@ -263,6 +263,16 @@ def test_sms_carries_one_cancel_link_the_email_keeps_the_plain_manage_link(env):
     assert "steg=avboka" not in email["Message"]["Body"]["Text"]["Data"]
 
 
+def test_the_email_says_change_or_cancel_and_the_sms_stays_as_short(env):
+    module, ses, sns = env
+    run(module, record(booking(), event_name="INSERT"))
+    email = next(c for c in ses.calls if c["Destination"]["ToAddresses"] == ["anna@example.se"])
+    assert "Ändra eller avboka din bokning:\nhttps://" in email["Message"]["Body"]["Text"]["Data"]
+    assert "Ändra eller avboka din bokning</a>" in email["Message"]["Body"]["Html"]["Data"]
+    # The SMS link opens the cancel step: its wording and length are unchanged.
+    assert " Avboka: https://" in sns.calls[0]["Message"] and "Ändra" not in sns.calls[0]["Message"]
+
+
 def test_english_sms_says_cancel_with_the_same_link(env):
     module, ses, sns = env
     run(module, record(booking(language="en"), event_name="INSERT"))

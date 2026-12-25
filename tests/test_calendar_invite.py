@@ -34,7 +34,7 @@ def test_event_fields_parse_back():
     assert str(vevent["UID"]) == "a" * 32 + "@booqy.se"
     assert str(vevent["SUMMARY"]) == "Bord hos Pizzeria Roma Södermalm"
     assert str(vevent["LOCATION"]) == "Götgatan 1, 118 46 Stockholm"
-    assert str(vevent["DESCRIPTION"]) == f"Bord för 3 personer.\nSe eller avboka: {LINK}"
+    assert str(vevent["DESCRIPTION"]) == f"Bord för 3 personer.\nÄndra eller avboka: {LINK}"
     assert vevent.decoded("DTSTART") == datetime(2026, 9, 20, 16, 0, tzinfo=timezone.utc)
     assert vevent.decoded("DTEND") == datetime(2026, 9, 20, 18, 0, tzinfo=timezone.utc)
     assert vevent.decoded("DTSTAMP") == NOW

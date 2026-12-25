@@ -65,6 +65,58 @@ def test_card_session_is_a_setup_checkout_on_the_platform_account(app, stripe_ca
     assert staff["statusCode"] == 403
 
 
+def _plan(tenants, plan_id, price):
+    tenants.put_item(Item={"PK": f"PLAN#{plan_id}", "SK": "PLAN", "planId": plan_id, "priceSek": price})
+
+
+def _set_plan(tenants, plan_id):
+    tenants.update_item(Key={"PK": f"TENANT#{TENANT_A}", "SK": "PROFILE"}, UpdateExpression="SET planId = :p",
+                        ExpressionAttributeValues={":p": plan_id})
+
+
+def test_the_owner_sees_their_own_price_else_the_plans(app, stripe_calls):  # noqa: F811
+    module, tenants = app
+    def price(path="/tenant", **event):
+        body = body_of(module.handler(make_event("GET", path, **event), None))
+        return (body["billing"] or {}).get("priceSek")
+    _set_plan(tenants, "plus")
+    assert price() is None  # no catalogue row
+    _plan(tenants, "plus", 4695)
+    assert price() == price("/tenant/billing") == 4695
+    _billing(tenants, priceSek=3900)
+    assert price() == price("/tenant/billing") == 3900
+    _set_plan(tenants, "free")
+    assert price() is None and price("/tenant/billing") is None
+
+
+def test_staff_never_receive_prices_or_receipts(app, stripe_calls):  # noqa: F811
+    module, tenants = app
+    calls, _ = stripe_calls
+    _set_plan(tenants, "plus")
+    _plan(tenants, "plus", 4695)
+    _billing(tenants, customerId="cus_A")
+    response = module.handler(make_event("GET", "/tenant", role="staff_user"), None)
+    assert response["statusCode"] == 200 and body_of(response)["billing"] is None
+    assert "4695" not in response["body"]
+    assert module.handler(make_event("GET", "/tenant/billing", role="staff_user"), None)["statusCode"] == 403
+    assert calls == []
+
+
+def test_the_latest_paid_invoices_are_the_restaurants_own(app, stripe_calls):  # noqa: F811
+    module, tenants = app
+    calls, answers = stripe_calls
+    _billing(tenants, customerId="cus_A")
+    answers["paid"] = [
+        {"id": "in_7", "number": "F-0007", "total": 586875, "status_transitions": {"paid_at": 1_700_000_000},
+         "hosted_invoice_url": "https://invoice.stripe.com/i/7", "metadata": {"tenantId": TENANT_A}},
+        {"id": "in_8", "number": "F-0008", "total": 100, "metadata": {"tenantId": "someone-else"}},
+    ]
+    body = body_of(module.handler(make_event("GET", "/tenant/billing"), None))
+    assert body["paid"] == [{"number": "F-0007", "amountSek": 5868.75, "date": "2023-11-14",
+                             "url": "https://invoice.stripe.com/i/7", "description": None}]
+    assert calls[-1][2] == {"customer": "cus_A", "status": "paid", "limit": 12} and calls[-1][3] is None
+
+
 def test_open_invoices_with_their_payment_links(app, stripe_calls):  # noqa: F811
     module, tenants = app
     calls, answers = stripe_calls
@@ -111,7 +163,7 @@ def test_an_uncollectible_invoice_is_still_listed_and_past_due(app, stripe_calls
     assert [(i["number"], i["amountDueSek"], i["overdue"], i["url"]) for i in body["invoices"]] == [
         ("F-0004", 1237.5, True, "https://invoice.stripe.com/i/4"), ("F-0005", 450.0, False, None)]
     assert body["billing"]["pastDue"] is True
-    assert [c[2]["status"] for c in calls] == ["open", "uncollectible"]
+    assert [c[2]["status"] for c in calls] == ["open", "uncollectible", "paid"]
 
 
 def test_the_days_to_pay_come_from_the_config(app, monkeypatch):  # noqa: F811

@@ -701,6 +701,45 @@ paths:
         '503':
           $ref: '#/components/responses/UserServiceUnavailable'
 
+  /users/{cognitoSub}/resend-invite:
+    parameters:
+      - $ref: '#/components/parameters/CognitoSub'
+    post:
+      tags:
+        - Users
+      summary: Send the invitation email again
+      operationId: resendUserInvite
+      description: |
+        Sends a new temporary password to a user who has never logged in
+        (Cognito `MessageAction: RESEND`). Same tenant, role and location
+        rules as the other user routes: owners may resend to staff, staff
+        granted Personal only to staff of their own location, and another
+        tenant's user is 404. At most one resend per user every five minutes.
+      security:
+        - bearerAuth: []
+      x-required-groups:
+        - owner_user
+      responses:
+        '204':
+          description: Sent.
+          headers:
+            Cache-Control:
+              $ref: '#/components/headers/CacheControlNoStore'
+        '400':
+          $ref: '#/components/responses/NoStoreBadRequest'
+        '401':
+          $ref: '#/components/responses/GatewayUnauthorized'
+        '403':
+          $ref: '#/components/responses/NoStoreForbidden'
+        '404':
+          $ref: '#/components/responses/UserNotFound'
+        '409':
+          $ref: '#/components/responses/NoStoreConflict'
+        '429':
+          $ref: '#/components/responses/NoStoreTooManyRequests'
+        '503':
+          $ref: '#/components/responses/UserServiceUnavailable'
+
   /users/{cognitoSub}/deactivate:
     parameters:
       - $ref: '#/components/parameters/CognitoSub'
@@ -3502,7 +3541,9 @@ paths:
         - name: compare
           in: query
           required: false
-          description: The equally long period before, the same days a year earlier, or none.
+          description: 'previous: both dates back ceil(days/7) weeks, so weekdays match. year: 364 days back for
+            periods up to 14 days, else the same calendar dates (29 February becomes 28). none. The answer''s
+            compare.from and compare.to are the dates used.'
           schema:
             type: string
             enum: [previous, year, none]
@@ -3734,21 +3775,23 @@ paths:
     get:
       tags:
         - Account
-      summary: Booqy's unpaid invoices to the restaurant
+      summary: Booqy's invoices to the restaurant
       operationId: getTenantBilling
       description: |
         Owner only. The restaurant as Booqy's customer (the platform Stripe
         account, never the restaurant's own connected account): the billing
         summary and the unpaid invoices (open, or uncollectible after
         Stripe's last card attempt), oldest due first, each with its
-        Stripe payment page. 503 when Stripe cannot be reached.
+        Stripe payment page; `paid` is the latest 12 paid ones, newest
+        first, with their Stripe receipt page. 503 when Stripe cannot be
+        reached.
       security:
         - bearerAuth: []
       x-required-groups:
         - owner_user
       responses:
         '200':
-          description: The summary and the unpaid invoices.
+          description: The summary, the unpaid and the latest paid invoices.
           headers:
             Cache-Control:
               $ref: '#/components/headers/CacheControlNoStore'
@@ -3757,10 +3800,22 @@ paths:
               schema:
                 type: object
                 additionalProperties: false
-                required: [billing, invoices]
+                required: [billing, invoices, paid]
                 properties:
                   billing:
                     $ref: '#/components/schemas/TenantBillingSummary'
+                  paid:
+                    type: array
+                    maxItems: 12
+                    items:
+                      type: object
+                      additionalProperties: false
+                      properties:
+                        number: {type: string, nullable: true}
+                        amountSek: {type: number, description: The invoice total incl. VAT.}
+                        date: {type: string, format: date, nullable: true, description: The day it was paid.}
+                        url: {type: string, nullable: true}
+                        description: {type: string, nullable: true}
                   invoices:
                     type: array
                     items:
@@ -7453,7 +7508,7 @@ paths:
         - Catering
       summary: List catering requests
       operationId: listCateringRequests
-      description: 'Newest first; ?status= filters (comma separated, e.g. requested,change_requested,customer_signed). Rows carry customerSignedAt, countersignBy, invoiceDueDate and signOrder (customer_first; absent = legacy) when set.'
+      description: 'Newest first; ?status= filters (comma separated, e.g. requested,change_requested,customer_signed). Rows carry expiresAt (answer the request by then, the same value as the detail), customerSignedAt, countersignBy, invoiceDueDate and signOrder (customer_first; absent = legacy) when set.'
       security:
         - bearerAuth: []
       x-required-groups: [staff_user, owner_user]
@@ -8679,15 +8734,23 @@ paths:
               additionalProperties: false
               required: [status]
               properties:
-                status: {type: string, enum: [sent, preparing, ready]}
+                status:
+                  type: string
+                  enum: [sent, preparing, ready, served]
+                  description: served (table order tickets only) stores servedAt; the status stays ready.
+                    sent and preparing take readyAt and servedAt away.
       responses:
         '200':
           description: The ticket.
           content:
             application/json:
               schema: {$ref: '#/components/schemas/StationTicket'}
+        '400':
+          description: Unknown status, or served on a ticket that is not a table order's.
         '404':
           description: Unknown or cancelled ticket.
+        '409':
+          description: not_ready (served before the ticket is ready).
 
   /locations/{locationId}/print/tickets/{sourceId}/{stationId}/print:
     parameters:
@@ -9203,6 +9266,16 @@ components:
                 - preparing
                 - ready
                 - cancelled
+              readyAt:
+                type: string
+                format: date-time
+                description: Only on ready tickets.
+              servedAt:
+                type: string
+                format: date-time
+                description: 'A ready ticket that no longer waits on the pass: marked served, or (worked out
+                  when read) a later course was sent, the tab was paid or closed, or 15 minutes passed since
+                  readyAt. Food waits while status is ready and servedAt is missing.'
         reason:
           type: string
         note:
@@ -9442,6 +9515,8 @@ components:
                 type: array
                 items:
                   type: string
+              allergensNone:
+                type: boolean
               options:
                 type: array
                 items:
@@ -9587,6 +9662,8 @@ components:
         stationId: {type: string}
         stationName: {type: string}
         status: {type: string, enum: [sent, preparing, ready, cancelled]}
+        readyAt: {type: string, format: date-time, description: When it was first marked ready.}
+        servedAt: {type: string, format: date-time, description: When a waiter marked a table order ticket served.}
         allergy: {type: boolean}
         notes: {type: string}
         orderId: {type: string}
@@ -10879,6 +10956,9 @@ components:
       type: object
       additionalProperties: false
       properties:
+        priceSek:
+          type: integer
+          description: Monthly price in SEK ex VAT, the customer's own or the plan's. Absent on Free or when unknown.
         customer:
           type: boolean
           description: Booqy has created the billing customer (the agreement has started).
@@ -12298,6 +12378,12 @@ components:
             One-hour presigned link to the user's optional profile picture
             (256x256 WebP), or null (show initials). Only on GET /list-users
             and GET /users/{cognitoSub}.
+        invited:
+          type: boolean
+          description: >-
+            true while the invited person has not logged in yet. Only on GET
+            /list-users; absent after the first login or when it cannot be
+            looked up.
 
     UserList:
       type: object
@@ -13303,6 +13389,14 @@ components:
         enum: [gluten, crustaceans, eggs, fish, peanuts, soy, milk, nuts, celery, mustard, sesame, sulphites,
                lupin, molluscs]
 
+    MenuAllergensNone:
+      type: boolean
+      nullable: true
+      description: |
+        true = the restaurant answered "none of the 14 allergens". Returned only then; a dish with neither
+        this nor allergens has not been answered. true together with allergens is 400; saving allergens
+        clears it; false or null clears it.
+
     MenuOptionGroups:
       type: array
       maxItems: 10
@@ -13404,6 +13498,8 @@ components:
           $ref: '#/components/schemas/MenuImageFocus'
         allergens:
           $ref: '#/components/schemas/MenuAllergens'
+        allergensNone:
+          $ref: '#/components/schemas/MenuAllergensNone'
         options:
           $ref: '#/components/schemas/MenuOptionGroups'
         expectedUpdatedAt:
@@ -13572,6 +13668,8 @@ components:
           type: boolean
         allergens:
           $ref: '#/components/schemas/MenuAllergens'
+        allergensNone:
+          $ref: '#/components/schemas/MenuAllergensNone'
         options:
           $ref: '#/components/schemas/MenuOptionGroups'
         alcohol:
@@ -13643,6 +13741,8 @@ components:
             returned unchanged.
         allergens:
           $ref: '#/components/schemas/MenuAllergens'
+        allergensNone:
+          $ref: '#/components/schemas/MenuAllergensNone'
         options:
           $ref: '#/components/schemas/MenuOptionGroups'
         alcohol:

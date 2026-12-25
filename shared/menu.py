@@ -343,7 +343,7 @@ def routing_view(item):
 
 ALLERGENS = ("gluten", "crustaceans", "eggs", "fish", "peanuts", "soy", "milk", "nuts", "celery", "mustard",
              "sesame", "sulphites", "lupin", "molluscs")
-OPTION_FIELDS = ("allergens", "options")
+OPTION_FIELDS = ("allergens", "allergensNone", "options")
 OPTION_GROUPS_MAX = 10
 OPTION_CHOICES_MAX = 20
 OPTION_NAME_MAX = 40
@@ -414,6 +414,13 @@ def validate_options(body):
                                 or len(set(raw)) != len(raw)):
             raise ValueError("allergens must be a list of EU allergen codes")
         fields["allergens"] = [a for a in ALLERGENS if a in raw] if raw else None
+    if "allergensNone" in body:
+        if body["allergensNone"] is not None and not isinstance(body["allergensNone"], bool):
+            raise ValueError("allergensNone must be true or false")
+        fields["allergensNone"] = True if body["allergensNone"] else None
+    if fields.get("allergens"):
+        check_allergens({**body, "allergens": fields["allergens"]})
+        fields["allergensNone"] = None  # naming allergens answers the question
     if "options" in body:
         raw = body["options"]
         if raw is not None and (not isinstance(raw, list) or len(raw) > OPTION_GROUPS_MAX):
@@ -425,8 +432,16 @@ def validate_options(body):
     return fields
 
 
+def check_allergens(item):
+    if item.get("allergensNone") is True and item.get("allergens"):
+        raise ValueError("allergensNone cannot be true together with allergens")
+
+
 def options_view(item):
+    """``allergensNone`` is there only when the restaurant answered "none of
+    the 14"; no allergens and no flag means nobody has answered."""
     return {"allergens": list(item.get("allergens") or []),
+            **({"allergensNone": True} if item.get("allergensNone") is True and not item.get("allergens") else {}),
             "options": [{"name": g["name"], "required": g.get("required") is True,
                          "maxChoices": int(g.get("maxChoices") or 1),
                          "choices": [{"name": c["name"], "price": c["price"]} for c in g.get("choices") or []]}

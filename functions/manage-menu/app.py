@@ -75,6 +75,7 @@ _EDITABLE_FIELDS = {
     "components",
     # Optional EU allergens and option groups (shared/menu.py); null clears.
     "allergens",
+    "allergensNone",
     "options",
     # PUT only: the updatedAt the editor loaded (409 stale_item when changed).
     "expectedUpdatedAt",
@@ -685,6 +686,7 @@ def _update_item(event, location_id, menu_item_id, caller_sub, tenant_id):
         "updatedBy": caller_sub,
         "updatedAt": _utc_now(),
     }
+    menu.check_allergens(updated)  # allergensNone sent alone for a dish with allergens
     _put_existing_item(updated, item)
     return _menu_response(HTTPStatus.OK.value, _public_item(updated))
 

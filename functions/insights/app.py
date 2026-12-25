@@ -97,13 +97,17 @@ def _year_back(iso):
 
 
 def compare_range(first, last, mode):
+    """The compare period, weekday against weekday: "previous" goes back the
+    whole weeks that cover the period; "year" goes back 52 weeks for up to two
+    weeks, else the same calendar dates."""
     if mode == "none":
         return None
-    if mode == "year":
-        return _year_back(first), _year_back(last)
     n = (date.fromisoformat(last) - date.fromisoformat(first)).days + 1
-    return ((date.fromisoformat(first) - timedelta(days=n)).isoformat(),
-            (date.fromisoformat(first) - timedelta(days=1)).isoformat())
+    if mode == "year" and n > 14:
+        return _year_back(first), _year_back(last)
+    back = timedelta(days=364 if mode == "year" else (n + 6) // 7 * 7)
+    return ((date.fromisoformat(first) - back).isoformat(),
+            (date.fromisoformat(last) - back).isoformat())
 
 
 def _today(location, now):

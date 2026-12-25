@@ -806,7 +806,9 @@ def _hook(event):
         return {"ok": False, "status": 400, "code": "tenant_required"}
     if hook == "privacy.export":
         items = [{"kind": "waitlist_entry", "locationId": e["locationId"], "date": e["date"], "name": e.get("name"),
-                  "partySize": int(e["partySize"]), "status": e.get("status"), "joinedAt": e.get("joinedAt")}
+                  "phone": e.get("phone"), "email": e.get("email"), "note": e.get("note"),
+                  "partySize": int(e["partySize"]), "wantFrom": e.get("wantFrom"), "wantUntil": e.get("wantUntil"),
+                  "status": e.get("status"), "joinedAt": e.get("joinedAt")}
                  for e in _guest_entries(tenant_id, event)]
         return {"ok": True, "items": items}
     if hook == "privacy.erase":

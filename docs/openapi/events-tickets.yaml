@@ -1064,9 +1064,10 @@ paths:
         '409':
           description: sold_out, type_sold_out, sales_closed (also a resale window that has closed), no_stripe_account,
             changed_retry, resale_taken (a listed ticket another buyer claimed or that was withdrawn),
-            previous_order_paid (the order in replacesOrderId is paid or being paid; nothing is released),
+            previous_order_paid (the order in replacesOrderId is paid or being paid),
             free_tickets_sent (this free order is already issued to another e-mail; `message` asks the guest to
             contact the restaurant). The same orderId with another choice or e-mail is changed_retry.
+            The order in replacesOrderId keeps its seats and its payment after a 409.
           content:
             application/json:
               schema: *id002
@@ -1758,6 +1759,9 @@ components:
               imageKey: *id001
               imageAlt: *id001
               nextOccurrence: *id001
+              moreDates:
+                type: integer
+                description: Later dates on sale besides nextOccurrence.
               fromPriceSek:
                 type: number
               soldOut: *id006
@@ -1854,8 +1858,8 @@ components:
         replacesOrderId:
           type: string
           description: >-
-            The guest's own held order that this one replaces ("Ändra biljetterna"): its payment is cancelled and
-            its seats are free again before the new choice is checked. An unknown, expired or foreign id is ignored.
+            The guest's own held order that this one replaces ("Ändra biljetterna"): its seats count as free
+            for the new choice, and it is cancelled only when the new choice is accepted. An unknown, expired or foreign id is ignored.
         turnstileToken:
           type: string
           deprecated: true

@@ -39,8 +39,8 @@ TRIGGER:
     becomes the owner's API Gateway event, seed routes only (shared/console_invoke.py dev_twin_entry).
     Lambda invoke (no requestContext): {"hook": ...} stripe.event, accounting.events,
     insights.events, privacy.export, privacy.erase, tenant.purge;
-    EventBridge Scheduler {"job": "sweep"} every 5 minutes (hold expiry, owed
-    Stripe refunds, mass refund jobs; stops before the Lambda's time runs out
+    EventBridge Scheduler {"job": "sweep"} every 5 minutes (hold expiry, unsent
+    ticket e-mails, owed Stripe refunds, mass refund jobs; stops before the Lambda's time runs out
     and continues next time) and {"job": "nightly"} (24-month contact clean-up).
 
 PURPOSE:
@@ -106,6 +106,7 @@ logger.setLevel(logging.INFO)
 CHECKOUT_IP_LIMIT = (10, 600)
 TRANSFER_IP_LIMIT = (20, 3600)
 TICKETS_SEND_GRACE_SECONDS = 120
+TICKETS_ALARM_AFTER = timedelta(hours=1)  # a dozen sweeps could not mail the tickets: a person looks
 JOB_BATCH = 200
 INLINE_REFUNDS = 10  # K9 refunds this many tickets before answering 202; the sweep does the rest
 RESALE_PER_ORDER = 4  # listed tickets one checkout may buy (4 transaction items each, 25 per transaction)
@@ -221,10 +222,12 @@ def _site_link(tenant_id, path, token):
 
 
 def _send_tickets(tenant_id, order, event_row, occ, location):
-    """One email with every ticket link (the QR is on the ticket page). Stamped
-    only once notification took it, so a webhook replay sends it again."""
+    """One email with every ticket link (the QR is on the ticket page). True
+    once notification took it: then the order is stamped and its MAIL row,
+    written with the tickets, is gone. Until then the sweep sends it again,
+    so a failure here never fails the purchase or the webhook."""
     if order.get("ticketsSentAt") or not order.get("buyerEmail"):
-        return
+        return True
     name = (location.get("name") or "restaurangen").strip()
     link = _site_link(tenant_id, "/biljett", qr.token("o", tenant_id, order["orderId"]))
     count = int(order["qty"])
@@ -236,11 +239,18 @@ def _send_tickets(tenant_id, order, event_row, occ, location):
             + (f"\nVillkor för återbetalning: {(event_row.get('settings') or {}).get('refundPolicy')}\n"
                if (event_row.get("settings") or {}).get("refundPolicy") else "")
             + "\nSpara mejlet: den som har länken kan visa biljetterna.\n")
-    _notify(tenant_id, order["locationId"], "events-tickets.tickets", order["buyerEmail"],
-            f"Dina biljetter till {event_row['title']}", text)
+    try:
+        _notify(tenant_id, order["locationId"], "events-tickets.tickets", order["buyerEmail"],
+                f"Dina biljetter till {event_row['title']}", text)
+    except NotificationUnavailable as exc:
+        logger.warning(json.dumps({"tickets": "not_sent_yet", "tenantId": tenant_id, "orderId": order["orderId"],
+                                   "notification": str(exc)}))
+        return False
     et.table().update_item(Key=et.order_key(tenant_id, order["orderId"]), UpdateExpression="SET ticketsSentAt = :at",
                            ConditionExpression="attribute_exists(PK)",
                            ExpressionAttributeValues={":at": et.iso(et.now())})
+    et.table().delete_item(Key=et.mail_key(tenant_id, order["orderId"]))
+    return True
 
 
 # --- loading with 404s --------------------------------------------------------------------------
@@ -1386,7 +1396,7 @@ def public_list(event):
         if not upcoming or not types:
             continue
         out.append({"eventId": ev["eventId"], "title": ev["title"], **media.image_view(ev),
-                    "nextOccurrence": upcoming[0]["startAt"],
+                    "nextOccurrence": upcoming[0]["startAt"], "moreDates": len(upcoming) - 1,
                     "fromPriceSek": min(int(t["priceOre"]) for t in types) / 100,
                     "soldOut": all(et.left(o) == 0 for o in upcoming)})
     out.sort(key=lambda e: e["nextOccurrence"])
@@ -1484,20 +1494,39 @@ def _checkout_lines(body, types, settings, at_iso):
     return lines, total
 
 
-def _hold_items(tenant_id, occ, types_by_id, lines, qty):
+def _own_seats(replaced, occ):
+    """What the replaced order holds of the same rows: (seats of `occ`, {typeId: seats})."""
+    if not replaced or replaced.get("resale") or replaced["eventId"] != occ["eventId"]:
+        return 0, {}
+    return (int(replaced["qty"]) if replaced["occurrenceId"] == occ["occurrenceId"] else 0,
+            {ln["typeId"]: int(ln["qty"]) for ln in replaced["lines"]})
+
+
+def _with_own_seats(replaced, occ, types):
+    """The rows as they are for the guest who holds `replaced`: its seats count as free."""
+    seats, by_type = _own_seats(replaced, occ)
+    return ({**occ, "held": int(occ.get("held") or 0) - seats, "seatsLeft": int(occ["seatsLeft"]) + seats},
+            [{**t, "seatsLeft": int(t["seatsLeft"]) + by_type.get(t["typeId"], 0)} if "seatsLeft" in t else t
+             for t in types])
+
+
+def _hold_items(tenant_id, occ, types_by_id, lines, qty, replaced=None):
     """The hold is conditional on the seats (and the price at checkout),
     not on the type's version: the owner renaming a type must not turn a
-    checkout into type_sold_out."""
+    checkout into type_sold_out. Of the rows a `replaced` order holds too,
+    only the difference moves: a transaction writes each row once."""
+    own, own_types = _own_seats(replaced, occ)
     items = [_update({"PK": occ["PK"], "SK": occ["SK"]},
                      "SET held = held + :q, taken = taken + :q, seatsLeft = seatsLeft - :q",
-                     {":q": qty, ":sched": "scheduled"}, "seatsLeft >= :q AND #s = :sched", {"#s": "status"})]
+                     {":q": qty - own, ":sched": "scheduled"}, "seatsLeft >= :q AND #s = :sched", {"#s": "status"})]
     for line in lines:
         t = types_by_id[line["typeId"]]
         capped = "seatsLeft" in t
         items.append(_update({"PK": t["PK"], "SK": t["SK"]},
                              "SET held = held + :q, taken = taken + :q"
                              + (", seatsLeft = seatsLeft - :q" if capped else ""),
-                             {":q": line["qty"], ":p": line["priceOre"], ":r": line["vatRate"]},
+                             {":q": line["qty"] - own_types.get(line["typeId"], 0), ":p": line["priceOre"],
+                              ":r": line["vatRate"]},
                              "attribute_exists(PK) AND priceOre = :p AND vatRate = :r AND "
                              + ("seatsLeft >= :q" if capped else _cap_guard(t))))
     return items
@@ -1566,18 +1595,18 @@ def checkout(event):
     if not ev or ev["status"] != "published" or not occ:
         raise et.EventsError(404, "not found")
     replaced = _replaced_order(ctx, body.get("replacesOrderId"))
-    if replaced:  # before the seats are counted: the guest's own hold must not make the new choice sold out
+    if replaced:
         _admit(event)
-        _release_replaced(ctx.tenant_id, replaced)
-        occ = et.get({"PK": occ["PK"], "SK": occ["SK"]}) or occ
-    _, types = et.event_parts(ctx.tenant_id, event_id)
+        _still_unpaid(replaced)
+    # The guest's own hold never makes the new choice sold out; it is given back only with the new one taken.
+    occ, types = _with_own_seats(replaced, occ, et.event_parts(ctx.tenant_id, event_id)[1])
     at = et.now()
     resale_ids = body.get("resaleTransferIds")
     if resale_ids not in (None, []):
         if body.get("lines"):
             raise et.EventsError(400, "lines is invalid", "lines")  # a resale order holds no new seats
         lines, qty, hold, claimed = _resale_lines(ctx, ev, occ, resale_ids, at, order_id,
-                                                  et.email_hash(ctx.tenant_id, body["buyerEmail"]))
+                                                  et.email_hash(ctx.tenant_id, body["buyerEmail"]), replaced)
     else:
         lines, qty = _checkout_lines(body, types, ev.get("settings") or {}, et.iso(at))
         hold, claimed = None, None
@@ -1609,20 +1638,34 @@ def checkout(event):
     if phone:
         order["buyerPhone"] = phone.strip()
     types_by_id = {t["typeId"]: t for t in types}
+    items = hold if hold is not None else _hold_items(ctx.tenant_id, occ, types_by_id, lines, qty, replaced)
+    intent = None
+    if replaced:
+        if amount:  # first, so that Stripe being down costs the guest nothing
+            # A refused choice leaves no order, only this unpaid intent: another choice needs another key.
+            choice = hashlib.sha256(json.dumps([buyer, amount, ev["title"]]).encode()).hexdigest()[:12]
+            intent = _new_intent(ctx.tenant_id, order, ev, f"-{choice}")
+            order["paymentIntentId"] = intent["id"]
+        items += _give_back_items(ctx.tenant_id, replaced, items)
     try:
-        _txn([*(hold if hold is not None else _hold_items(ctx.tenant_id, occ, types_by_id, lines, qty)), _put(order)])
+        _txn([*items, _put(order)])
     except ClientError as exc:
         if not et.cancelled_txn(exc):
             raise
         again = et.get(et.order_key(ctx.tenant_id, order_id))
         if again:
             return _checkout_retry(ctx, again, body)
+        if replaced:
+            status = (et.get(et.order_key(ctx.tenant_id, replaced["orderId"])) or {}).get("status")
+            if status != "pending":  # paid, or its hold ran out, between our read and the write
+                raise et.EventsError(409, "previous_order_paid" if status in ("paid", "partly_refunded")
+                                     else "changed_retry")
         if claimed is not None:
             raise et.EventsError(409, "resale_taken")  # another buyer claimed a listing, or it was withdrawn
-        occ = et.get({"PK": occ["PK"], "SK": occ["SK"]}) or occ
+        occ, fresh = _with_own_seats(replaced, et.get({"PK": occ["PK"], "SK": occ["SK"]}) or occ,
+                                     et.event_parts(ctx.tenant_id, event_id)[1])
         if et.left(occ) < qty:
             raise et.EventsError(409, "sold_out")
-        _, fresh = et.event_parts(ctx.tenant_id, event_id)
         fresh_by_id = {t["typeId"]: t for t in fresh}
         for ln in lines:
             t = fresh_by_id.get(ln["typeId"])
@@ -1630,22 +1673,19 @@ def checkout(event):
                     or ("seatsLeft" in t) != ("seatsLeft" in types_by_id[ln["typeId"]]):
                 raise et.EventsError(409, "changed_retry")  # the price or the cap changed under the guest: reload
         raise et.EventsError(409, "type_sold_out")
+    if replaced:
+        _end_replaced(ctx.tenant_id, replaced, order)
     if not amount:
         _issue(ctx.tenant_id, order, None)
         return http.respond(200, {"amountSek": 0, "expiresAt": order["expiresAt"]})
-    try:
-        # Only card (Apple Pay, Google Pay), Swish and Klarna (shared/payment_methods.py).
-        intent = pm.payment_intent({
-            "amount": amount, "currency": "sek",
-            "description": f"Biljetter {ev['title'][:60]}", "receipt_email": buyer,
-            "metadata": {"kind": "ticket", "tenantId": ctx.tenant_id, "locationId": location_id, "orderId": order_id},
-        }, account=account, idempotency_key=f"ticket-{order_id}")
-    except (stripe.StripeError, stripe.StripeUnavailable) as exc:
-        logger.warning(json.dumps({"ticket": "stripe_failed", "type": type(exc).__name__}))
-        _expire_order(ctx.tenant_id, order)
-        raise et.EventsError(502, "stripe_unavailable")
-    et.table().update_item(Key=et.order_key(ctx.tenant_id, order_id), UpdateExpression="SET paymentIntentId = :p",
-                           ExpressionAttributeValues={":p": intent["id"]})
+    if not intent:
+        try:
+            intent = _new_intent(ctx.tenant_id, order, ev)
+        except et.EventsError:
+            _expire_order(ctx.tenant_id, order)
+            raise
+        et.table().update_item(Key=et.order_key(ctx.tenant_id, order_id), UpdateExpression="SET paymentIntentId = :p",
+                               ExpressionAttributeValues={":p": intent["id"]})
     out = {"clientSecret": intent["client_secret"], "amountSek": amount / 100, "expiresAt": order["expiresAt"],
            "stripeAccount": account}
     methods = pm.offered(intent)
@@ -1654,7 +1694,22 @@ def checkout(event):
     return http.respond(200, out)
 
 
-def _resale_lines(ctx, ev, occ, raw_ids, at, order_id, buyer_hash):
+def _new_intent(tenant_id, order, ev, key=""):
+    """The order's PaymentIntent, on the restaurant's account."""
+    try:
+        # Only card (Apple Pay, Google Pay), Swish and Klarna (shared/payment_methods.py).
+        return pm.payment_intent({
+            "amount": order["amountOre"], "currency": "sek",
+            "description": f"Biljetter {ev['title'][:60]}", "receipt_email": order["buyerEmail"],
+            "metadata": {"kind": "ticket", "tenantId": tenant_id, "locationId": order["locationId"],
+                         "orderId": order["orderId"]},
+        }, account=order["stripeAccountId"], idempotency_key=f"ticket-{order['orderId']}{key}")
+    except (stripe.StripeError, stripe.StripeUnavailable) as exc:
+        logger.warning(json.dumps({"ticket": "stripe_failed", "type": type(exc).__name__}))
+        raise et.EventsError(502, "stripe_unavailable")
+
+
+def _resale_lines(ctx, ev, occ, raw_ids, at, order_id, buyer_hash, replaced=None):
     """A buyer's pick of listed tickets (ADR-K 8): one line per listing at the
     listed ticket's own price and VAT rate (never the type's current price).
     Returns (lines, qty, hold items, transferIds). The hold claims each
@@ -1662,7 +1717,8 @@ def _resale_lines(ctx, ev, occ, raw_ids, at, order_id, buyer_hash):
     is still valid and still listed, so two buyers can never pay for the same
     ticket and a ticket the owner refunded meanwhile is never sold. At most
     RESALE_PER_ORDER listings: the issue is one DynamoDB transaction (25
-    items) and each listing takes four of them."""
+    items) and each listing takes four of them. A listing the `replaced`
+    order has claimed goes straight over to this one."""
     settings = ev.get("settings") or {}
     per_order = min(int(settings.get("perOrderMax") or 10), RESALE_PER_ORDER)
     if not isinstance(raw_ids, list) or not 1 <= len(raw_ids) <= per_order or len(set(raw_ids)) != len(raw_ids) \
@@ -1677,7 +1733,9 @@ def _resale_lines(ctx, ev, occ, raw_ids, at, order_id, buyer_hash):
                 or transfer.get("locationId") != ctx.location_id:
             raise et.EventsError(404, "not found")
         ticket = et.get(et.ticket_key(ctx.tenant_id, transfer["ticketId"])) or {}
-        if transfer["status"] != "pending" or ticket.get("status") != "valid" \
+        own = bool(replaced) and transfer["status"] == "claimed" \
+            and transfer.get("claimOrderId") == replaced["orderId"]
+        if not (own or transfer["status"] == "pending") or ticket.get("status") != "valid" \
                 or ticket.get("pendingTransferId") != transfer_id:
             raise et.EventsError(409, "resale_taken")
         seller = et.get(et.order_key(ctx.tenant_id, ticket["orderId"])) or {}
@@ -1689,8 +1747,9 @@ def _resale_lines(ctx, ev, occ, raw_ids, at, order_id, buyer_hash):
                       "transferId": transfer_id, "ticketId": transfer["ticketId"]})
         hold.append(_update(et.transfer_key(ctx.tenant_id, transfer_id),
                             "SET #s = :c, claimOrderId = :o, claimedAt = :at",
-                            {":c": "claimed", ":o": order_id, ":at": et.iso(at), ":p": "pending"}, "#s = :p",
-                            {"#s": "status"}))
+                            {":c": "claimed", ":o": order_id, ":at": et.iso(at),
+                             **({":r": replaced["orderId"]} if own else {":p": "pending"})},
+                            "#s = :c AND claimOrderId = :r" if own else "#s = :p", {"#s": "status"}))
         # The ticket itself is claimed too (an Update, not a ConditionCheck: the role has no
         # dynamodb:ConditionCheckItem), conditional on it still being valid and still listed.
         hold.append(_update(et.ticket_key(ctx.tenant_id, transfer["ticketId"]), "SET resaleClaimOrderId = :o",
@@ -1753,20 +1812,50 @@ def _replaced_order(ctx, order_id):
     return order
 
 
-def _release_replaced(tenant_id, order):
-    """Gives the replaced order's seats back at once instead of when its hold
-    ends. An order that is paid, or being paid, keeps everything."""
+def _still_unpaid(order):
+    """409 when the order the guest is changing is paid or being paid. Changes nothing."""
     if order["status"] != "pending":
         raise et.EventsError(409, "previous_order_paid")
+    if not order.get("paymentIntentId"):
+        return
     try:
-        intent = _stop_payment(order) or {}
+        intent = stripe.request("GET", f"/v1/payment_intents/{order['paymentIntentId']}",
+                                account=order["stripeAccountId"])
     except stripe.StripeUnavailable:
         raise et.EventsError(502, "stripe_unavailable")
+    except stripe.StripeError:
+        return
     if intent.get("status") in ("succeeded", "processing"):
         raise et.EventsError(409, "previous_order_paid")
-    if not _expire_order(tenant_id, order) \
-            and (et.get(et.order_key(tenant_id, order["orderId"])) or {}).get("status") in ("paid", "partly_refunded"):
-        raise et.EventsError(409, "previous_order_paid")  # paid between our read and the release
+
+
+def _expire_items(tenant_id, order):
+    return [_update(et.order_key(tenant_id, order["orderId"]), "SET #s = :e REMOVE GSI1PK, GSI1SK",
+                    {":e": "expired", ":p": "pending"}, "#s = :p", {"#s": "status"}),
+            *_release_items(tenant_id, order)]
+
+
+def _give_back_items(tenant_id, replaced, hold):
+    """Ends the replaced order in the new one's transaction, so a refused
+    choice leaves the old hold as it was. Rows the new hold writes already
+    carry the difference (_hold_items, _resale_lines)."""
+    taken = [i["Update"]["Key"] for i in hold]
+    return [i for i in _expire_items(tenant_id, replaced) if i["Update"]["Key"] not in taken]
+
+
+def _end_replaced(tenant_id, replaced, order):
+    """The replaced order's payment is closed. When the guest paid it in the
+    same moment the new order is undone: the webhook issues the old tickets
+    on the seats that frees. When Stripe does not answer, a late payment of
+    the old order is issued if seats are free, else refunded (_issue)."""
+    try:
+        intent = _stop_payment(replaced) or {}
+    except stripe.StripeUnavailable:
+        logger.warning(json.dumps({"ticket": "replaced_not_closed", "orderId": replaced["orderId"]}))
+        return
+    if intent.get("status") in ("succeeded", "processing"):
+        _expire_order(tenant_id, order)
+        raise et.EventsError(409, "previous_order_paid")
 
 
 def _expire_order(tenant_id, order, attempts=3):
@@ -1775,9 +1864,7 @@ def _expire_order(tenant_id, order, attempts=3):
     the release is rebuilt from a fresh read (the sweep retries what is left)."""
     for _ in range(attempts):
         try:
-            _txn([_update(et.order_key(tenant_id, order["orderId"]), "SET #s = :e REMOVE GSI1PK, GSI1SK",
-                          {":e": "expired", ":p": "pending"}, "#s = :p", {"#s": "status"}),
-                  *_release_items(tenant_id, order)])
+            _txn(_expire_items(tenant_id, order))
         except ClientError as exc:
             if not et.cancelled_txn(exc):
                 raise
@@ -1882,7 +1969,7 @@ def _issue(tenant_id, order, intent, retry=True):
                 counters.append(_update({"PK": t["PK"], "SK": t["SK"]}, "SET held = held - :q, sold = sold + :q",
                                         {":q": int(line["qty"])}))
     try:
-        _txn([order_update, *counters, _put(tx), *[_put(t) for t in tickets]])
+        _txn([order_update, *counters, _put(tx), *[_put(t) for t in tickets], _put(et.mail_row(order, et.iso(at)))])
     except ClientError as exc:
         if not et.cancelled_txn(exc):
             raise
@@ -1987,7 +2074,7 @@ def _issue_resale(tenant_id, order, intent, ev, occ, late, at, retry=True):
         {":paid": "paid", ":at": et.iso(at), ":g1": paid_gsi["GSI1PK"], ":g1s": paid_gsi["GSI1SK"],
          ":g2": f"CLEANUP#{cleanup_month}", ":g2s": f"{tenant_id}#{order['orderId']}", ":st": order["status"]},
         "#s = :st", {"#s": "status", "#ttl": "ttl"}))
-    items.append(_put(sale))
+    items += [_put(sale), _put(et.mail_row(order, et.iso(at)))]
     try:
         _txn(items)
     except ClientError as exc:
@@ -2671,12 +2758,36 @@ def _hook(event):
 
 # --- scheduled jobs ------------------------------------------------------------------------------
 
+def _send_waiting(row):
+    """An order whose tickets were issued and not mailed (MAIL row). True when
+    sent now. Nothing left to send (refunded, contact details erased, the
+    event over or cancelled): the row goes. After TICKETS_ALARM_AFTER without
+    success it is alarmed once (TICKETS_NOT_SENT) and still tried."""
+    tenant_id, order_id = row["tenantId"], row["orderId"]
+    key = et.mail_key(tenant_id, order_id)
+    order = et.get(et.order_key(tenant_id, order_id)) or {}
+    ev = et.get(et.event_key(tenant_id, row["eventId"])) or {}
+    occ = et.get(et.occ_key(tenant_id, row["eventId"], et.split_occurrence(row["eventId"], row["occurrenceId"]))) or {}
+    if order.get("status") not in ("paid", "partly_refunded") or order.get("ticketsSentAt") or not ev \
+            or not order.get("buyerEmail") or occ.get("status") != "scheduled" or occ["endAt"] <= et.iso(et.now()):
+        et.table().delete_item(Key=key)
+        return False
+    if _send_tickets(tenant_id, order, ev, occ, tenant.get_location(tenant_id, order["locationId"]) or {}):
+        return True
+    if not row.get("alarmedAt") and et.now() > et.parse_iso(row["at"]) + TICKETS_ALARM_AFTER:
+        logger.error(json.dumps({"alert": "TICKETS_NOT_SENT", "tenantId": tenant_id, "orderId": order_id}))
+        et.table().update_item(Key=key, UpdateExpression="SET alarmedAt = :at", ConditionExpression="attribute_exists(PK)",
+                               ExpressionAttributeValues={":at": et.iso(et.now())})
+    return False
+
+
 def run_sweep(context=None):
     """Every 5 minutes: expired holds are released (the PaymentIntent is
     cancelled first so it can no longer be paid; one that is paid already
     is issued here, whatever became of its webhook, and one Stripe is still
     processing keeps its seats for PROCESSING_MINUTES more; a payment that
-    arrives later is issued if seats are free, else refunded), every refund TX
+    arrives later is issued if seats are free, else refunded), issued
+    tickets whose e-mail notification did not take are sent, every refund TX
     row Stripe still owes is retried (whatever route created it), open
     mass refund jobs continue. Idempotent and resumable: each row is
     conditional, and the work stops JOB_MARGIN_MS before the Lambda's
@@ -2684,7 +2795,7 @@ def run_sweep(context=None):
     at = et.iso(et.now())
     give_up = et.iso(et.now() - timedelta(minutes=et.PROCESSING_MINUTES))
     time_left = _time_left(context)
-    counts = {"expired": 0, "issued": 0, "refunds": 0, "jobs": 0, "failed": 0, "stopped": False}
+    counts = {"expired": 0, "issued": 0, "mailed": 0, "refunds": 0, "jobs": 0, "failed": 0, "stopped": False}
     for row in et.query_all(IndexName=et.GSI1, KeyConditionExpression=Key("GSI1PK").eq("HOLD")
                             & Key("GSI1SK").lt(at)):
         if not _in_time(time_left):
@@ -2705,13 +2816,20 @@ def run_sweep(context=None):
                     counts["issued"] += 1
                     continue
             counts["expired"] += 1 if _expire_order(tenant_id, order) else 0
-        except NotificationUnavailable as exc:  # issued, but the guest has no e-mail with the tickets
-            counts["failed"] += 1
-            logger.error(json.dumps({"sweep": "tickets_not_sent", "tenantId": tenant_id, "orderId": order_id,
-                                     "notification": str(exc)}))
         except (ClientError, BotoCoreError, stripe.StripeUnavailable, RuntimeError) as exc:
             counts["failed"] += 1
             logger.warning(json.dumps({"sweep": "hold_failed", "type": type(exc).__name__}))
+    waiting = et.iso(et.now() - timedelta(seconds=TICKETS_SEND_GRACE_SECONDS))
+    for row in et.query_all(IndexName=et.GSI1, KeyConditionExpression=Key("GSI1PK").eq("MAILS")
+                            & Key("GSI1SK").lt(waiting)):
+        if not _in_time(time_left):
+            counts["stopped"] = True
+            break
+        try:
+            counts["mailed"] += 1 if _send_waiting(row) else 0
+        except (ClientError, BotoCoreError, RuntimeError) as exc:
+            counts["failed"] += 1
+            logger.warning(json.dumps({"sweep": "mail_failed", "type": type(exc).__name__}))
     for tx in et.pending_refunds():
         if not _in_time(time_left):
             counts["stopped"] = True

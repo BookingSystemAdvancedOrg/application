@@ -674,7 +674,7 @@ def test_public_list_and_detail_only_published(env):
         {"events": []}
     publish(env)
     _, listing = call(env, "GET", "/public/locations/{locationId}/events", params={"locationId": LOC_A})
-    assert listing["events"] == [{"eventId": E1, "title": "Vinmiddag", "nextOccurrence": START,
+    assert listing["events"] == [{"eventId": E1, "title": "Vinmiddag", "nextOccurrence": START, "moreDates": 0,
                                   "fromPriceSek": 895.0, "soldOut": False}]
     status, detail = call(env, "GET", "/public/locations/{locationId}/events/{eventId}",
                           params={"locationId": LOC_A, "eventId": E1})
@@ -827,7 +827,7 @@ def two_seats(e):
     assert buy(e, qty=2)[0] == 200
 
 
-def test_changing_a_held_order_frees_its_seats_first(env):
+def test_changing_a_held_order_counts_its_own_seats_as_free(env):
     two_seats(env)
     pid = order_row(env)["paymentIntentId"]
     assert buy(env, order_id=SECOND, qty=1)[1]["code"] == "sold_out"
@@ -859,12 +859,92 @@ def test_an_order_that_is_paid_is_never_replaced(env, status):
     assert occ_row(env)["sold"] == 2
 
 
+def test_the_public_list_counts_the_other_dates(env):
+    days = [{"startAt": f"2026-12-0{d}T18:00:00Z", "endAt": f"2026-12-0{d}T22:00:00Z", "capacity": 2} for d in (4, 5, 6)]
+    published(env, occurrences=days)
+    listing = call(env, "GET", "/public/locations/{locationId}/events", params={"locationId": LOC_A})[1]["events"]
+    assert (listing[0]["nextOccurrence"], listing[0]["moreDates"]) == (START, 2)
+    env.clock.value = datetime(2026, 12, 5, 0, 0, tzinfo=timezone.utc)
+    listing = call(env, "GET", "/public/locations/{locationId}/events", params={"locationId": LOC_A})[1]["events"]
+    assert listing[0]["moreDates"] == 1
+
+
 def test_an_order_is_not_replaced_while_stripe_does_not_answer(env):
     two_seats(env)
     env.stripe.fail = True
     status, body = buy(env, order_id=SECOND, qty=1, replacesOrderId=FIRST)
     assert (status, body["code"]) == (502, "stripe_unavailable")
     assert order_row(env)["status"] == "pending" and occ_row(env)["held"] == 2
+
+
+def test_a_refused_change_keeps_the_held_order_and_its_payment(env):
+    published(env, occurrences=[{"startAt": START, "endAt": "2026-12-04T22:00:00Z", "capacity": 3}])
+    assert buy(env, qty=2)[0] == 200
+    pid = order_row(env)["paymentIntentId"]
+    assert buy(env, order_id="01ORDERCCCCCCCCCCCCCCCCCCC", qty=1)[0] == 200  # another guest takes the last seat
+    assert buy(env, order_id=SECOND, qty=3, replacesOrderId=FIRST)[1]["code"] == "sold_out"
+    assert order_row(env)["status"] == "pending" and occ_row(env)["held"] == 3
+    assert not any(c["path"] == f"/v1/payment_intents/{pid}/cancel" for c in env.stripe.calls)
+    assert pay(env)["result"] == "issued"  # what the guest still held can be paid
+
+
+def test_seats_taken_between_the_read_and_the_write_keep_the_held_order(env, monkeypatch):
+    published(env, occurrences=[{"startAt": START, "endAt": "2026-12-04T22:00:00Z", "capacity": 3}])
+    assert buy(env, qty=2)[0] == 200
+    real = env.api._new_intent
+
+    def meanwhile(tenant_id, order, ev, key=""):
+        intent = real(tenant_id, order, ev, key)
+        env.table.update_item(Key=et.occ_key(TENANT_A, E1, "20261204T1800Z"),
+                              UpdateExpression="SET held = held + :o, taken = taken + :o, seatsLeft = seatsLeft - :o",
+                              ExpressionAttributeValues={":o": 1})
+        return intent
+    monkeypatch.setattr(env.api, "_new_intent", meanwhile)
+    assert buy(env, order_id=SECOND, qty=3, replacesOrderId=FIRST)[1]["code"] == "sold_out"
+    assert order_row(env)["status"] == "pending" and occ_row(env)["seatsLeft"] == 0
+    assert "Item" not in env.table.get_item(Key=et.order_key(TENANT_A, SECOND))
+
+
+def test_changing_to_more_seats_and_another_type_moves_only_the_difference(env):
+    second = {"typeId": T2, "name": "Tidig", "priceOre": 50000, "vatRate": 12, "capacity": 4, "sortOrder": 2}
+    published(env, ticketTypes=[{"typeId": T1, "name": "Middag", "priceOre": 89500, "vatRate": 12, "capacity": 3,
+                                 "sortOrder": 1}, second])
+    assert buy(env, qty=2)[0] == 200
+    lines = [{"typeId": T1, "qty": 1}, {"typeId": T2, "qty": 3}]
+    assert buy(env, order_id=SECOND, lines=lines, replacesOrderId=FIRST)[0] == 200
+    assert occ_row(env)["held"] == 4 and occ_row(env)["seatsLeft"] == 0 and occ_row(env)["taken"] == 4
+    assert type_row(env)["held"] == 1 and type_row(env)["seatsLeft"] == 2
+    t2 = env.table.get_item(Key=et.type_key(TENANT_A, E1, T2))["Item"]
+    assert t2["held"] == 3 and t2["seatsLeft"] == 1
+    third = "01ORDERCCCCCCCCCCCCCCCCCCC"
+    assert buy(env, order_id=third, qty=2, replacesOrderId=SECOND)[0] == 200  # T2 is given back whole
+    t2 = env.table.get_item(Key=et.type_key(TENANT_A, E1, T2))["Item"]
+    assert t2["held"] == 0 and t2["seatsLeft"] == 4 and occ_row(env)["held"] == 2 and type_row(env)["held"] == 2
+    assert pay(env, order_id=third)["result"] == "issued" and occ_row(env)["held"] == 0
+
+
+def test_changing_to_another_date_gives_the_first_back(env):
+    later = "2026-12-05T18:00:00Z"
+    published(env, occurrences=[{"startAt": START, "endAt": "2026-12-04T22:00:00Z", "capacity": 2},
+                                {"startAt": later, "endAt": "2026-12-05T22:00:00Z", "capacity": 2}])
+    assert buy(env, qty=2)[0] == 200
+    assert buy(env, order_id=SECOND, qty=2, occ=f"{E1}-20261205T1800Z", replacesOrderId=FIRST)[0] == 200
+    assert occ_row(env)["held"] == 0 and occ_row(env)["seatsLeft"] == 2
+    assert occ_row(env, start="20261205T1800Z")["held"] == 2
+
+
+def test_the_old_order_paid_in_the_same_moment_wins(env, monkeypatch):
+    two_seats(env)
+    pid = order_row(env)["paymentIntentId"]
+    real = env.api._new_intent
+
+    def paid_meanwhile(*args):
+        env.stripe.intents[pid] = {"status": "succeeded", "amount": 179000}
+        return real(*args)
+    monkeypatch.setattr(env.api, "_new_intent", paid_meanwhile)
+    assert buy(env, order_id=SECOND, qty=1, replacesOrderId=FIRST)[1]["code"] == "previous_order_paid"
+    assert occ_row(env)["held"] == 0 and order_row(env, SECOND)["status"] == "expired"
+    assert pay(env)["result"].startswith("issued") and occ_row(env)["sold"] == 2
 
 
 @pytest.mark.parametrize("bad", ["01ORDERUNKNOWNAAAAAAAAAAAA", "x", 7, None, ["a"]])
@@ -912,12 +992,67 @@ def test_webhook_failed_email_is_sent_on_replay(env):
     published(env)
     buy(env)
     env.mail.status = 500
-    with pytest.raises(RuntimeError):
-        pay(env)
+    assert pay(env)["result"] == "issued"  # the tickets are the guest's; the mail follows
     env.mail.status = 202
     env.clock.value = NOW + timedelta(minutes=5)
     assert pay(env)["result"] == "already_issued"
     assert env.mail.kinds()[-1] == "events-tickets.tickets" and len(tickets(env)) == 2
+    assert mail_row(env) is None
+
+
+def mail_row(e, order_id="01ORDERAAAAAAAAAAAAAAAAAAA"):
+    return e.table.get_item(Key=et.mail_key(TENANT_A, order_id)).get("Item")
+
+
+def sweep(e, minutes=5):
+    e.clock.value += timedelta(minutes=minutes)
+    return e.api.handler({"job": "sweep"})
+
+
+@pytest.mark.parametrize("price", [89500, 0])
+def test_tickets_whose_mail_failed_are_sent_once_by_the_sweep(env, caplog, price):
+    published(env, ticketTypes=[{"typeId": T1, "name": "Middag", "priceOre": price, "vatRate": 12}])
+    env.mail.status = 500
+    assert buy(env)[0] == 200  # free tickets are issued here: a mail that fails is not the guest's problem
+    if price:
+        assert pay(env)["result"] == "issued"
+    assert len(tickets(env)) == 2 and mail_row(env)
+    assert sweep(env, 1)["mailed"] == 0  # the first attempt may still be running
+    env.mail.status, env.mail.calls = 202, []
+    assert sweep(env)["mailed"] == 1
+    assert env.mail.kinds() == ["events-tickets.tickets"] and order_row(env)["ticketsSentAt"] and not mail_row(env)
+    assert sweep(env)["mailed"] == 0 and len(env.mail.calls) == 1
+    assert "TICKETS_NOT_SENT" not in caplog.text
+
+
+def test_tickets_still_not_mailed_after_an_hour_are_alarmed_once(env, caplog):
+    published(env)
+    buy(env)
+    env.mail.status = 500
+    pay(env)
+    sweep(env, 30)
+    assert "TICKETS_NOT_SENT" not in caplog.text
+    sweep(env, 40)
+    sweep(env)
+    alarms = [r for r in caplog.records if r.levelname == "ERROR" and "TICKETS_NOT_SENT" in r.getMessage()]
+    assert len(alarms) == 1 and "example.se" not in alarms[0].getMessage()
+    env.mail.status = 202
+    assert sweep(env)["mailed"] == 1 and mail_row(env) is None
+
+
+def test_a_mail_nobody_needs_any_more_is_dropped(env):
+    published(env)
+    buy(env)
+    env.mail.status = 500
+    pay(env)
+    env.mail.status, env.mail.calls = 202, []
+    env.clock.value = datetime(2026, 12, 5, 0, 0, tzinfo=timezone.utc)  # the evening is over
+    assert sweep(env)["mailed"] == 0 and mail_row(env) is None and env.mail.calls == []
+
+
+def test_mailed_tickets_leave_no_row_for_the_sweep(env):
+    sold(env)
+    assert mail_row(env) is None
 
 
 def test_foreign_account_and_tenant_ignored(env):

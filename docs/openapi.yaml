@@ -5411,9 +5411,10 @@ paths:
 
         `pickupAt` (optional) is a time later today from the location's
         `pickupTimes` (GET .../ordering). It can be ordered while closed or
-        paused right now; a time that cannot be kept answers 409
-        `pickup_time_unavailable`. Without it the order is for as soon as
-        possible.
+        paused right now; a time that cannot be kept, or that is full
+        (`ordering.maxPerSlot`), answers 409 `pickup_time_unavailable`.
+        Without it the order is for as soon as possible, which is the same
+        409 when the time it would be ready is full.
 
         The order is created `pending_payment` and the answer carries a
         Stripe Checkout URL (the restaurant's own Stripe account). After
@@ -5584,6 +5585,10 @@ paths:
       description: |
         Oldest first. Orders waiting for payment or never paid are left out
         unless `all=true`. Includes whether ordering is open now.
+
+        `late=true` answers `orders` only: the last 14 days' orders that
+        were paid after their day and whose money is not all back with the
+        guest (`lateOpen`). `date` and `all` are then ignored.
       security:
         - bearerAuth: []
       x-required-groups:
@@ -5598,6 +5603,13 @@ paths:
             type: string
             format: date
         - name: all
+          in: query
+          required: false
+          schema:
+            type: string
+            enum:
+              - 'true'
+        - name: late
           in: query
           required: false
           schema:
@@ -5658,14 +5670,15 @@ paths:
       summary: Refund (part of) a paid order without cancelling it
       operationId: refundOrder
       description: |
-        Owner only. The card part of a confirmed, preparing, ready or
-        completed paid order, capped at what is left (`refundable` on the
-        order); a gift card's part comes back only on cancel. Stripe
-        refund with an explicit amount and its own idempotency key per
-        refund; `paymentStatus` becomes `partly_refunded` or `refunded`;
-        the guest gets an e-mail unless `notifyGuest` is false. 409
-        `not_paid`, `not_refundable`, `refund_in_progress`,
-        `changed_retry`, `nothing_to_refund`.
+        Owner only. (Part of) a confirmed, preparing, ready or completed
+        paid order, capped at what is left: the card part first
+        (`refundable` on the order), the rest back to the gift card
+        (`giftCard.refundableOre`; `giftCard.unreturnedOre` when the card is
+        void). One refund per call and part: a repeated or concurrent call
+        never pays twice. `paymentStatus` becomes `partly_refunded` or
+        `refunded`; the guest gets one message unless `notifyGuest` is
+        false. 409 `not_paid`, `not_refundable`, `refund_in_progress`,
+        `changed_retry` (read the order again), `nothing_to_refund`.
       security:
         - bearerAuth: []
       x-required-groups:
@@ -5708,7 +5721,63 @@ paths:
         '502':
           description: Stripe refused the refund (refund_failed); nothing changed.
         '503':
-          description: Stripe unreachable (payment_unavailable); the refund is completed by the webhook or a later retry.
+          description: |
+            Stripe unreachable (`payment_unavailable`): the refund is
+            completed by the webhook or a later retry. The gift card part
+            could not be put back (`gift_card_unavailable`): the card part is
+            refunded, the next call finishes the rest.
+
+  /locations/{locationId}/orders/{orderId}/repaid:
+    parameters:
+      - $ref: '#/components/parameters/LocationId'
+      - $ref: '#/components/parameters/OrderId'
+    post:
+      tags:
+        - Orders
+      summary: The restaurant has paid the guest back by hand
+      operationId: markOrderRepaid
+      description: |
+        For money that could not go back the way it was paid: a refund that
+        came back (`refundFailed`) or a void gift card
+        (`giftCard.unreturnedOre`). `amount` is the order's `repayOre`; 409
+        `changed_retry` when that has changed or is 0. Nothing is paid out:
+        `repayOre` becomes 0 and the guest's page says it is paid back.
+      security:
+        - bearerAuth: []
+      x-required-groups:
+        - staff_user
+        - owner_user
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [amount]
+              properties:
+                amount:
+                  type: integer
+                  minimum: 1
+                  description: öre; the order's repayOre
+      responses:
+        '200':
+          description: The updated order.
+          headers:
+            Cache-Control:
+              $ref: '#/components/headers/CacheControlNoStore'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Order'
+        '400':
+          $ref: '#/components/responses/OrderBadRequest'
+        '404':
+          $ref: '#/components/responses/OrderNotFound'
+        '409':
+          $ref: '#/components/responses/OrderConflict'
+        '503':
+          $ref: '#/components/responses/OrderServiceUnavailable'
 
   /locations/{locationId}/orders/{orderId}/status:
     parameters:
@@ -11781,6 +11850,14 @@ components:
           minimum: 0
           maximum: 120
           description: Stop taking orders this long before closing.
+        maxPerSlot:
+          type: integer
+          nullable: true
+          minimum: 1
+          maximum: 500
+          description: |
+            Most orders per 15 minute pickup time; absent = no limit. Left out
+            of an update it stays as it is, null removes it.
 
     OrderingState:
       type: object
@@ -11796,6 +11873,10 @@ components:
             - no_payments
             - paused
             - closed
+            - full
+          description: |
+            full (GET .../ordering only): as soon as possible has as many
+            orders as the owner allows; `pickupTimes` has the free times.
         pickup:
           type: boolean
         prepMinutes:
@@ -11812,7 +11893,8 @@ components:
           description: |
             GET .../ordering only: the times later today the guest can
             choose (`pickupAt`), 15 minute steps, also while closed or
-            paused right now. Empty when there are none.
+            paused right now. Full times (`ordering.maxPerSlot`) are left
+            out. Empty when there are none.
           items:
             type: string
             format: date-time
@@ -12181,14 +12263,23 @@ components:
             refundedOre:
               type: integer
               description: >-
-                Put back on the gift card when the order was cancelled (öre);
-                0 when the card was void (refundIssue is then true).
+                Put back on the gift card when the order was refunded or
+                cancelled (öre); 0 when the card was void (refundIssue is
+                then true).
+        refundedOre:
+          type: integer
+          description: >-
+            Paid back the way the guest paid (öre), without giftCard's part
+            and without refunds that came back. Absent when nothing is.
         refundIssue:
           type: boolean
           description: >-
             A refund came back to the restaurant (refund.failed), or the
-            gift card of a cancelled order is void; the
+            gift card of a refunded or cancelled order is void; the
             restaurant pays the guest back another way. No amounts.
+        refundHandled:
+          type: boolean
+          description: With refundIssue, the restaurant says it has paid the guest back.
         paidLate:
           type: boolean
           description: >-
@@ -12248,7 +12339,18 @@ components:
                   type: object
             refundable:
               type: integer
-              description: What an owner refund can still give back (card part, öre).
+              description: >-
+                What an owner refund can still give back to the card (öre);
+                the gift card's part is giftCard.refundableOre.
+            repayOre:
+              type: integer
+              description: >-
+                What the restaurant has to pay the guest by hand (refunds
+                that came back, a void gift card), öre. 0 when it is marked
+                as paid (POST .../repaid). Absent when there never was any.
+            lateOpen:
+              type: boolean
+              description: With paidLate, the guest does not have all the money back yet.
             giftCard:
               type: object
               properties:
@@ -12259,8 +12361,11 @@ components:
                 unreturnedOre:
                   type: integer
                   description: >-
-                    The order was cancelled but its gift card is void: the
+                    Refunded or cancelled but the gift card is void: the
                     restaurant pays this part (öre) back by hand.
+                refundableOre:
+                  type: integer
+                  description: What an owner refund can still put back on the gift card (öre).
             refundFailed:
               type: array
               items:

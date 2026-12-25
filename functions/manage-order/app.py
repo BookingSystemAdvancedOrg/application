@@ -6,6 +6,9 @@ TRIGGER:
          The day's orders for the kitchen/counter screen, oldest first, plus
          whether ordering is open now. Orders still waiting for payment or
          never paid are left out unless all=true.
+    GET  /locations/{locationId}/orders?late=true
+         {"orders"}: the last 14 days' orders paid after their day whose
+         money is not all back with the guest (lateOpen).
     PUT  /locations/{locationId}/orders/{orderId}/status   {"status": ...}
          preparing | ready | completed | cancelled (see orders.TRANSITIONS).
          preparing ("Påbörja") sends the guest the confirmation SMS - the
@@ -14,18 +17,23 @@ TRIGGER:
          its pickupAt while it can be made in time); ready on a pickup order
          sends the "ready" SMS; cancelled refunds the whole order with
          Stripe and tells the guest. An order paid partly or fully with a
-         gift card gets the card's part back through the gift-cards feature
-         (checkout.giftcard op refund, once: giftCard.refundedAt) and only
+         gift card gets what is left of the card's part back through the
+         gift-cards feature (checkout.giftcard op refund) and only
          the charged part from Stripe (nothing when the card covered it).
          A card voided meanwhile takes nothing back: giftCard.unreturnedOre
          is what the restaurant pays the guest by hand, told once by e-mail.
     POST /locations/{locationId}/orders/{orderId}/refund
-         {"amount": öre (optional = what is left), "reason", "notifyGuest"}
-         Owner only: (part of) the card payment back without cancelling, on
-         confirmed / preparing / ready / completed paid orders. A gift
-         card's part comes back only on cancel. paymentStatus becomes
-         partly_refunded or refunded; the guest gets order_refunded (e-mail)
-         unless notifyGuest is false. Rules: shared/refunds.py.
+         {"amount": öre (optional = what is left), "left": the refundLeft
+         on the screen (optional), "reason", "notifyGuest"}
+         Owner only: (part of) the payment back without cancelling, on
+         confirmed / preparing / ready / completed paid orders. The card
+         part (refundable) first, the rest back to the gift card
+         (giftCard.refundableOre). paymentStatus becomes partly_refunded or
+         refunded; the guest gets order_refunded (e-mail) unless
+         notifyGuest is false. Rules: shared/refunds.py.
+    POST /locations/{locationId}/orders/{orderId}/repaid   {"amount": repayOre}
+         "Klart": the restaurant has paid the guest by hand what came back
+         (refundFailed) or a void gift card could not take. No money moves.
     PUT  /locations/{locationId}/orders/pause   {"minutes": 0-240}
          Stop taking orders for a while (0 = take orders again).
     ANY  /locations/{locationId}/orders/table-codes[/...]
@@ -75,10 +83,13 @@ def _ctx(event, area="bestallningar"):
 def _list(event):
     location_id, ctx = _ctx(event)
     params = http.query(event)
-    unknown = sorted(set(params) - {"date", "all"})
+    unknown = sorted(set(params) - {"date", "all", "late"})
     if unknown:
         raise ValueError(f"unsupported query parameters: {', '.join(unknown)}")
     now = o.now_utc()
+    if params.get("late") == "true":
+        late = o.list_late(location_id, o.local_now(ctx.location, now).date())
+        return http.respond(200, {"orders": [o.staff_view(i) for i in late]})
     date_str = params.get("date") or o.local_now(ctx.location, now).date().isoformat()
     show_all = params.get("all") == "true"
     items = o.list_day(location_id, date_str)
@@ -109,68 +120,42 @@ def _update_status(item, target, ctx, now, *, expected, extra_sets=None, extra_v
         values[":notice"] = o.notice(notice_kind, now)
     sets.extend(extra_sets or [])
     values.update(extra_values or {})
+    update = {"Key": o.order_key(item["locationId"], item["date"], item["orderId"]),
+              "UpdateExpression": "SET " + ", ".join(sets),
+              "ConditionExpression": "attribute_exists(PK) AND #s = :expected",
+              "ExpressionAttributeNames": {"#s": "status"}, "ExpressionAttributeValues": values}
     try:
-        result = dynamo.table(o.order_table()).update_item(
-            Key=o.order_key(item["locationId"], item["date"], item["orderId"]),
-            UpdateExpression="SET " + ", ".join(sets),
-            ConditionExpression="attribute_exists(PK) AND #s = :expected",
-            ExpressionAttributeNames={"#s": "status"},
-            ExpressionAttributeValues=values,
-            ReturnValues="ALL_NEW",
-        )
+        if target == o.CANCELLED:
+            return o.end_order(item, **update)
+        return dynamo.table(o.order_table()).update_item(ReturnValues="ALL_NEW", **update)["Attributes"]
     except ClientError as exc:
         if dynamo.conditional_failed(exc):
             raise o.InvalidState("changed_retry") from None
         raise
-    return result["Attributes"]
-
-
-def _refund_gift_card(item, now):
-    """The gift card's part back to the card, once (giftCard.refundedAt;
-    the feature is also idempotent per order). Regardless of the flag: the
-    order carries the card (CONTRACTS.md 9.2)."""
-    gift = item["giftCard"]
-    if gift.get("refundedAt"):
-        return item
-    answer = feature_hooks.call("checkout.giftcard", {
-        "tenantId": item["tenantId"], "op": "refund", "locationId": item["locationId"],
-        "orderId": item["orderId"]}, targets=["gift-cards"]).get("gift-cards")
-    if answer is None or not answer["ok"]:
-        raise feature_hooks.HookFailed("gift-cards")
-    sets = "SET giftCard.refundedAt = :now, giftCard.refundedOre = :ore"
-    values = {":now": o.iso(now), ":ore": int(answer.get("reversedOre") or 0)}
-    if answer.get("code") == "card_void":
-        sets += ", giftCard.unreturnedOre = giftCard.debitedOre, notice = :notice"
-        values[":notice"] = o.notice(o.NOTICE_GIFT_CARD_UNRETURNED, now)
-    try:
-        result = dynamo.table(o.order_table()).update_item(
-            Key=o.order_key(item["locationId"], item["date"], item["orderId"]),
-            UpdateExpression=sets,
-            ConditionExpression="attribute_exists(giftCard) AND attribute_not_exists(giftCard.refundedAt)",
-            ExpressionAttributeValues=values,
-            ReturnValues="ALL_NEW")
-    except ClientError as exc:
-        if not dynamo.conditional_failed(exc):
-            raise
-        return o.load(item["locationId"], item["orderId"])
-    return result["Attributes"]
 
 
 def _cancel(item, ctx, now, current):
     """Stripe first (what is left of the card part, nothing when a gift card
     covered it or it is already refunded), recorded on the order
-    (shared/refunds.py); then a gift card's part back, once; then cancelled.
+    (shared/refunds.py); then what is left of a gift card's part; then cancelled.
     A Stripe failure leaves the order as it was and the card not credited."""
+    # A late paid order with only money to pay by hand left: cancelling it is how an admin from before
+    # POST .../repaid says that it is paid.
+    settled = item.get("paidLate") and o.refundable_amount(item) + o.gift_refundable(item) == 0 \
+        and o.repay_amount(item) > 0
     if order_payments.charged_amount(item) > 0 and o.refundable_amount(item) > 0:
         item = order_payments.refund(item, None, now, ctx.sub, notify=False, notice_kind=None,
                                      statuses=o.OPEN_STATUSES)
-    if item.get("giftCard"):
-        item = _refund_gift_card(item, now)
+    item = order_payments.finish_gift_refund(item, now)
+    if o.gift_refundable(item):
+        item = order_payments.refund_gift_card(item, None, now, ctx.sub)
     amount = int((item.get("refund") or {}).get("amount") or 0)
     gift = {"giftCardRefunded": int(item["giftCard"].get("refundedOre") or 0)} if item.get("giftCard") else {}
     updated = _update_status(
         item, o.CANCELLED, ctx, now, expected=current, notice_kind=o.NOTICE_CANCELLED,
-        extra_sets=["paymentStatus = :refunded"], extra_values={":refunded": o.PAY_REFUNDED},
+        extra_sets=["paymentStatus = :refunded", *(["refundHandled = :handled"] if settled else [])],
+        extra_values={":refunded": o.PAY_REFUNDED, **({":handled": order_payments.handled(item, now, ctx.sub)}
+                                                      if settled else {})},
         history_extra={"refunded": amount, **gift})
     logger.info(json.dumps({"order": "cancelled", "orderId": item["orderId"], "refunded": amount,
                             "giftCard": bool(item.get("giftCard"))}))
@@ -179,18 +164,30 @@ def _cancel(item, ctx, now, current):
 
 def _refund(event, location_id, ctx, order_id):
     """POST .../orders/{orderId}/refund {amount?, reason?, notifyGuest?}:
-    owner only, (part of) the card payment back without cancelling."""
+    owner only, (part of) the payment back without cancelling."""
     if not ctx.is_owner:
         raise tenant.TenantError(403, "owner_only")
-    data = http.body(event, allowed={"amount", "reason", "notifyGuest"})
+    data = http.body(event, allowed={"amount", "left", "reason", "notifyGuest"})
     item = o.load(location_id, order_id)
     if item.get("tenantId") != ctx.tenant_id:
         raise o.NotFound
-    updated = order_payments.refund(item, data.get("amount"), o.now_utc(), ctx.sub,
-                                    reason=refunds.parse_reason(data.get("reason")),
-                                    notify=refunds.parse_notify(data.get("notifyGuest")))
+    updated = order_payments.refund_order(item, data.get("amount"), o.now_utc(), ctx.sub,
+                                          reason=refunds.parse_reason(data.get("reason")),
+                                          notify=refunds.parse_notify(data.get("notifyGuest")),
+                                          left=data.get("left"))
     logger.info(json.dumps({"order": "refunded", "orderId": order_id,
                             "total": int((updated.get("refund") or {}).get("amount") or 0)}))
+    return http.respond(200, o.staff_view(updated))
+
+
+def _repaid(event, location_id, ctx, order_id):
+    data = http.body(event, allowed={"amount"})
+    amount = o._whole(data.get("amount"), 1, o.MAX_ORDER_ORE, "amount")
+    item = o.load(location_id, order_id)
+    if item.get("tenantId") != ctx.tenant_id:
+        raise o.NotFound
+    updated = order_payments.mark_repaid(item, amount, o.now_utc(), ctx.sub)
+    logger.info(json.dumps({"order": "repaid_by_hand", "orderId": order_id}))
     return http.respond(200, o.staff_view(updated))
 
 
@@ -262,10 +259,10 @@ def _item_route(event, method):
         if method != "PUT":
             return http.respond(405, {"error": "method not allowed"}, {"Allow": "PUT"})
         return _set_status(event, location_id, ctx, parts[0])
-    if len(parts) == 2 and parts[1] == "refund" and o.valid_order_id(parts[0]):
+    if len(parts) == 2 and parts[1] in ("refund", "repaid") and o.valid_order_id(parts[0]):
         if method != "POST":
             return http.respond(405, {"error": "method not allowed"}, {"Allow": "POST"})
-        return _refund(event, location_id, ctx, parts[0])
+        return (_refund if parts[1] == "refund" else _repaid)(event, location_id, ctx, parts[0])
     if len(parts) == 1 and o.valid_order_id(parts[0]):
         if method != "GET":
             return http.respond(405, {"error": "method not allowed"}, {"Allow": "GET"})

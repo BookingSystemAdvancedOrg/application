@@ -816,8 +816,7 @@ def checkout_hook(event):
         if not card:
             return {"ok": False, "status": 404, "code": "gift_card_not_found"}
         done = gc.get_tx(tenant_id, card["cardId"], f"order-{order_id}")
-        if done and any(gc.get_tx(tenant_id, card["cardId"], f"{credit}-order-{order_id}")
-                        for credit in ("reverse", "refund")):
+        if done and _order_credits(tenant_id, card["cardId"], order_id):
             # The debit was given back: this order id can never be paid with it again.
             return {"ok": False, "status": 409, "code": "changed_retry"}
         if done:  # a retry of the same order: the stored debit
@@ -837,12 +836,21 @@ def checkout_hook(event):
                                            "balanceAfterOre": int(tx["balanceAfterOre"]), "channel": "online",
                                            "txId": tx["txId"]})
         return {"ok": True, "debitedOre": -int(tx["amountOre"]), "cardId": card["cardId"], "cardLast4": card["last4"]}
+    if op == "refundPart":
+        amount, n = event.get("amountOre"), event.get("n")
+        if any(isinstance(v, bool) or not isinstance(v, int) or v < 1 for v in (amount, n)):
+            return {"ok": False, "status": 400, "code": "amount_required"}
+        return _refund_part(event, tenant_id, order_id, amount, f"refund-order-{order_id}-{n}")
     if op in ("reverse", "refund"):
         # One credit per order whichever path asks (a failed order or a staff cancel after payment).
         other = "refund" if op == "reverse" else "reverse"
         card_id = gc.tx_card(tenant_id, f"order-{order_id}")
         if card_id and gc.get_tx(tenant_id, card_id, f"{other}-order-{order_id}"):
             return {"ok": True, "reversedOre": 0}
+        if op == "refund" and card_id and not gc.get_tx(tenant_id, card_id, f"refund-order-{order_id}") \
+                and _order_credits(tenant_id, card_id, order_id):
+            # Parts of it are back already: only the rest.
+            return _refund_part(event, tenant_id, order_id, None, f"refund-order-{order_id}")
         try:
             card, after = _reverse(tenant_id, f"order-{order_id}", f"{op}-order-{order_id}",
                                    event.get("locationId"), by="system")
@@ -859,6 +867,48 @@ def checkout_hook(event):
         tx = gc.get_tx(tenant_id, card["cardId"], f"{op}-order-{order_id}")
         return {"ok": True, "reversedOre": int(tx["amountOre"]) if tx else 0}
     return {"ok": False, "status": 400, "code": "unknown_op"}
+
+
+def _order_credits(tenant_id, card_id, order_id):
+    """öre already put back for an order, in one or more credits."""
+    return sum(int(tx["amountOre"]) for tx in gc.transactions(tenant_id, card_id)
+               if tx.get("kind") == "reverse" and (tx.get("ref") or {}).get("orderId") == order_id)
+
+
+def _refund_part(event, tenant_id, order_id, amount, tx_id):
+    """(Part of) an order's gift card payment back: once per tx_id, all
+    credits together at most what the order took (amount None = the rest).
+    reversedOre is what this tx_id credited, creditedOre all of the order."""
+    card_id = gc.tx_card(tenant_id, f"order-{order_id}")
+    debit = gc.get_tx(tenant_id, card_id, f"order-{order_id}") if card_id else None
+    if not debit:
+        return {"ok": True, "reversedOre": 0, "creditedOre": 0}
+    for _ in range(4):
+        version = int(gc.get_card(tenant_id, card_id)["version"])
+        done = gc.get_tx(tenant_id, card_id, tx_id)
+        credited = _order_credits(tenant_id, card_id, order_id)
+        left = -int(debit["amountOre"]) - credited
+        credit = left if amount is None else min(amount, left)
+        if done or credit <= 0:
+            return {"ok": True, "reversedOre": int(done["amountOre"]) if done else 0, "creditedOre": credited}
+        try:
+            # Only from the version the credits were summed at: two at once cannot pass the cap.
+            gc.change_balance(tenant_id, card_id, tx_id, credit, "reverse", debit["channel"],
+                              event.get("locationId") or debit["locationId"], ref=dict(debit.get("ref") or {}),
+                              by="system", allow_expired=True, expect_version=version)
+        except gc.GiftCardError as exc:
+            if exc.code == "card_void":
+                logger.warning(json.dumps({"giftCard": "reverse_on_void_card", "tenantId": tenant_id,
+                                           "orderId": order_id, "op": "refundPart"}))
+                return {"ok": True, "reversedOre": 0, "creditedOre": credited, "code": "card_void"}
+            if exc.code != "changed_retry":
+                raise
+            continue
+        _publish("GiftCard.RedemptionReversed", {"tenantId": tenant_id, "cardId": card_id,
+                                                 "locationId": debit["locationId"], "amountOre": credit,
+                                                 "txId": debit["txId"]})
+        return {"ok": True, "reversedOre": credit, "creditedOre": credited + credit}
+    return {"ok": False, "status": 409, "code": "changed_retry"}
 
 
 T_SOLD = "Sålda presentkort"
@@ -893,7 +943,9 @@ def accounting_hook(event):
             elif kind in ("refund", "void"):
                 refunded += -amount
             elif channel == "online" and kind in ("redeem", "reverse"):
-                if str(tx["txId"]).startswith("refund-order-"):
+                # Refunds in parts (refund-order-<id>-<n>): the order export takes back the sale and its
+                # VAT through Stripe, so like a redemption only Stripe and 2421 move here.
+                if tx["txId"] == f"refund-order-{(tx.get('ref') or {}).get('orderId')}":
                     order_refund += amount
                 else:
                     online -= amount  # negative when an earlier day's redemption is reversed

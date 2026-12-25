@@ -89,6 +89,8 @@ computed from the fee).
 |---|---|---|---|
 | Online order (Stripe Checkout) | paid (`confirmedAt`) | Stripe settlement | sales + output VAT per rate |
 | Order refund | refund day | sales + VAT (scaled by amount if partial) | Stripe settlement |
+| ... its gift card part | refund day | sales + VAT | Stripe settlement, moved on to 2421 by the gift cards' own event |
+| ... the gift card is void | refund day | sales + VAT | refunds owed, with a warning: pay the guest by hand |
 | No-show / late-cancel fee | charged (`payment.settledAt`) | Stripe settlement | sales 12 % + VAT 12 % |
 | Catering, private guest, paid before delivery | paid | Stripe settlement | advances (net) + VAT |
 | ... on the delivery date | delivery date | advances | sales |

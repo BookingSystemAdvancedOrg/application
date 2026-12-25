@@ -1088,7 +1088,7 @@ Full details: `docs/ORDERS.md`.
 
 ### 25. `manage-order`
 **Trigger:** API Gateway - `GET /locations/{locationId}/orders`, `GET|PUT|POST /locations/{locationId}/orders/{proxy+}` - Auth: `JWT` (owner, staff of the location)
-**Purpose:** The day's orders; status moves (`preparing`, `ready` → "ready" SMS for pickup, `completed`, `cancelled` → Stripe refund + guest message); pausing orders; the old table-codes routes answer 410 `table_ordering_off`.
+**Purpose:** The day's orders; status moves (`preparing`, `ready` → "ready" SMS for pickup, `completed`, `cancelled` → refund + guest message); owner refund (`/refund`, card part first, then the gift card); `/repaid` marks money paid back by hand; `?late=true` lists unsettled late paid orders; pausing orders; the old table-codes routes answer 410 `table_ordering_off`.
 
 ### 25a. `print-jobs`
 **Trigger:** order table stream (paid, completed, cancelled; DLQ `print-stream`), Scheduler every 5 minutes (`{"source": "sweep"}`), API Gateway `GET /locations/{locationId}/print`, `GET|POST|PUT|DELETE /locations/{locationId}/print/{proxy+}` - Auth: `JWT` (owner; staff with Beställningar for status, adding a printer, renaming it, its kind, test print and reprint; removing a printer, a new secret and the settings stay the owner's)

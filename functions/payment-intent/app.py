@@ -14,7 +14,9 @@ PURPOSE:
          order). With `pickupAt` (optional, UTC, later the same day) it must
          be one of orders.pickup_times instead, also while closed or paused
          right now (409 pickup_time_unavailable), and the dishes must be
-         served at that time.
+         served at that time. The owner's limit on orders per 15 minutes
+         (ordering.maxPerSlot) is counted in the transaction that writes the
+         order: a full time, also as soon as possible, is the same 409.
       3. Prices and VAT come from the menu - never from the request. A
          welcome-offer code (`discountCode`, shared/marketing_offer.py)
          lowers every line by its percent; the code is held for this order
@@ -279,6 +281,8 @@ def _place(ctx, location_id, mode, data, wanted, guest, now, order_id, digest=No
 
     if data.get("replacesOrderId"):
         _release_replaced(ctx.tenant_id, location_id, data["replacesOrderId"], data["replacesOrderToken"], now)
+    # After the replaced order gave its place back, before anything is reserved.
+    slot = o.require_slot(ctx.location, policy, pickup_at, now)
     discount = None
     raw_code = data.get("discountCode")
     if raw_code:
@@ -311,7 +315,7 @@ def _place(ctx, location_id, mode, data, wanted, guest, now, order_id, digest=No
         return _write_and_checkout(ctx, location_id, mode, guest, policy, account, local_date, lines, total,
                                    discount, base, slug, order_id, now,
                                    embedded=data.get("embedded") is True, gift=gift, digest=digest,
-                                   pickup_at=pickup_at)
+                                   pickup_at=pickup_at, slot=slot)
     except Exception:
         if discount:
             offer.release_code(dynamo.table(marketing_table()), ctx.tenant_id, discount["code"], order_id)
@@ -485,7 +489,8 @@ def _release_replaced(tenant_id, location_id, order_id, token, now):
 
 
 def _write_and_checkout(ctx, location_id, mode, guest, policy, account, local_date, lines, total, discount,
-                        base, slug, order_id, now, *, embedded=False, gift=None, digest=None, pickup_at=None):
+                        base, slug, order_id, now, *, slot, embedded=False, gift=None, digest=None,
+                        pickup_at=None):
     date_str = local_date.isoformat()
     item = {
         **o.order_key(location_id, date_str, order_id),
@@ -507,6 +512,7 @@ def _write_and_checkout(ctx, location_id, mode, guest, policy, account, local_da
         **({"marketingOptIn": True} if guest.get("orderMarketingOptIn") else {}),
         "prepMinutes": policy["prepMinutes"],
         **({"pickupAt": o.iso(pickup_at)} if pickup_at else {}),
+        "slotAt": o.iso(slot),
         "status": o.PENDING_PAYMENT,
         "paymentStatus": o.PAY_PROCESSING,
         "stripeAccountId": account,
@@ -523,12 +529,7 @@ def _write_and_checkout(ctx, location_id, mode, guest, policy, account, local_da
     o.status_token(item)
     pointer = {**o.pointer_key(location_id, order_id), "orderId": order_id, "date": date_str,
                "tenantId": ctx.tenant_id}
-    dynamo.client().transact_write_items(TransactItems=[
-        {"Put": {"TableName": o.order_table(), "Item": r.serialize(item),
-                 "ConditionExpression": "attribute_not_exists(PK)"}},
-        {"Put": {"TableName": o.order_table(), "Item": r.serialize(pointer),
-                 "ConditionExpression": "attribute_not_exists(PK)"}},
-    ])
+    o.place_order(item, pointer, policy.get("maxPerSlot"))
 
     charge = total - (gift or {}).get("debitedOre", 0)
     if gift and charge == 0:

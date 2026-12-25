@@ -41,7 +41,8 @@ ADR: `infrastructure/docs/adr/ADR-E-gift-cards.md`. Contract: CONTRACTS.md 6.E, 
   `changed_retry`, so a code never goes to the address typed first.
 - **Online**: `checkout.giftcard` reserve debits `min(balance, total)` with
   TX `order-<orderId>`; reverse / refund credit it back once per order,
-  and a new reserve for that order id is then refused (`changed_retry`).
+  refundPart {amountOre, n} credits part of it (TX `refund-order-<orderId>-<n>`,
+  all parts together at most the debit), and a new reserve for that order id is then refused (`changed_retry`).
 - **Kassa** (E11-E13, the `kassa.giftcard` hook and the nightly reversal of
   unverified Kassa redemptions) was removed on 2026-11-14: gift cards are
   redeemed online only. See `docs/FUTURE-kassa.md`.
@@ -55,7 +56,9 @@ ADR: `infrastructure/docs/adr/ADR-E-gift-cards.md`. Contract: CONTRACTS.md 6.E, 
   card part of an online order moved from Stripe to 2421 (the order export
   books the whole order on Stripe); breakage debit 2421 / credit 3990; owner
   refund or lost dispute debit 2421 / credit Stripe; the card part of a
-  refunded order goes to the OBS account with a warning.
+  refunded order debit Stripe / credit 2421 (the order export takes back the
+  sale and its VAT through Stripe). Orders cancelled before refundPart: OBS
+  account with a warning.
 
 ## Deviations and open items
 

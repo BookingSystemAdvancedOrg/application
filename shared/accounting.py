@@ -119,6 +119,7 @@ T_PAYOUT_BACK = "Utbetalning tillbaka till Stripe"
 T_STRIPE_OTHER = "Övrig Stripe-händelse (kontrollera)"
 T_REFUND_FAILED = "Återbetalning som inte gick fram (Stripe)"
 T_REFUNDS_OWED = "Återbetalning catering att göra"
+T_ORDER_REFUNDS_OWED = "Återbetalning beställning att göra"
 T_ROUNDING = "Öresavrundning"
 
 _ACCOUNT = re.compile(r"[1-8]\d{3}")
@@ -472,12 +473,26 @@ def order_events(orders, first, last, tz):
         if _in(paid_day, first, last):
             out.append(sale(paid_day, rows, "stripe", role_text, item.get("totalAmount")))
         refund = item.get("refund") or {}
-        for refund_day, amount in refund_days(refund.get("items"), refund.get("amount"), refund.get("at"), tz):
+        # A gift card's part goes back through Stripe like the sale did: the feature's own event moves
+        # it to 2421. Cancelled before refundItems: the feature books it alone (OBS account).
+        parts = (item.get("giftCard") or {}).get("refundItems") or []
+        back = [e for e in parts if not e.get("void")]
+        refunded = dict(refund_days(refund.get("items"), refund.get("amount"), refund.get("at"), tz))
+        for day, amount in refund_days(back, sum(int(e["amount"]) for e in back), None, tz):
+            refunded[day] = refunded.get(day, 0) + amount
+        # The card is void: the restaurant owes the guest that part.
+        by_hand = [e for e in parts if e.get("void")]
+        owed = refund_days(by_hand, sum(int(e["amount"]) for e in by_hand), None, tz)
+        for refund_day, amount, role, text in [*((*day, "stripe", role_text) for day in sorted(refunded.items())),
+                                               *((*day, "refundsOwed", T_ORDER_REFUNDS_OWED) for day in owed)]:
             if not _in(refund_day, first, last):
                 continue
-            event = sale(refund_day, scaled_rows(rows, amount), "stripe", role_text, amount, refund=True)
+            event = sale(refund_day, scaled_rows(rows, amount), role, text, amount, refund=True)
             if amount < int(item.get("totalAmount") or 0):
                 event.warnings.append("Delvis återbetald beställning: momsen fördelad efter belopp.")
+            if role == "refundsOwed":
+                event.warnings.append("Beställning betald med spärrat presentkort: betala tillbaka för hand och boka "
+                                      "mot skuldkontot.")
             out.append(event)
     return out
 

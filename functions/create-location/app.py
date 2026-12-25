@@ -865,6 +865,10 @@ def _update_location(event, ctx):
     item = _load_location(ctx.tenant_id, location_id)
     if item is None:
         return _location_error(HTTPStatus.NOT_FOUND.value, "location not found")
+    limit = (item.get("ordering") or {}).get("maxPerSlot")
+    if limit is not None and isinstance(updates.get("ordering"), dict):
+        # An admin from before the limit saves the other fields: it stays (null removes it).
+        updates["ordering"] = {"maxPerSlot": limit, **updates["ordering"]}
 
     candidate = {
         field: item[field]

@@ -72,9 +72,10 @@ it prints, with the reason per function, is also in the run's summary.
 - `functions/<name>/**` changed: that function is released.
 - `shared/**/*.py` changed: the functions that import it, directly or
   not (at the pushed commit or at the live one), are released.
-- `requirements.txt` or any other file under `shared/` (JSON, certificates,
-  audio) changed: every function whose image has `shared/` is released, without a look
-  at the imports.
+- `requirements.txt` changed: every function is released.
+- Any other file under `shared/` (JSON, certificates, audio) changed: every
+  function whose image has `shared/` is released, without a look at the
+  imports.
 - Released regardless: a new function folder, a function whose live image
   carries no commit tag (the placeholder image from the infrastructure
   repo's first deploy), a live commit that is not in the clone (rewritten

@@ -108,13 +108,17 @@ decide() {
 # The function's own files are as they were at $base: does it need shared/?
 shared_verdict() {
   local fn="$1" base="$2" version="$3" changed data head old tmp hit
-  local same="$fn skip v$version same-as-${base:0:7}"
+  local unused="$fn skip v$version unused-shared-change-since-${base:0:7}"
   if ! changed=$(git diff --name-only --no-renames "$base" HEAD -- shared); then
     echo "$fn release v$version git-diff-failed"
     return 0
   fi
-  if [ -z "$changed" ] || ! grep -q '^COPY shared' "functions/$fn/Dockerfile"; then
-    echo "$same"
+  if [ -z "$changed" ]; then
+    echo "$fn skip v$version same-as-${base:0:7}"
+    return 0
+  fi
+  if ! grep -q '^COPY shared' "functions/$fn/Dockerfile"; then
+    echo "$unused"
     return 0
   fi
   data=$(grep -v '\.py$' <<<"$changed" | head -n 1) || true
@@ -131,7 +135,7 @@ shared_verdict() {
     if [ -n "$hit" ]; then
       echo "$fn release v$version needs-$hit"
     else
-      echo "$fn skip v$version unused-shared-change-since-${base:0:7}"
+      echo "$unused"
     fi
   else
     echo "$fn release v$version shared-list-unavailable"

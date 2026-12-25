@@ -15,6 +15,8 @@ def dynamic_imports(source):
             names = [node.module or ""]
         elif isinstance(node, ast.Name):
             names = [node.id]
+        elif isinstance(node, ast.Attribute):
+            names = [node.attr]
         else:
             continue
         if any(n.split(".")[0] in ("importlib", "__import__") for n in names):
@@ -23,6 +25,7 @@ def dynamic_imports(source):
 
 def test_finds_both_forms():
     assert list(dynamic_imports("import importlib\n__import__('shared.x')")) == [1, 2]
+    assert list(dynamic_imports("import builtins\nbuiltins.__import__('shared.x')")) == [2]
     assert list(dynamic_imports("from importlib import import_module")) == [1]
 
 

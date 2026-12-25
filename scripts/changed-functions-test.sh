@@ -149,6 +149,18 @@ change "unresolved import" "alpha bravo charlie delta echo foxtrot" 'rm shared/y
 change "removed import" "alpha bravo delta echo foxtrot" 'echo "v2" > shared/x.py; rm shared/pkg/deep.py'
 expect_line "removed import: reason" "^bravo +release"
 
+# Only the list at the live commit knows a package file that is gone.
+change "removed __init__ file" "alpha bravo delta echo foxtrot" 'rm shared/pkg/__init__.py'
+expect_line "removed __init__ file: reason" "^bravo +release +v9 +needs-shared/pkg/__init__.py"
+# An image without shared/ is skipped, and counted as picked by the old rule.
+echo "FROM base" > functions/alpha/Dockerfile
+NOSHARED=$(commit "alpha without shared")
+live alpha "$NOSHARED" aaaa 9
+change "image without shared/" "bravo charlie delta echo foxtrot" 'echo "[]" > shared/data.json'
+expect_line "image without shared/: reason" "^alpha +skip +v9 +unused-shared-change"
+expect_line "image without shared/: comparison" "would have picked 6; skipped as unaffected: alpha"
+git revert --no-edit "$NOSHARED" >/dev/null
+
 rm -rf "$FAKE/lambda" && mv "$TMP/lambda.first" "$FAKE/lambda"   # back to the first live state
 
 # --- so does requirements.txt

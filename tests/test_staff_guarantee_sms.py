@@ -336,8 +336,10 @@ def test_a_failed_release_is_logged_and_keeps_its_card_page(gs, monkeypatch, cap
     # holds tables keeps a working link (the resend), never a dead one.
     assert not [c for c in gs["stripe"].calls if c["path"].endswith("/expire") or c["method"] == "DELETE"]
     errors = [json.loads(rec.getMessage()) for rec in caplog.records if rec.levelno == logging.ERROR]
-    assert [e["guaranteeLinkRelease"] for e in errors] == ["failed"]
+    assert [e.get("guaranteeLinkRelease") for e in errors] == ["failed", None]
     assert errors[0]["reservationId"] == item["reservationId"] and errors[0]["reason"]
+    # the 502 itself (shared/responses.py)
+    assert errors[1] == {"event": "http_5xx", "status": 502, "code": "sms_failed", "exception": "LinkSmsFailed"}
 
 
 def test_logs_never_carry_the_phone_the_text_or_the_link(gs, caplog):

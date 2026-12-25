@@ -23,6 +23,10 @@ PURPOSE:
         has the one-click unsubscribe headers;
       * at most MARKETING_MONTHLY_LIMIT emails per restaurant per calendar
         month - a campaign that reaches it stops as "paused_limit";
+      * campaigns use at most MARKETING_SES_SHARE of the account's 24 h SES
+        quota, so booking e-mails and sign-in codes keep going: the quota is
+        read before each page and a run that would pass it pauses (status
+        "sending", cursor kept; MARKETING_QUOTA_HELD once per run);
       * paced at MARKETING_SEND_RATE emails per second; a run stops a minute
         before its timeout and the next run continues from the saved cursor.
     A Guest CRM segment audience ({type: "segment", exportId}) is paged
@@ -45,11 +49,12 @@ ENV_VARS:
     ENVIRONMENT, MARKETING_TABLE_NAME, MARKETING_LINK_KEY_SECRET_ARN,
     MARKETING_LINK_BASE (https://restaurant.<domain>/api), NO_REPLY_EMAIL_ADDRESS,
     MARKETING_CONFIGURATION_SET, MARKETING_MONTHLY_LIMIT (default 5000),
-    MARKETING_SEND_RATE (default 10), MAIL_OUTBOX_BUCKET_NAME (dev only)
+    MARKETING_SEND_RATE (default 10), MARKETING_SES_SHARE (default 0.7),
+    MAIL_OUTBOX_BUCKET_NAME (dev only)
 
 AWS RESOURCE ACCESS:
     Query/GetItem/PutItem/UpdateItem/DeleteItem on the marketing table;
-    ses:SendRawEmail on the no-reply identity; GetSecretValue on the link
+    ses:SendRawEmail on the no-reply identity; ses:GetSendQuota; GetSecretValue on the link
     key; dev only: s3:PutObject on the mail outbox.
 """
 
@@ -84,6 +89,27 @@ def _limit():
 
 def _rate():
     return max(1.0, float(os.environ.get("MARKETING_SEND_RATE") or 10))
+
+
+def _ses_share():
+    return float(os.environ.get("MARKETING_SES_SHARE") or 0.7)
+
+
+def _quota_held(run):
+    """True once a page more would take campaigns past their share of the SES
+    quota; it stays so for the run. An unreadable quota never stops sending."""
+    if not run.get("held"):
+        try:
+            quota = marketing_mail.send_quota()
+        except (BotoCoreError, ClientError) as exc:
+            logger.warning(json.dumps({"marketing": "quota_unknown", "type": type(exc).__name__}))
+            return False
+        limit, sent = float(quota["Max24HourSend"]), float(quota["SentLast24Hours"])
+        if limit == -1 or sent + PAGE <= _ses_share() * limit:
+            return False
+        run["held"] = True
+        logger.warning(json.dumps({"marker": "MARKETING_QUOTA_HELD", "sent": sent, "limit": limit}))
+    return True
 
 
 def _conditional_failed(exc):
@@ -310,7 +336,7 @@ def _segment_page(table, tenant_id, audience, cursor):
     return rows, answer.get("cursor") or None
 
 
-def _run_campaign(table, campaign, schedule_sk, deadline):
+def _run_campaign(table, campaign, schedule_sk, deadline, run):
     tenant_id, campaign_id = campaign["tenantId"], campaign["campaignId"]
     audience = campaign.get("audience") or {"type": "all"}
     today = datetime.now(timezone.utc).date()
@@ -323,6 +349,8 @@ def _run_campaign(table, campaign, schedule_sk, deadline):
             # Avbryt takes effect within one page (at most PAGE emails).
             if not _still_sending(table, campaign):
                 return "cancelled", cursor
+            if _quota_held(run):
+                return "paused", cursor
             if audience.get("type") == "segment":
                 items, next_cursor = _segment_page(table, tenant_id, audience, cursor)
             else:
@@ -397,6 +425,7 @@ def handler(event, context):
     due = table.query(KeyConditionExpression=Key("PK").eq("SCHEDULE") & Key("SK").lte(now.isoformat() + "~"),
                       Limit=20).get("Items") or []
     handled = failures = 0
+    run = {}
     for entry in due:
         if time.monotonic() > deadline:
             break
@@ -423,7 +452,7 @@ def handler(event, context):
             handled += 1
             continue
         try:
-            outcome, cursor = _run_campaign(table, campaign, entry["SK"], deadline)
+            outcome, cursor = _run_campaign(table, campaign, entry["SK"], deadline, run)
         except SegmentUnavailable:
             logger.warning(json.dumps({"marketing": "segment_unavailable", "tenantId": tenant_id,
                                        "campaignId": campaign_id}))

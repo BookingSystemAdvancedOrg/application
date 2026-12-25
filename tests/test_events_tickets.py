@@ -1898,6 +1898,47 @@ def test_erasure_waits_until_the_buyer_of_a_cancelled_event_is_told(env):
     assert "buyerEmail" not in env.table.get_item(Key=key)["Item"]
 
 
+def test_an_event_cancelled_during_the_erasure_still_tells_its_buyer(env, monkeypatch):
+    sold(env)
+    real = et.get
+
+    def cancelled_meanwhile(key):
+        if key == et.occ_key(TENANT_A, E1, et.split_occurrence(E1, OCC1)):
+            env.table.put_item(Item={**et.job_key(TENANT_A, "job-00000001"), "jobId": "job-00000001",
+                                     "occurrenceId": OCC1, "done": False})
+            return {**real(key), "status": "cancelled"}
+        return real(key)
+    monkeypatch.setattr(et, "get", cancelled_meanwhile)
+    assert [k["kind"] for k in env.api.handler(ERASE_SARA)["keptItems"]] == ["ticketOrder"]
+
+
+def test_erasure_leaves_an_order_whose_payment_is_not_settled(env):
+    """Stripe may still be processing it after the hold: its tickets need an address."""
+    sold(env)
+    key = et.order_key(TENANT_A, "01ORDERAAAAAAAAAAAAAAAAAAA")
+    env.table.update_item(Key=key, UpdateExpression="SET #s = :p, expiresAt = :e",
+                          ExpressionAttributeNames={"#s": "status"},
+                          ExpressionAttributeValues={":p": "pending", ":e": et.iso(NOW - timedelta(minutes=5))})
+    assert [k["status"] for k in env.api.handler(ERASE_SARA)["keptItems"]] == ["pending"]
+    assert env.table.get_item(Key=key)["Item"]["buyerEmail"] == "sara@example.se"
+
+
+def test_a_gift_is_still_accepted_after_its_recipient_was_erased(env):
+    sold(env)
+    ticket_id = sorted(t["ticketId"] for t in tickets(env))[0]
+    transfer_id = "01TRANSFERAAAAAAAAAAAAAAAA"
+    assert call(env, "POST", "/public/tickets/{token}/transfers", params={"token": token_of(env)},
+                body={"transferId": transfer_id, "ticketId": ticket_id, "kind": "gift",
+                      "toEmail": "van@example.se"})[0] == 201
+    erased = env.api.handler({**ERASE_SARA, "email": "van@example.se"})
+    assert erased["erased"]["ticketTransfers"] == 1
+    status, out = call(env, "POST", "/public/ticket-transfers/{transferToken}/accept",
+                       params={"transferToken": qr.token("x", TENANT_A, transfer_id)}, body={"name": "Vän"})
+    assert status == 200
+    new = env.table.get_item(Key=et.ticket_key(TENANT_A, qr.read_token(out["ticketToken"])[2]))["Item"]
+    assert new["holderName"] == "Vän" and "holderEmailHash" not in new  # nor the giver's
+
+
 def test_purge_keeps_tx_rows(env):
     sold(env)
     out = env.api.handler({"hook": "tenant.purge", "tenantId": TENANT_A, "locationIds": [LOC_A], "round": 1})

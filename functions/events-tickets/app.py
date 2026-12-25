@@ -2398,10 +2398,12 @@ def accept_transfer(event):
         raise et.EventsError(409, "invalid_state")
     at = et.now()
     new = {k: v for k, v in old.items() if k not in ("pendingTransferId", "pendingTransferKind", "checkedInAt",
-                                                       "checkedInBy", "checkedInClientId", "holderEmail")}
+                                                       "checkedInBy", "checkedInClientId", "holderEmail",
+                                                       "holderEmailHash")}
     new.update({**et.ticket_key(tenant_id, new_id), "ticketId": new_id, "holderName": name,
-                "holderEmailHash": transfer["toEmailHash"], "giftedFrom": old["ticketId"], "status": "valid",
-                "version": 1, "issuedAt": et.iso(at),
+                "giftedFrom": old["ticketId"], "status": "valid", "version": 1, "issuedAt": et.iso(at),
+                # Gone when the recipient was erased before accepting: the link still gives the ticket.
+                **({"holderEmailHash": transfer["toEmailHash"]} if transfer.get("toEmailHash") else {}),
                 **et.occurrence_gsi(tenant_id, old["occurrenceId"], name, new_id)})
     try:
         _txn([_update(et.ticket_key(tenant_id, old["ticketId"]),
@@ -2690,9 +2692,8 @@ class _Live:
 
     def __init__(self, tenant_id):
         self.tenant_id = tenant_id
-        self.telling = {j.get("occurrenceId"): j["jobId"] for j in et.partition(tenant_id, "JOB#")
-                        if not j.get("done")}
         self.occs = {}
+        self.jobs = {}
 
     def _occ(self, row):
         occ_id = row["occurrenceId"]
@@ -2701,14 +2702,26 @@ class _Live:
             self.occs[occ_id] = (start and et.get(et.occ_key(self.tenant_id, row["eventId"], start))) or {}
         return self.occs[occ_id]
 
+    def _telling(self, row):
+        """The open job of a cancelled occurrence. The jobs are read after the
+        occurrence (both are written at once), so one cancelled during the
+        erasure is never taken for finished."""
+        occ_id = row["occurrenceId"]
+        if self._occ(row).get("status") != "cancelled":
+            return None
+        if occ_id not in self.jobs:
+            self.jobs[occ_id] = next((j["jobId"] for j in et.partition(self.tenant_id, "JOB#")
+                                      if j.get("occurrenceId") == occ_id and not j.get("done")), None)
+        return self.jobs[occ_id]
+
     def _runs(self, row):
         occ = self._occ(row)
         return occ.get("status") == "scheduled" and occ["endAt"] > et.iso(et.now())
 
     def order(self, o):
-        if o["status"] == "pending":
-            return bool(o.get("expiresAt")) and o["expiresAt"] > et.iso(et.now())
-        job_id = self.telling.get(o["occurrenceId"])
+        if o["status"] == "pending":  # until the sweep has asked Stripe: it may be paid after expiresAt
+            return True
+        job_id = self._telling(o)
         if job_id and o["status"] in ("paid", "partly_refunded", "refunded"):
             return bool(o.get("buyerEmail")) and o.get("cancelNotifiedJob") != job_id
         return o["status"] in ("paid", "partly_refunded") and self._runs(o)

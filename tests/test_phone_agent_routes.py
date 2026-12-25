@@ -257,7 +257,7 @@ def _erase_rows(env, **who):
 
 
 def _turn_texts(call_id):
-    return {t["text"] for t in pa.query_all(pa.tenant_pk(TENANT_A), f"CALL#{call_id}#T#")}
+    return {t["text"] for t in pa.query_all(pa.tenant_pk(TENANT_A), pa.call_key(TENANT_A, call_id)["SK"] + "#T#")}
 
 
 def test_erasing_the_spoken_number_reaches_the_call_it_was_given_in(env):

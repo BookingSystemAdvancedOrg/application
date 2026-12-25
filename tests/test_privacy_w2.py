@@ -232,6 +232,7 @@ def test_ticket_orders_are_found_by_phone_alone(tickets_env):  # noqa: F811
     hook = {"tenantId": TENANT_A, "phone": "+46701234567"}
     export = tickets_env.api.handler({"hook": "privacy.export", **hook})
     assert [i["kind"] for i in export["items"]] == ["ticket_order"]
+    tickets_env.clock.value += timedelta(days=60)  # the event is over
     erased = tickets_env.api.handler({"hook": "privacy.erase", **hook})
     assert erased["erased"]["ticketOrders"] == 1
     order = tickets_env.table.get_item(Key=key)["Item"]

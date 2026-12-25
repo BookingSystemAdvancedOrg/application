@@ -1854,13 +1854,48 @@ def test_privacy_export_and_erase(env):
     sold(env)
     export = env.api.handler({"hook": "privacy.export", "tenantId": TENANT_A, "email": "sara@example.se"})
     assert export["ok"] and export["items"][0]["kind"] == "ticket_order"
+    assert export["items"][0]["buyerEmail"] == "sara@example.se" and "buyerPhone" in export["items"][0]
     assert env.api.handler({"hook": "privacy.export", "tenantId": TENANT_B, "email": "sara@example.se"})["items"] == []
+    env.clock.value = NOW + timedelta(days=60)  # the event is over
     erased = env.api.handler({"hook": "privacy.erase", "tenantId": TENANT_A, "email": "sara@example.se"})
     assert erased["erased"]["ticketOrders"] == 1 and erased["kept"]["ticketTransactions"] == 1
     order = env.table.get_item(Key=et.order_key(TENANT_A, "01ORDERAAAAAAAAAAAAAAAAAAA"))["Item"]
     assert "buyerEmail" not in order and "buyerName" not in order
     assert all("holderName" not in t and t["GSI1SK"].startswith("#") for t in tickets(env))
     assert {t["status"] for t in tickets(env)} == {"valid"}
+    assert erased["keptItems"] == []
+
+
+ERASE_SARA = {"hook": "privacy.erase", "tenantId": TENANT_A, "email": "sara@example.se"}
+
+
+def test_erasure_leaves_tickets_to_an_event_ahead_and_lists_them(env):
+    """The buyer still has to hear when the event is cancelled."""
+    sold(env)
+    order_id = "01ORDERAAAAAAAAAAAAAAAAAAA"
+    for _ in range(2):  # safe to repeat
+        out = env.api.handler(ERASE_SARA)
+        assert out["erased"] == {"ticketOrders": 0, "tickets": 0, "ticketTransfers": 0}
+        assert out["keptItems"] == [{"kind": "ticketOrder", "locationId": LOC_A, "status": "paid",
+                                     "date": "2026-12-04", "id": order_id}]
+    order = env.table.get_item(Key=et.order_key(TENANT_A, order_id))["Item"]
+    assert order["buyerEmail"] == "sara@example.se" and all(t.get("holderName") for t in tickets(env))
+
+
+def test_erasure_waits_until_the_buyer_of_a_cancelled_event_is_told(env):
+    sold(env)
+    key = et.order_key(TENANT_A, "01ORDERAAAAAAAAAAAAAAAAAAA")
+    occ_key = et.occ_key(TENANT_A, E1, et.split_occurrence(E1, OCC1))
+    env.table.update_item(Key=occ_key, UpdateExpression="SET #s = :c", ExpressionAttributeNames={"#s": "status"},
+                          ExpressionAttributeValues={":c": "cancelled"})
+    env.table.put_item(Item={**et.job_key(TENANT_A, "job-00000001"), "jobId": "job-00000001", "occurrenceId": OCC1,
+                             "done": False})
+    assert [k["kind"] for k in env.api.handler(ERASE_SARA)["keptItems"]] == ["ticketOrder"]
+    # Told, but Stripe still owes the refund: nothing needs the address any more.
+    env.table.update_item(Key=key, UpdateExpression="SET cancelNotifiedJob = :j",
+                          ExpressionAttributeValues={":j": "job-00000001"})
+    assert env.api.handler(ERASE_SARA)["keptItems"] == []
+    assert "buyerEmail" not in env.table.get_item(Key=key)["Item"]
 
 
 def test_purge_keeps_tx_rows(env):

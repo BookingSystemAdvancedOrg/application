@@ -596,6 +596,7 @@ def test_privacy_erase_and_nightly_cover_resale_rows(env):
     list_ticket(env, t1)
     buy_listed(env, [LISTING])
     pay(env, order_id=BUYER)
+    env.clock.value = datetime(2026, 12, 20, 12, 0, tzinfo=timezone.utc)  # the event is over
     erased = env.api.handler({"hook": "privacy.erase", "tenantId": TENANT_A, "email": "kim@example.se"})
     assert erased["erased"]["ticketOrders"] == 1
     new = ticket_row(env, et.ticket_id_for(BUYER, 0))

@@ -56,6 +56,9 @@ ADR: `infrastructure/docs/adr/ADR-K-events-tickets.md`. Contract:
   `refunded` orders (never `pending` or `expired`). No `TICKET#`/`TRANSFER#`
   partition scans remain; `privacy.export` by email still reads the
   tenant's `ORDER#`/`TICKET#`/`TRANSFER#` rows (no email index; rare).
+- `privacy.erase` leaves orders and tickets of an occurrence ahead or running,
+  and orders of a cancelled one whose buyer is not e-mailed yet: listed in
+  `keptItems` (the owner erases again afterwards).
 - Refunds: per ticket (K13, key `ticket-refund-<ticketId>`) and cancel an
   occurrence = a resumable mass refund job (K9/K14), each ticket refunded
   once, each buyer emailed once. A refund TX row carries a sparse GSI1

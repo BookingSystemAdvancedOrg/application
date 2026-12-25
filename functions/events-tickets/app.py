@@ -2682,6 +2682,47 @@ def _phone(raw):
         return None
 
 
+class _Live:
+    """What an erasure leaves alone: an order (being paid or paid) or a
+    ticket of an occurrence that is still to come or running, and an order
+    of a cancelled one whose buyer is not told yet. A cancellation e-mail
+    needs the buyer's address, the door list the holder's name."""
+
+    def __init__(self, tenant_id):
+        self.tenant_id = tenant_id
+        self.telling = {j.get("occurrenceId"): j["jobId"] for j in et.partition(tenant_id, "JOB#")
+                        if not j.get("done")}
+        self.occs = {}
+
+    def _occ(self, row):
+        occ_id = row["occurrenceId"]
+        if occ_id not in self.occs:
+            start = et.split_occurrence(row["eventId"], occ_id)
+            self.occs[occ_id] = (start and et.get(et.occ_key(self.tenant_id, row["eventId"], start))) or {}
+        return self.occs[occ_id]
+
+    def _runs(self, row):
+        occ = self._occ(row)
+        return occ.get("status") == "scheduled" and occ["endAt"] > et.iso(et.now())
+
+    def order(self, o):
+        if o["status"] == "pending":
+            return bool(o.get("expiresAt")) and o["expiresAt"] > et.iso(et.now())
+        job_id = self.telling.get(o["occurrenceId"])
+        if job_id and o["status"] in ("paid", "partly_refunded", "refunded"):
+            return bool(o.get("buyerEmail")) and o.get("cancelNotifiedJob") != job_id
+        return o["status"] in ("paid", "partly_refunded") and self._runs(o)
+
+    def ticket(self, t):
+        return t["status"] in ("valid", "checked_in") and self._runs(t)
+
+    def item(self, kind, row, row_id):
+        start = self._occ(row).get("startAt")
+        tz = et.zone(tenant.get_location(self.tenant_id, row["locationId"]))
+        return {"kind": kind, "locationId": row["locationId"], "status": row["status"],
+                "date": et.local_day(et.parse_iso(start), tz) if start else None, "id": row_id}
+
+
 def privacy_hook(event, erase):
     tenant_id = event["tenantId"]
     email, phone = event.get("email"), _phone(event.get("phone"))
@@ -2698,23 +2739,36 @@ def privacy_hook(event, erase):
         return {"items": [
             *[{"kind": "ticket_order", "orderId": o["orderId"], "occurrenceId": o["occurrenceId"],
                "qty": int(o["qty"]), "amountOre": int(o["amountOre"]), "status": o["status"],
-               "buyerName": o.get("buyerName"), "createdAt": o.get("createdAt")} for o in orders_],
+               "buyerName": o.get("buyerName"), "buyerEmail": o.get("buyerEmail"), "buyerPhone": o.get("buyerPhone"),
+               "createdAt": o.get("createdAt")} for o in orders_],
             *[{"kind": "ticket", "ticketId": t["ticketId"], "occurrenceId": t["occurrenceId"],
                "holderName": t.get("holderName"), "status": t["status"]} for t in tickets
               if t.get("orderId") not in order_ids],
-            *[{"kind": "ticket_transfer", "transferId": t["transferId"], "status": t["status"]} for t in transfers]]}
-    for o in orders_:
-        _strip(tenant_id, o, ORDER_CONTACT)
-        for t in et.tickets_of_order(tenant_id, o, gifted=False):
-            _strip_ticket(tenant_id, t)
-    for t in tickets:
+            *[{"kind": "ticket_transfer", "transferId": t["transferId"], "status": t["status"],
+               "toEmail": t.get("toEmail")} for t in transfers]]}
+    live = _Live(tenant_id)
+    kept_orders = [o for o in orders_ if live.order(o)]
+    kept_ids = {o["orderId"] for o in kept_orders}
+    kept_tickets = [t for t in tickets if t.get("orderId") not in kept_ids and live.ticket(t)]
+    waiting = kept_ids | {t["ticketId"] for t in kept_tickets}
+    done_orders = [o for o in orders_ if o["orderId"] not in waiting]
+    done_tickets = [t for t in tickets if t.get("orderId") not in waiting and t["ticketId"] not in waiting]
+    # The order last: it is what a repeat after a failure finds its tickets by.
+    for t in done_tickets:
         _strip_ticket(tenant_id, t)
     for t in transfers:
         _strip(tenant_id, t, TRANSFER_CONTACT)
+    for o in done_orders:
+        for t in et.tickets_of_order(tenant_id, o, gifted=False):
+            _strip_ticket(tenant_id, t)
+        _strip(tenant_id, o, ORDER_CONTACT)
     # Tickets stay valid and TX rows stay (bookkeeping records).
-    return {"erased": {"ticketOrders": len(orders_), "tickets": len(tickets), "ticketTransfers": len(transfers)},
+    return {"erased": {"ticketOrders": len(done_orders), "tickets": len(done_tickets),
+                       "ticketTransfers": len(transfers)},
             "kept": {"ticketTransactions": len([t for t in et.partition(tenant_id, "TX#")
-                                                if t.get("orderId") in order_ids])}}
+                                                if t.get("orderId") in order_ids])},
+            "keptItems": [*[live.item("ticketOrder", o, o["orderId"]) for o in kept_orders],
+                          *[live.item("ticket", t, t["ticketId"]) for t in kept_tickets]]}
 
 
 def purge_hook(event):

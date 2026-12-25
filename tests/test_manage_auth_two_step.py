@@ -40,10 +40,14 @@ def cognito(app):  # noqa: F811
     client.associate_software_token.return_value = {"SecretCode": SECRET}
     client.verify_software_token.return_value = {"Status": "SUCCESS"}
     client.set_user_mfa_preference.return_value = {}
-    client.initiate_auth.return_value = {"ChallengeName": "SOFTWARE_TOKEN_MFA", "Session": "s" * 20,
+    challenge = {"ChallengeName": "SOFTWARE_TOKEN_MFA", "Session": "s" * 20,
                                          "ChallengeParameters": {"USER_ID_FOR_SRP": SUB}}
-    client.respond_to_auth_challenge.return_value = {"AuthenticationResult": {
+    signed_in = {"AuthenticationResult": {
         "AccessToken": "a", "IdToken": "i", "RefreshToken": "side-session", "ExpiresIn": 3600, "TokenType": "Bearer"}}
+    # As Cognito: the code is asked for only once two-step login is on.
+    client.initiate_auth.side_effect = lambda **_: (
+        challenge if client.get_user.return_value.get("UserMFASettingList") else signed_in)
+    client.respond_to_auth_challenge.return_value = signed_in
     app._cognito_client = client
     return client
 
@@ -100,7 +104,7 @@ def test_the_key_is_never_cached(app, cognito):  # noqa: F811
 
 
 def test_verify_turns_it_on_with_the_callers_own_token(app, cognito):  # noqa: F811
-    assert call(app, "verify", {"code": " 123 456 "}) == (200, {"enabled": True})
+    assert call(app, "verify", {"password": PASSWORD, "code": " 123 456 "}) == (200, {"enabled": True})
 
     cognito.verify_software_token.assert_called_once_with(AccessToken=token(), UserCode=CODE)
     cognito.set_user_mfa_preference.assert_called_once_with(
@@ -114,7 +118,7 @@ def test_a_wrong_code_turns_nothing_on(app, cognito, wrong):  # noqa: F811
     else:
         cognito.verify_software_token.side_effect = cognito_error(wrong)
 
-    status, body = call(app, "verify", {"code": "000000"})
+    status, body = call(app, "verify", {"password": PASSWORD, "code": "000000"})
 
     assert (status, body["code"]) == (400, "invalid_code")
     cognito.set_user_mfa_preference.assert_not_called()
@@ -124,11 +128,29 @@ def test_a_wrong_code_turns_nothing_on(app, cognito, wrong):  # noqa: F811
 def test_a_running_second_step_is_never_replaced(app, cognito, action):  # noqa: F811
     cognito.get_user.return_value = user(on=True)
 
-    status, body = call(app, action, {"code": CODE})
+    status, body = call(app, action, {"password": PASSWORD, "code": CODE})
 
     assert (status, body["error"]) == (409, "two_step_already_on")
     cognito.associate_software_token.assert_not_called()
     cognito.verify_software_token.assert_not_called()
+
+
+def test_turning_it_on_needs_the_password(app, cognito, guard):  # noqa: F811
+    """A tablet left signed in: a colleague must not tie the account to their own phone."""
+    assert call(app, "verify", {"code": CODE})[0] == 400
+    cognito.initiate_auth.side_effect = cognito_error("NotAuthorizedException", "Incorrect username or password.")
+    answers = [call(app, "verify", {"password": "guess", "code": CODE}) for _ in range(6)]
+    assert [a[0] for a in answers] == [400] * 5 + [429]
+    assert answers[0][1]["code"] == "wrong_password"
+    cognito.verify_software_token.assert_not_called()
+    cognito.set_user_mfa_preference.assert_not_called()
+
+
+def test_checking_the_password_leaves_no_session_behind(app, cognito):  # noqa: F811
+    cognito.verify_software_token.side_effect = cognito_error("EnableSoftwareTokenMFAException")
+    assert call(app, "verify", {"password": PASSWORD, "code": CODE})[0] == 400
+    assert cognito.initiate_auth.call_args.kwargs["AuthParameters"]["USERNAME"] == "owner+1@example.com"
+    assert cognito.revoke_token.call_args.kwargs["Token"] == "side-session"
 
 
 # --- the limit on codes -------------------------------------------------------------
@@ -137,7 +159,7 @@ def test_five_wrong_codes_per_user_whatever_the_route(app, cognito, guard):  # n
     cognito.verify_software_token.side_effect = cognito_error("EnableSoftwareTokenMFAException")
     cognito.respond_to_auth_challenge.side_effect = cognito_error("CodeMismatchException")
 
-    assert [call(app, "verify", {"code": "000000"})[0] for _ in range(2)] == [400] * 2
+    assert [call(app, "verify", {"password": PASSWORD, "code": "000000"})[0] for _ in range(2)] == [400] * 2
     assert [answer_code(app)[0] for _ in range(4)] == [400, 400, 400, 429]
     assert cognito.respond_to_auth_challenge.call_count == 3
     # Someone else is not affected.
@@ -158,6 +180,7 @@ def test_nobody_is_locked_out_by_answers_that_tested_no_code(app, cognito, guard
 # --- signing in ---------------------------------------------------------------------
 
 def test_login_asks_for_the_code_and_the_code_signs_in(app, cognito):  # noqa: F811
+    cognito.get_user.return_value = user(on=True)
     login = app.handler(auth_event("login", {"username": "owner@example.com", "password": PASSWORD}), None)
     body = json.loads(login["body"])
     assert (body["status"], body["challengeName"], body["challengeUsername"]) == (
@@ -175,6 +198,8 @@ def test_login_asks_for_the_code_and_the_code_signs_in(app, cognito):  # noqa: F
     ("NotAuthorizedException", "Invalid session for the user, session is expired.", 401, "session_expired"),
     ("NotAuthorizedException", "User is disabled.", 403, "account_disabled"),
     ("TooManyRequestsException", "", 429, "too_many_attempts"),
+    # The tokens are made in this step, so the trigger refuses here, not at the password.
+    ("UserLambdaValidationException", "", 403, "account_not_provisioned"),
     ("InternalErrorException", "", 502, "authentication_service_unavailable"),
 ])
 def test_what_the_code_step_answers(app, cognito, error, message, status, code):  # noqa: F811
@@ -186,12 +211,18 @@ def test_what_the_code_step_answers(app, cognito, error, message, status, code):
 @pytest.mark.parametrize("code", ["", "12345", "1234567", "abcdef"])
 def test_a_code_is_six_digits(app, cognito, code):  # noqa: F811
     assert answer_code(app, code)[0] == 400
-    assert call(app, "verify", {"code": code})[0] == 400
+    assert call(app, "verify", {"password": PASSWORD, "code": code})[0] == 400
     cognito.respond_to_auth_challenge.assert_not_called()
     cognito.verify_software_token.assert_not_called()
 
 
+def test_nobody_is_asked_for_a_code_before_turning_it_on(app, cognito):  # noqa: F811
+    login = app.handler(auth_event("login", {"username": "owner@example.com", "password": PASSWORD}), None)
+    assert json.loads(login["body"])["status"] == "authenticated"
+
+
 def test_a_forgotten_password_does_not_skip_the_code(app, cognito):  # noqa: F811
+    cognito.get_user.return_value = user(on=True)
     cognito.confirm_forgot_password.return_value = {}
     reset = app.handler(auth_event("reset-password", {
         "username": "owner@example.com", "code": CODE, "newPassword": "NewPassword123!"}), None)
@@ -238,6 +269,14 @@ def test_off_with_a_wrong_code_or_password_is_refused_and_limited(app, cognito, 
     cognito.set_user_mfa_preference.assert_not_called()
 
 
+def test_a_refused_check_is_not_a_401(app, cognito):  # noqa: F811
+    """A 401 would make the admin app renew a session that is fine and send it all again."""
+    cognito.get_user.return_value = user(on=True)
+    cognito.respond_to_auth_challenge.side_effect = cognito_error("NotAuthorizedException", "Password attempts exceeded")
+    assert call(app, "off", {"password": PASSWORD, "code": CODE})[0] == 400
+    cognito.set_user_mfa_preference.assert_not_called()
+
+
 def test_off_when_it_is_already_off_changes_nothing(app, cognito):  # noqa: F811
     assert call(app, "off", {"password": PASSWORD, "code": CODE}) == (200, {"enabled": False})
     cognito.initiate_auth.assert_not_called()
@@ -273,10 +312,10 @@ def test_only_post_and_only_known_actions(app, cognito):  # noqa: F811
 def test_no_key_or_code_in_the_logs(app, cognito, guard, caplog):  # noqa: F811
     caplog.set_level(logging.DEBUG)
     call(app, "start")
-    call(app, "verify", {"code": CODE})
+    call(app, "verify", {"password": PASSWORD, "code": CODE})
     cognito.verify_software_token.side_effect = cognito_error("EnableSoftwareTokenMFAException", f"bad {CODE}")
     cognito.respond_to_auth_challenge.side_effect = cognito_error("InternalErrorException", f"bad {CODE}")
-    call(app, "verify", {"code": CODE})
+    call(app, "verify", {"password": PASSWORD, "code": CODE})
     answer_code(app)
     cognito.get_user.return_value = user(on=True)
     call(app, "off", {"password": PASSWORD, "code": CODE})

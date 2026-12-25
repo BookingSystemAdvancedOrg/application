@@ -287,7 +287,9 @@ paths:
       summary: Turn two-step login on with a first code
       operationId: authTwoStepVerify
       description: |
-        Errors: `invalid code`, `code already used` (400; wait for the next code).
+        The password is asked for too, so nobody else can tie an account that is
+        left signed in to their own phone. Errors: `wrong password`, `invalid
+        code`, `code already used` (400; wait for the next code).
       security:
         - bearerAuth: []
       x-required-groups:
@@ -300,12 +302,16 @@ paths:
             schema:
               type: object
               required:
+                - password
                 - code
               properties:
+                password:
+                  type: string
+                  format: password
                 code:
                   type: string
                   description: The 6 digits from the authenticator app (spaces allowed).
-            example: {code: '123456'}
+            example: {password: 'Example123!', code: '123456'}
       responses:
         '200':
           description: Two-step login is on.

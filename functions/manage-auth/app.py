@@ -28,10 +28,12 @@ PURPOSE:
     Authorization header, which Cognito checks:
       POST /auth/mfa/status {}      -> {enabled}
       POST /auth/mfa/start {}       -> {secret, otpauthUri}; nothing is on yet
-      POST /auth/mfa/verify {code}  -> {enabled: true}
+      POST /auth/mfa/verify {password, code} -> {enabled: true}
       POST /auth/mfa/off {password, code} -> {enabled: false}
     At sign-in the code goes to /auth/challenge (SOFTWARE_TOKEN_MFA). Wrong
-    codes are limited per user (MFA_CODE_LIMIT) on all of them. A lost phone:
+    codes are limited per user (MFA_CODE_LIMIT) on all of them. On and off both
+    take the password: on a tablet left signed in, nobody else can tie the
+    account to their own phone and lock its owner out. A lost phone:
     Booqy Console resets it (Users tab).
 
     Cookie sessions (the admin app, served with the API under /api on the
@@ -808,6 +810,9 @@ def _totp_error(exc, counted):
         # Right, but every code works once: the next one comes within 30 seconds.
         return _auth_error_response(HTTPStatus.BAD_REQUEST.value, "code already used")
     request_guard.refund(counted)
+    if error_code == "UserLambdaValidationException":
+        # Tokens are made here, so the trigger's refusal comes here too.
+        return _cognito_error_response(exc)
     if error_code == "NotAuthorizedException":
         if _is_disabled(exc):
             return _auth_error_response(HTTPStatus.FORBIDDEN.value, "account_disabled")
@@ -881,10 +886,58 @@ def _mfa_start(token, user):
     })
 
 
+def _refused(exc):
+    return (isinstance(exc, ClientError) and _error_code(exc) == "NotAuthorizedException"
+            and not _is_disabled(exc))
+
+
+def _password_sign_in(user, password):
+    """Checks the typed password the way AWS documents it: a full sign-in.
+    The caller revokes the session it may give (_end_side_session)."""
+    email = _user_email(user)
+    return _get_cognito_client().initiate_auth(
+        AuthFlow="USER_PASSWORD_AUTH",
+        ClientId=COGNITO_CLIENT_ID,
+        AuthParameters={
+            "USERNAME": email,
+            "PASSWORD": password,
+            "SECRET_HASH": _secret_hash(email),
+        },
+    )
+
+
+def _password_error(exc, counted):
+    if _refused(exc):
+        # 400: the session is fine, only the typed password is wrong.
+        return _auth_error_response(HTTPStatus.BAD_REQUEST.value, "wrong password")
+    return _totp_error(exc, counted)
+
+
+def _end_side_session(response):
+    refresh_token = response["AuthenticationResult"].get("RefreshToken")
+    if refresh_token:
+        _revoke(refresh_token)
+
+
+def _unexpected_challenge(response):
+    logger.error(json.dumps({"twoStep": "unexpected_challenge",
+                             "challenge": response.get("ChallengeName")}))
+    return _auth_error_response(*_DEFAULT_COGNITO_ERROR)
+
+
 def _mfa_verify(token, user, body):
+    """The password, then the first code from the new key: only then is it on."""
+    password = _required_string(body, "password")
     code = _totp_code(body, "code")
     counted = _count_code(user["Username"])
     cognito = _get_cognito_client()
+    try:
+        signed_in = _password_sign_in(user, password)
+    except (ClientError, BotoCoreError) as exc:
+        return _password_error(exc, counted)
+    if "AuthenticationResult" not in signed_in:
+        return _unexpected_challenge(signed_in)
+    _end_side_session(signed_in)
     try:
         if cognito.verify_software_token(AccessToken=token, UserCode=code).get("Status") != "SUCCESS":
             return _auth_error_response(HTTPStatus.BAD_REQUEST.value, "invalid code")
@@ -900,44 +953,35 @@ def _mfa_verify(token, user, body):
 
 
 def _mfa_off(token, user, body):
-    """Password and a current code, checked the way AWS documents it: a full
-    sign-in, whose own session is revoked again."""
+    """Password and a current code, checked with a full sign-in whose own
+    session is revoked again."""
     password = _required_string(body, "password")
     code = _totp_code(body, "code")
     counted = _count_code(user["Username"])
-    cognito, email = _get_cognito_client(), _user_email(user)
     try:
-        response = cognito.initiate_auth(
-            AuthFlow="USER_PASSWORD_AUTH",
-            ClientId=COGNITO_CLIENT_ID,
-            AuthParameters={
-                "USERNAME": email,
-                "PASSWORD": password,
-                "SECRET_HASH": _secret_hash(email),
-            },
-        )
-    except ClientError as exc:
-        if _error_code(exc) == "NotAuthorizedException" and not _is_disabled(exc):
-            # 400: the session is fine, only the typed password is wrong.
-            return _auth_error_response(HTTPStatus.BAD_REQUEST.value, "wrong password")
-        return _totp_error(exc, counted)
-    except BotoCoreError as exc:
-        return _totp_error(exc, counted)
+        response = _password_sign_in(user, password)
+    except (ClientError, BotoCoreError) as exc:
+        return _password_error(exc, counted)
     try:
         if response.get("ChallengeName") == TOTP:
-            username = response.get("ChallengeParameters", {}).get("USER_ID_FOR_SRP") or email
-            response = _answer_totp(username, response["Session"], code)
+            username = response.get("ChallengeParameters", {}).get("USER_ID_FOR_SRP") or _user_email(user)
+            try:
+                response = _answer_totp(username, response["Session"], code)
+            except ClientError as exc:
+                if _refused(exc):
+                    # Cognito refused this check, not the caller's session:
+                    # a 401 would make the app renew it and send this again.
+                    return _auth_error_response(HTTPStatus.BAD_REQUEST.value, "invalid code")
+                raise
         if "AuthenticationResult" not in response:
-            logger.error(json.dumps({"twoStep": "unexpected_challenge",
-                                     "challenge": response.get("ChallengeName")}))
-            return _auth_error_response(*_DEFAULT_COGNITO_ERROR)
-        cognito.set_user_mfa_preference(
+            return _unexpected_challenge(response)
+        _end_side_session(response)
+        _get_cognito_client().set_user_mfa_preference(
             AccessToken=token,
             SoftwareTokenMfaSettings={"Enabled": False, "PreferredMfa": False},
         )
     except (ClientError, BotoCoreError) as exc:
         return _totp_error(exc, counted)
     request_guard.refund(counted)
-    _revoke(response["AuthenticationResult"].get("RefreshToken"))
     logger.info(json.dumps({"twoStep": "off"}))
     return _mfa_response({"enabled": False})

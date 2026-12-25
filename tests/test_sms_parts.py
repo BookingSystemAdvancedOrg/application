@@ -29,3 +29,23 @@ def test_emoji_and_non_gsm_scripts_are_ucs2_70_then_67():
 
 def test_swedish_letters_are_gsm():
     assert sms.is_gsm("Åäö ÄÖ é à ü ñ ¿ ¡ £ $")
+
+
+def test_to_gsm_replaces_only_what_gsm_lacks():
+    assert sms.to_gsm("Zoë") == "Zoe"
+    assert sms.to_gsm("Łukasz Dvořák, Đorđe, Şahin Çelik, Işık, François") == \
+        "Lukasz Dvorak, Dorde, Sahin Çelik, Isik, Francois"
+    assert sms.to_gsm("Joe\u2019s \u201cBar\u201d\u00a018\u201320\u2026") == "Joe's \"Bar\" 18-20..."
+    assert sms.to_gsm("Åsa Öberg, Café Ñandú {1} 5 €") == "Åsa Öberg, Café Ñandu {1} 5 €"
+    assert sms.to_gsm("A\u030asa") == "Åsa"                                # a decomposed ring is the same letter
+
+
+def test_to_gsm_keeps_the_whole_text_when_one_character_has_no_gsm_form():
+    for text in ("Hej محمد! Zoë\u2019s bord", "Zoë 🙂", "Привет Zoë"):
+        assert sms.to_gsm(text) == text
+
+
+def test_to_gsm_never_touches_a_link():
+    link = "https://roma.booqy.se/bokning/loc-1/abc?restaurang=roma&steg=avboka#aZ_09-xY"
+    assert sms.to_gsm(f"Zoë: Avboka: {link}") == f"Zoe: Avboka: {link}"
+    assert sms.to_gsm("") == ""

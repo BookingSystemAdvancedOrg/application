@@ -8,10 +8,12 @@ characters> (shared/short_link.py),
 stored with the booking and served by get-reservation's GET /k/{code}.
 The SMS names the restaurant as guests know it, never the company."""
 
+import json
 import re
 from datetime import timedelta
 
 import pytest
+from botocore.exceptions import ClientError
 
 from shared import manage_link, messages, short_link
 from tenant_support import TENANT_A, TENANT_TABLE
@@ -326,3 +328,14 @@ def test_without_short_links_the_own_domain_changes_nothing(gc, monkeypatch):
     monkeypatch.setattr(gc["m"]["create"].site, "base", lambda tenant_id, row: ("https://bistro.se", None))
     _, body = phone_book(gc)
     assert body["guaranteeLink"]["url"] == CHECKOUT_URL
+
+
+def test_a_refused_aws_call_is_a_503_page_and_one_log_line(sl, monkeypatch, caplog):
+    def refused(*_args):
+        raise ClientError({"Error": {"Code": "AccessDeniedException", "Message": "not authorized to perform: "
+                                     "dynamodb:GetItem"}}, "GetItem")
+    monkeypatch.setattr(short_link, "load", refused)
+    response = open_link(sl, "AbCdEfGh12")
+    assert response["statusCode"] == 503 and "Försök igen om en stund" in response["body"]
+    (line,) = [json.loads(m) for m in caplog.messages if "http_5xx" in m]
+    assert line["status"] == 503 and line["awsCode"] == "AccessDeniedException" and line["operation"] == "GetItem"

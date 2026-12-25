@@ -41,7 +41,9 @@ PURPOSE:
       booking by staff or the AI agent) is always texted, because that SMS
       told the guest the confirmation comes by SMS; the Nordic rule still
       applies. The same for a cancellation by the restaurant
-      (cancelled_by_restaurant), and in dev (ENVIRONMENT=dev) for every
+      (cancelled_by_restaurant), for a booking the phone assistant made without
+      an e-mail address (confirmed, changed, cancelled_by_guest;
+      reservations.always_texted), and in dev (ENVIRONMENT=dev) for every
       notice but the reminder. Restaurant emails go to the location's email
       unless tenant.notifications.staffEmails is false.
 
@@ -50,10 +52,22 @@ PURPOSE:
     older than 24 h (e.g. a replayed DLQ batch) are dropped, not sent late.
     With REQUEST_GUARD_TABLE_NAME set, a sent marker (sent#<sha256 of
     table, item key and notice id>, TTL 2 days) is claimed with a
-    conditional put before sending; a record whose marker exists already
-    went out (stream retry, dlq-replay of a whole failed range) and is
-    skipped. A record that raises gives its marker back. Table unset or
-    unreachable: sent without the check.
+    conditional put before sending: state "sending" with leaseUntil = when
+    this run must have ended, then state "sent" once the record is done. A
+    record whose marker says sent (or has no state: written before the
+    leases) already went out (stream retry, dlq-replay of a whole failed
+    range) and is skipped. One left on "sending" by a run that was killed is
+    sent again when its lease has expired; while the lease runs the record is
+    returned as failed, after waiting for the lease as long as this run can: the
+    stream gives up after 5 quick retries, which a lease of 28 s outlives. A record that raises gives its marker
+    back. Table unset or unreachable: sent without the check.
+    So nothing is lost, and the price is a rare duplicate: when SES or SNS
+    took the message but the answer never arrived (timeout), or the run was
+    killed between the send and "sent".
+
+    Every SES, SNS and S3 call ends within about 17 s (2 tries of 2 s connect
+    and 6 s read), and with less than 18 s left no further record is started:
+    it is returned as failed and the next run begins with it.
 
     A failing record ends the batch: Lambda redelivers from the first
     reported sequence number, so later records are left for that
@@ -61,7 +75,8 @@ PURPOSE:
 
     Delivery: the guest email is sent first; a retryable failure there
     fails just that record (batchItemFailures) so it is retried without
-    resending anything. After the guest email went out, SMS and restaurant
+    resending anything, and so does one in the restaurant email when nothing
+    went to the guest (fee_failed). After the guest email went out, SMS and restaurant
     email failures are logged, never retried - a guest never gets the same
     email twice because of a failing SMS.
 
@@ -74,7 +89,9 @@ PURPOSE:
     channel worked (no contact at all, or every owner step failed and the
     record is not retried); a missing SMS number alone is no alert.
 
-    The SMS carries one link, "Avboka" (the manage link with ?steg=avboka).
+    The SMS carries one link, "Avboka" (the manage link with ?steg=avboka),
+    as a short link (shared/short_link.py, purpose manage) so it fits one
+    part; the row could not be written: the long link.
     The manage link is rebuilt from the booking (shared/manage_link.py) on
     the tenant's site (shared/site.py): its own domain once attached, else
     its slug address (<slug>.booqy.se); in dev without either on
@@ -122,7 +139,9 @@ PURPOSE:
     catering e-mails; a feature notice may carry ``fallbackEmail``), otherwise
     it is dropped (a direct notice answers {"status": "dropped", "reason":
     "sms_limit"}; with the e-mail {"status": "sent", "via": "email"}). The
-    miss is recorded (fellBack on the month's row). Orders still text both
+    miss is recorded (fellBack on the month's row). The same happens when all
+    restaurants together would pass SMS_PLATFORM_PARTS_PER_MONTH (below AWS's
+    monthly SMS spend limit), logged as smsAllowance platform_limit. Orders still text both
     messages (started, ready) within the allowance.
 
     Order SMS don't depend on tenant.notifications.sms - telling the guest
@@ -138,7 +157,9 @@ ENV_VARS:
     SMS_ALLOWED_PREFIXES (optional, comma-separated, default the Nordic codes),
     MAIL_OUTBOX_BUCKET_NAME (dev only, optional - see "Dev mail outbox"),
     SES_CONFIGURATION_SET (optional, the transactional SES configuration set),
-    REQUEST_GUARD_TABLE_NAME (optional, sent markers; unset: no marker)
+    REQUEST_GUARD_TABLE_NAME (optional, sent markers; unset: no marker),
+    SHORT_LINK_BASE (optional, short links of restaurants without a live site of their own),
+    SMS_PLATFORM_PARTS_PER_MONTH (optional, SMS parts of all restaurants together; unset: no cap)
 
 DEV MAIL OUTBOX:
     When MAIL_OUTBOX_BUCKET_NAME is set (infrastructure var.mail_outbox,
@@ -164,14 +185,17 @@ AWS RESOURCE ACCESS:
     confirmation carries its .ics, same IAM action); sns:Publish (SMS,
     Resource "*" by AWS design); GetSecretValue on the link signing key;
     UpdateItem on the finance table (counters, and the SMSMONTH# allowance row); PutItem/DeleteItem on the
-    request-guard table (sent markers); dev only: s3:PutObject on the mail outbox's outbox/* prefix.
+    request-guard table (sent markers); PutItem on the reservation table's LINK#* rows
+    (short links); dev only: s3:PutObject on the mail outbox's outbox/* prefix.
 """
 
 import hashlib
 import json
 import logging
+import math
 import os
 import re
+import time
 import uuid
 from datetime import datetime, timedelta, timezone
 from email import policy
@@ -180,11 +204,12 @@ from email.utils import formataddr, parseaddr
 
 import boto3
 from boto3.dynamodb.types import TypeDeserializer
+from botocore.config import Config
 from botocore.exceptions import BotoCoreError, ClientError
 
 from shared import catering, catering_messages, finance, manage_link, messages
 from shared import contracts, marketing, order_messages, orders, site, sms, sms_quota, tenant
-from shared import calendar_invite, dev_mail, dynamo
+from shared import calendar_invite, dev_mail, dynamo, reservations, short_link
 
 logger = logging.getLogger()
 logger.setLevel(logging.INFO)
@@ -192,6 +217,11 @@ logger.setLevel(logging.INFO)
 _deserializer = TypeDeserializer()
 _STALE_AFTER = timedelta(hours=24)
 _SENT_MARKER_TTL = timedelta(days=2)  # sent markers in the guard table
+_SENDING, _SENT = "sending", "sent"
+_CLIENT_CONFIG = Config(connect_timeout=2, read_timeout=6, retries={"mode": "standard", "total_max_attempts": 2})
+_START_SECONDS = 18  # with less time left, a record waits for the next run
+_END_SECONDS = 3  # kept free for the answer when waiting for another run's lease
+_FULL_RUN_SECONDS = 28  # the Lambda timeout, when there is no context to ask
 _SENDER_ID = re.compile(r"[A-Za-z0-9 ]{1,11}")
 _RETRYABLE = {
     "Throttling", "ThrottlingException", "TooManyRequestsException", "ServiceUnavailable",
@@ -200,11 +230,12 @@ _RETRYABLE = {
 }
 _STAFF_NOTICES = {"confirmed", "cancelled_by_guest"}
 _clients = {}
+_run = {"leaseUntil": 0}  # when this run has surely ended (epoch seconds), set by handler()
 
 
 def _client(name):
     if name not in _clients:
-        _clients[name] = boto3.client(name)
+        _clients[name] = boto3.client(name, config=_CLIENT_CONFIG)
     return _clients[name]
 
 
@@ -213,7 +244,12 @@ def _now():
 
 
 class Retry(Exception):
-    """A transient failure before anything was sent - retry the record."""
+    """A transient failure before anything was sent - retry the record.
+    ``lease_until`` (epoch seconds) when another run holds it."""
+
+    def __init__(self, *args, lease_until=0):
+        super().__init__(*args)
+        self.lease_until = lease_until
 
 
 def _image(raw):
@@ -383,7 +419,10 @@ def _send_sms(phone, text, tenant_row, location_id=None, kind="booking", fallbac
     caller's way to give the guest the same message by e-mail, returning True
     when the guest has it) is tried, and the miss is recorded
     (shared/sms_quota.py). Without a fallback, or when it returns False, the
-    message is dropped (logged without contents)."""
+    message is dropped (logged without contents). The SMS is written in the GSM
+    alphabet when it can be (sms.to_gsm); e-mails keep the exact spelling."""
+    text = sms.to_gsm(text)
+    parts = sms.parts(text)
     attributes = {"AWS.SNS.SMS.SMSType": {"DataType": "String", "StringValue": "Transactional"}}
     sender = (tenant_row.get("senderName") or "").strip()
     # Alphanumeric sender id: 1-11 letters/digits, at least one letter.
@@ -397,15 +436,20 @@ def _send_sms(phone, text, tenant_row, location_id=None, kind="booking", fallbac
         allowed, month = sms_quota.claim(tenant_id, sms_quota.limit_of(tenant_row))
         if not allowed:
             return _over_allowance(tenant_id, kind, month, fallback)
+        allowed, platform_month = sms_quota.claim_platform(parts)
+        if not allowed:
+            sms_quota.release(tenant_id, month)
+            return _over_allowance(tenant_id, kind, month, fallback, reason="platform_limit")
         try:
             _client("sns").publish(PhoneNumber=phone, Message=text, MessageAttributes=attributes)
         except Exception:
             sms_quota.release(tenant_id, month)  # a retried record must not use the slot twice
+            sms_quota.release_platform(parts, platform_month)
             raise
     # Counted in parts (what the restaurant is invoiced for) and by type, on
     # the Swedish day: the invoice's period runs from the 25th to the 24th.
     finance.count(tenant_id, location_id=location_id, day=finance.billing_day(),
-                  **finance.sms_counters(sms.parts(text), kind))
+                  **finance.sms_counters(parts, kind))
     if bucket:
         entry = {"channel": "sms", "to": phone, "from": sender or None, "text": text}
         if held:
@@ -421,14 +465,15 @@ def _send_sms(phone, text, tenant_row, location_id=None, kind="booking", fallbac
     return "sms"
 
 
-def _over_allowance(tenant_id, kind, month, fallback):
-    """The month's SMS allowance is used up: the guest gets the message by
+def _over_allowance(tenant_id, kind, month, fallback, reason="used_up"):
+    """The month's SMS allowance is used up (or Booqy's own at AWS, reason
+    platform_limit, which an alarm looks for in the log): the guest gets the message by
     e-mail when the caller can (fallback() is True), else it is dropped.
     A failing fallback raises like any send, so the record is retried."""
     by_email = bool(fallback()) if fallback else False
     sms_quota.record_fallback(tenant_id, month)
     outcome = "email" if by_email else "dropped"
-    logger.info(json.dumps({"smsAllowance": "used_up", "outcome": outcome, "kind": kind, "tenantId": tenant_id,
+    logger.info(json.dumps({"smsAllowance": reason, "outcome": outcome, "kind": kind, "tenantId": tenant_id,
                             "month": month}))
     return outcome
 
@@ -464,6 +509,27 @@ def _tenant_context(new, kind, optional_location=False):
 
 # --- one reservation record -----------------------------------------------------------------
 
+def _sms_links(item, base, slug):
+    """The addresses of the SMS's one link, "Avboka" (the manage page opened on
+    its cancel step), best first: a short link on the restaurant's own site when
+    it is live, then on SHORT_LINK_BASE. The long link when there is no short one."""
+    long_url = manage_link.url(base, item, slug=slug, cancel=True)
+    own = f"{base}/api/k" if base and not slug else ""
+    bases = [b for b in (own if short_link.PLAIN_URL.fullmatch(own) else None, short_link.base()) if b]
+    if not long_url or not bases or not item.get("endsAt"):
+        return [long_url]
+    try:
+        code = manage_link.short_code(item)
+        short_link.put_manage(code, table=reservations.reservation_table(),
+                              target=manage_link.page(base, item, slug=slug, cancel=True), item=item,
+                              link_version=manage_link.version(item), ends_at=reservations.parse_iso(item["endsAt"]))
+    except (BotoCoreError, ClientError, ValueError) as exc:
+        logger.warning(json.dumps({"shortLink": "not_written", "reservationId": item.get("reservationId"),
+                                   "code": _error_code(exc)}))
+        return [long_url]
+    return [short_link.url(code, b) for b in bases]
+
+
 def _reservation(record):
     new = _image(record["dynamodb"].get("NewImage"))
     old = _image(record["dynamodb"].get("OldImage"))
@@ -480,8 +546,6 @@ def _reservation(record):
     settings = _settings(tenant_row)
     base, slug = _site(tenant_id, tenant_row)
     link = manage_link.url(base, new, slug=slug)
-    # The SMS carries only the cancel link: the same page, opened on its cancel step.
-    sms_link = manage_link.url(base, new, slug=slug, cancel=True)
     source = _from_address(tenant_row, location)
     reply_to = _reply_to(tenant_row, location)
     sent = []
@@ -519,6 +583,7 @@ def _reservation(record):
     dev_test = os.environ.get("ENVIRONMENT") == "dev" and kind != "reminder"
     # The card of a link Booqy texted (cardLink): the guest hears it the same way.
     sms_on = (settings["sms"] or kind == "cancelled_by_restaurant" or dev_test
+              or reservations.always_texted(new, kind)
               or (kind == "confirmed" and isinstance(new.get("guaranteeLink"), dict))
               or (kind == "card_added" and isinstance(new.get("cardLink"), dict)))
     if phone and new["notice"].get("smsBy") == "card_link":
@@ -536,10 +601,13 @@ def _reservation(record):
                                 "reservationId": new.get("reservationId")}))
     if phone and sms_on:
         try:
+            links = _sms_links(new, base, slug) if kind in messages.WITH_LINK else [None]
+            # The restaurant's own address, unless Booqy's shorter one saves a (paid) part.
+            text = min((messages.guest_sms(kind, new, tenant_row, location, sms_link) for sms_link in links),
+                       key=lambda t: sms.parts(sms.to_gsm(t)))
             # Over the month's allowance the guest has the same message by e-mail: the guest e-mail
             # above (when there is an address) is that message.
-            if _send_sms(phone, messages.guest_sms(kind, new, tenant_row, location, sms_link), tenant_row,
-                         location_id, kind="reminder" if kind == "reminder" else "booking",
+            if _send_sms(phone, text, tenant_row, location_id, kind="reminder" if kind == "reminder" else "booking",
                          fallback=lambda: "guest_email" in sent) == "sms":
                 sent.append("guest_sms")
         except (BotoCoreError, ClientError) as exc:
@@ -564,7 +632,9 @@ def _reservation(record):
             _send_email(staff_to, subject, text, None, source=source,
                         reply_to=[], tenant_id=tenant_id, location_id=location_id)
             sent.append("staff_email")
-        except Exception as exc:  # noqa: BLE001 - the guest part is done; log, don't retry
+        except Exception as exc:  # noqa: BLE001 - when the guest part is done: log, don't retry
+            if not sent and _retryable(exc):
+                raise Retry from exc
             logger.error(json.dumps({"failed": "staff_email", "reservationId": new.get("reservationId"),
                                      "code": _error_code(exc)}))
 
@@ -718,19 +788,42 @@ def _owner_not_notified(kind, new, tenant_id, reason):
                              "requestId": new.get("requestId"), "tenantId": tenant_id, "reason": reason}))
 
 
+def _marker(key, state):
+    return {"PK": key, "state": state, "ttl": int((_now() + _SENT_MARKER_TTL).timestamp())}
+
+
 def _put_marker(table_name, key):
-    """True when the sent marker was written (first claim), False when it
-    exists already. Any other AWS error propagates."""
+    """True when the marker was claimed (new, or left behind by a run that was
+    killed), False when the message already went out. Raises Retry while
+    another run holds it. Any other AWS error propagates."""
     try:
         dynamo.table(table_name).put_item(
-            Item={"PK": key, "ttl": int((_now() + _SENT_MARKER_TTL).timestamp())},
-            ConditionExpression="attribute_not_exists(PK)",
+            Item={**_marker(key, _SENDING), "leaseUntil": _run["leaseUntil"]},
+            ConditionExpression="attribute_not_exists(PK) OR (#state = :sending AND leaseUntil < :now)",
+            ExpressionAttributeNames={"#state": "state"},
+            ExpressionAttributeValues={":sending": _SENDING, ":now": int(_now().timestamp())},
+            ReturnValuesOnConditionCheckFailure="ALL_OLD",
         )
     except ClientError as exc:
-        if dynamo.conditional_failed(exc):
-            return False
-        raise
+        if not dynamo.conditional_failed(exc):
+            raise
+        # The row in an error is not deserialized: {"state": {"S": "sending"}}.
+        row = _image(exc.response.get("Item"))
+        if row.get("state") == _SENDING:
+            raise Retry(lease_until=int(row.get("leaseUntil") or 0)) from exc
+        return False
     return True
+
+
+def _mark_sent(key):
+    """The claimed message went out. Best effort: a marker left on "sending" can
+    at worst give a duplicate when the record is replayed."""
+    if not key:
+        return
+    try:
+        dynamo.table(os.environ["REQUEST_GUARD_TABLE_NAME"]).put_item(Item=_marker(key, _SENT))
+    except (BotoCoreError, ClientError) as exc:
+        logger.warning(json.dumps({"sentMarker": "sent_not_written", "code": _error_code(exc)}))
 
 
 def _claim_step(record_marker, name):
@@ -819,6 +912,7 @@ def _catering(record):
             # so the owner alert below still fires.
             if send() != "dropped":
                 sent.append(name)
+            _mark_sent(step)
             unguarded = unguarded or step is None
         except (BotoCoreError, ClientError) as exc:
             _release(step)
@@ -858,7 +952,7 @@ def _marker_key(table_name, record):
 def _claim(table_name, record):
     """Claims the record's notice before anything is sent: the key when
     claimed, False when it was already sent (a stream retry or a DLQ replay
-    of a range that partly went out), None when there is nothing to guard
+    of a range that partly went out), Retry while another run is sending it, None when there is nothing to guard
     with (no REQUEST_GUARD_TABLE_NAME, no notice id, or the table can't be
     reached: then it is sent, as before the markers)."""
     name = os.environ.get("REQUEST_GUARD_TABLE_NAME")
@@ -963,12 +1057,31 @@ def _direct_notice(notice):
     return {"status": "sent"}
 
 
+def _seconds_left(context):
+    remaining = getattr(context, "get_remaining_time_in_millis", None)
+    return remaining() / 1000 if callable(remaining) else _FULL_RUN_SECONDS
+
+
+def _wait_for_lease(lease_until, context):
+    """Returning at once would use up the stream's retries while the lease of a
+    killed run still runs, and the message would end in the DLQ."""
+    left = min(lease_until + 1 - _now().timestamp(), _seconds_left(context) - _END_SECONDS)
+    if left > 0:
+        time.sleep(left)
+
+
+def _redeliver_from(sequence):
+    return {"batchItemFailures": [{"itemIdentifier": sequence}] if sequence else []}
+
+
 def handler(event, context):
     if isinstance(event, dict) and "notice" in event:
         return _direct_notice(event["notice"])
     reservation_table = os.environ.get("RESERVATION_TABLE_NAME")
     catering_table = os.environ.get("CATERING_REQUESTS_TABLE_NAME")
     order_table = os.environ.get("ORDER_TABLE_NAME")
+    _run["leaseUntil"] = math.ceil(_now().timestamp() + _seconds_left(context)) + 1
+    started = False
     for record in event.get("Records") or []:
         sequence = (record.get("dynamodb") or {}).get("SequenceNumber")
         table_name = _table_name_of(record.get("eventSourceARN"))
@@ -982,7 +1095,17 @@ def handler(event, context):
             send = _catering
         else:
             continue
-        marker = _claim(table_name, record)
+        # The first record always starts, whatever the Lambda timeout is set to.
+        if started and _seconds_left(context) < _START_SECONDS:
+            logger.info(json.dumps({"retry": sequence, "reason": "time"}))
+            return _redeliver_from(sequence)
+        started = True
+        try:
+            marker = _claim(table_name, record)
+        except Retry as exc:
+            logger.warning(json.dumps({"retry": sequence, "reason": "in_progress"}))
+            _wait_for_lease(exc.lease_until, context)
+            return _redeliver_from(sequence)
         if marker is False:
             logger.info(json.dumps({"skip": "already_sent", "sequence": sequence}))
             continue
@@ -1005,5 +1128,6 @@ def handler(event, context):
             # Stop here: Lambda redelivers the batch from the first reported
             # sequence number, so every later record comes again. Sending them
             # now would send them twice.
-            return {"batchItemFailures": [{"itemIdentifier": sequence}] if sequence else []}
+            return _redeliver_from(sequence)
+        _mark_sent(marker)
     return {"batchItemFailures": []}

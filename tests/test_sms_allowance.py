@@ -123,3 +123,45 @@ def test_a_limit_of_zero_sends_no_sms_at_all(env, fin):
     shared_tenant.reset_caches()
     assert module.handler({"notice": SMS}, None) == {"status": "dropped", "reason": "sms_limit"}
     assert sns.calls == []
+
+
+# --- the platform cap (SMS_PLATFORM_PARTS_PER_MONTH) ---
+
+def _platform(fin):
+    from datetime import datetime, timezone
+    key = {"PK": "PLATFORM", "SK": f"SMSMONTH#{datetime.now(timezone.utc):%Y-%m}"}
+    return (fin.get_item(Key=key).get("Item") or {}).get("used", 0)
+
+
+def test_a_refused_platform_claim_sends_the_email_and_frees_the_slot(env, fin, monkeypatch, caplog):
+    module, ses, sns = env
+    caplog.set_level("INFO")
+    monkeypatch.setenv("SMS_PLATFORM_PARTS_PER_MONTH", "0")
+    out = module.handler({"notice": {**SMS, "fallbackEmail": "anna@gmail.com"}}, None)
+    assert out == {"status": "sent", "via": "email"}
+    assert sns.calls == [] and [c["Destination"]["ToAddresses"] for c in ses.calls] == [["anna@gmail.com"]]
+    assert _row(fin)["used"] == 0 and _row(fin)["fellBack"] == 1 and _platform(fin) == 0
+    assert '"smsAllowance": "platform_limit"' in caplog.text
+
+
+def test_a_sent_sms_counts_its_parts_on_the_platform(env, fin, monkeypatch):
+    module, _, sns = env
+    monkeypatch.setenv("SMS_PLATFORM_PARTS_PER_MONTH", "10")
+    module.handler({"notice": {**SMS, "text": "a" * 200}}, None)
+    assert len(sns.calls) == 1 and _platform(fin) == 2 and _row(fin)["used"] == 1
+
+
+def test_a_failed_publish_gives_back_the_slot_and_the_platform_parts(env, fin, monkeypatch):
+    module, _, sns = env
+    monkeypatch.setenv("SMS_PLATFORM_PARTS_PER_MONTH", "10")
+    sns.fail = ["ThrottlingException"]
+    assert run(module, record(booking(customerEmail=None)))["batchItemFailures"]
+    assert _row(fin)["used"] == 0 and _platform(fin) == 0
+
+
+def test_an_unreachable_finance_table_still_sends_with_a_platform_cap(env, monkeypatch):
+    module, _, sns = env
+    monkeypatch.setenv("SMS_PLATFORM_PARTS_PER_MONTH", "10")
+    monkeypatch.setenv("FINANCE_TABLE_NAME", "no-such-table")
+    assert module.handler({"notice": SMS}, None) == {"status": "sent"}
+    assert len(sns.calls) == 1

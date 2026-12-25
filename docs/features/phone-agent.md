@@ -126,7 +126,8 @@ location and forwards the restaurant's number.
   (`{option, tables, seats, kind}`, "Table 3"), never ids; `hold_table` takes the `option` key back and the
   server maps it to the tables (`state.nearbyRefs`).
 - **No phone numbers, names or transcript text in events or logs.** Callers are found for privacy hooks by
-  `fromHash = sha256(tenant|phone)`.
+  `fromHash = sha256(tenant|phone)`, a callback's `phoneHash`, and `reservationIds` (the guest's bookings,
+  sent by guest-privacy); a callback and its call are followed both ways through `callId`.
 
 - **Prompt caching (Bedrock, `agent_model_real`).** Three `cachePoint`s: after the tool specs, after the
   static system prompt (the per-turn notes follow `copy.TURN_SECTION`) and after the last message.

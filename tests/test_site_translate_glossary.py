@@ -227,6 +227,11 @@ def test_pers_abbreviation(lang, word):
     ("ANAR är stängt just nu. Öppnar 10:10. Ställ dig i kö redan nu så sms:ar vi när ett bord blir ledigt i dag.",
      "ANAR is closed right now. Opens at 10:10. Join the queue now and we text you when a table is free today."),
     ("ANAR är stängt just nu. Öppnar i morgon 10:10.", "ANAR is closed right now. Opens tomorrow at 10:10."),
+    ("Bord 1 + 2 + 3 + 4 hålls åt dig:", "Tables 1 + 2 + 3 + 4 are held for you:"),
+    ("Fullbokat 10:10-11:11, 12:12-13:13 den dagen.", "Fully booked 10:10-11:11 and 12:12-13:13 that day."),
+    ("Bordet bokas bara via telefon - ring 08-123 45 67.", "The table can only be booked by phone - call 08-123 45 67."),
+    ("För litet bord för 6. Bord 3 tar 1 person - ni är 6 personer. Välj ett större bord.",
+     "Table too small for 6. Table 3 seats 1 person - you are 6 people. Choose a larger table."),
     ("Innehåller: Gluten", "Contains: Gluten"),
     ("40 gäster · ca 7 960 kr", "40 guests · about 7 960 kr"),
     ("Faktura, betalas 30 dagar efter att den skickats", "Invoice, due 30 days after it is sent"),
@@ -250,3 +255,9 @@ def test_gift_card_digits_in_rtl_have_no_asterisks():
     for sv, values in st.GLOSSARY.items():
         if "****{" in sv:
             assert "*" not in values["ar"] and "*" not in values["fa"], sv
+
+
+def test_ready_label_fits_both_a_time_and_minutes():
+    # The kit puts "18:10" or "20 min efter betalning" after the same label.
+    assert gloss("en", "Klar ca") == "Ready approx."
+    assert gloss("es", "Klar ca") == "Listo aprox."

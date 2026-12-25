@@ -142,7 +142,7 @@ def test_live_answer_carries_the_metric_not_a_number(app):
     code, body = ask(app, "Hur många gäster har vi haft idag?", role="staff_user")
     assert code == 200 and body["answer"]["live"]["metric"] == "guestsToday"
     assert "{value}" in body["answer"]["live"]["text"]
-    assert body["answer"]["actions"][0]["highlight"] == ["help:kpi:gaster-idag"]
+    assert body["answer"]["actions"][0]["highlight"] == ["help:kpi:gaster"]
 
 
 def test_live_answer_for_another_day_carries_the_range(app, monkeypatch):
@@ -368,7 +368,7 @@ def test_model_keeps_the_highlight_and_live_metric(app, monkeypatch):
     code, body = ask(app, "Hur många gäster har vi haft idag?")
     assert code == 200 and body["mode"] == "ai"
     assert body["answer"]["live"]["metric"] == "guestsToday"
-    assert "help:kpi:gaster-idag" in body["answer"]["actions"][0]["highlight"]
+    assert "help:kpi:gaster" in body["answer"]["actions"][0]["highlight"]
 
 
 def test_prompt_keeps_user_text_as_data():

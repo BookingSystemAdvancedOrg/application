@@ -131,7 +131,7 @@
   "expect": {
    "source": "bestallning-pausa",
    "highlight": [
-    "text:Pausa beställningar"
+    "help:bestallningar:pausa"
    ]
   }
  },
@@ -302,7 +302,7 @@
   "expect": {
    "route": "/statistik",
    "highlight": [
-    "help:kpi:gaster-idag"
+    "help:kpi:gaster"
    ],
    "live": null
   }
@@ -316,7 +316,7 @@
   "expect": {
    "route": "/statistik",
    "highlight": [
-    "help:kpi:belaggning-idag"
+    "help:kpi:belaggning"
    ],
    "live": null
   }
@@ -333,6 +333,18 @@
    "highlight": [
     "help:settings:bord:BookingTimeCard"
    ]
+  }
+ },
+ {
+  "question": "Hur lägger jag Booqy på hemskärmen på min iPhone?",
+  "role": "staff_user",
+  "features": [
+   "reservations"
+  ],
+  "expect": {
+   "source": "app-pa-telefonen",
+   "route": "/installningar",
+   "hash": "skrivbordsappen"
   }
  },
  {
@@ -389,7 +401,7 @@
    "live": "guestsToday",
    "route": "/statistik",
    "highlight": [
-    "help:kpi:gaster-idag"
+    "help:kpi:gaster"
    ]
   }
  },
@@ -402,7 +414,7 @@
   "expect": {
    "live": "bookingsToday",
    "highlight": [
-    "help:kpi:bokningar-idag"
+    "help:kpi:bokningar"
    ]
   }
  },

@@ -304,6 +304,7 @@
  {"method": "POST", "path": "/platform/tenants/{tenantId}/users/{userId}/disable", "auth": "JWT (operator)"},
  {"method": "POST", "path": "/platform/tenants/{tenantId}/users/{userId}/enable", "auth": "JWT (operator)"},
  {"method": "POST", "path": "/platform/tenants/{tenantId}/users/{userId}/resend-invite", "auth": "JWT (operator)"},
+ {"method": "POST", "path": "/platform/tenants/{tenantId}/users/{userId}/reset-two-step", "auth": "JWT (operator)"},
  {"method": "DELETE", "path": "/platform/tenants/{tenantId}/zones/{domain}", "auth": "JWT (operator)"},
  {"method": "POST", "path": "/platform/tenants/{tenantId}/zones/{domain}/auth-code", "auth": "JWT (operator)"},
  {"method": "POST", "path": "/platform/tenants/{tenantId}/zones/{domain}/check", "auth": "JWT (operator)"},

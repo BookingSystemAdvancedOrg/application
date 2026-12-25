@@ -1377,3 +1377,23 @@ def test_two_posts_at_once_make_one_request(env):
 @pytest.mark.parametrize("bad", ["", "A1" * 16, "a1", 7])
 def test_request_id_must_be_32_hex(env, bad):
     assert create(env, requestId=bad)["statusCode"] == 400
+
+
+# --- the alert poll reads at half the price ----------------------------------------------------------
+
+@pytest.mark.parametrize("query, consistent", [({"status": "requested,change_requested"}, False), ({}, True)])
+def test_only_the_filtered_poll_may_read_a_moment_old(env, query, consistent):
+    rid = body_of(create(env))["requestId"]
+    table, reads = c.dynamo.table(c.requests_table()), []
+
+    class Recording:
+        def query(self, **kwargs):
+            reads.append(kwargs["ConsistentRead"])
+            return table.query(**kwargs)
+    env.monkeypatch.setattr(c.dynamo, "table", lambda name: Recording() if name == c.requests_table() else None)
+    env.monkeypatch.setattr(env.m["requests"].tenant, "for_jwt", lambda *a, **k: None)
+    event = {"routeKey": "GET /locations/{locationId}/catering/requests", "pathParameters": {"locationId": LOC_A},
+             "queryStringParameters": query}
+    response = env.m["requests"].handler(with_tenant_claims(event, TENANT_A, "owner_user"), None)
+    assert [x["requestId"] for x in body_of(response)["requests"]] == [rid]
+    assert reads == [consistent]

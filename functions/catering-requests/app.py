@@ -48,7 +48,8 @@ PURPOSE:
     is the guest projection.
 
     GET: the location's requests, newest first (?status= filters, e.g.
-    requested,change_requested,customer_signed).
+    requested,change_requested,customer_signed; the alert poll, read
+    eventually consistent).
 
 ENV_VARS:
     ENVIRONMENT, TENANT_TABLE_NAME, LOCATION_TABLE_NAME, LOCATION_ID_INDEX_NAME,
@@ -333,7 +334,7 @@ def _list(event):
     tenant.for_jwt(event, location_id=location_id, feature="catering", area="catering")
     params = http.query(event)
     status = params.get("status")
-    items = c.list_requests(location_id)
+    items = c.list_requests(location_id, consistent=not status)  # ?status= is the admin's alert poll
     if status:
         items = [i for i in items if i.get("status") in status.split(",")]
     items.sort(key=lambda i: i.get("createdAt") or "", reverse=True)

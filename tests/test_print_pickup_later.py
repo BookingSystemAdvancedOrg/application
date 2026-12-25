@@ -104,6 +104,12 @@ def test_an_order_made_early_never_prints(env, status):
     assert job_ready(env, device_id, secret) is False
 
 
+def test_an_order_for_later_handed_over_early_has_no_open_ticket(env):
+    pay(env)
+    move(env, "completed")
+    assert [x["status"] for x in tickets(env)] == ["ready"]
+
+
 def test_an_order_made_early_never_prints_even_if_the_stream_missed_it(env):
     device_id, secret = add_printer(env, autoPrint=True)
     pay(env)

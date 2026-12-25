@@ -414,6 +414,30 @@ def cancel(location_id, source_id, now):
                                  ExpressionAttributeValues={":c": CANCELLED, ":now": printing.iso(now)})
 
 
+def complete(location_id, order_id, now):
+    """The order is handed over: the tickets the kitchen never marked are
+    ready. Ready and cancelled ones keep their state, so a redelivered record
+    changes nothing. Returns how many were closed."""
+    from shared import printing
+    closed = 0
+    for item in source_tickets(location_id, order_id):
+        if item.get("status") not in (SENT, PREPARING):
+            continue
+        try:
+            _table().update_item(
+                Key={"PK": item["PK"], "SK": item["SK"]},
+                UpdateExpression="SET #s = :ready, updatedAt = :now, readyAt = if_not_exists(readyAt, :now)",
+                ConditionExpression="#s IN (:sent, :preparing)",
+                ExpressionAttributeNames={"#s": "status"},
+                ExpressionAttributeValues={":ready": READY, ":sent": SENT, ":preparing": PREPARING,
+                                           ":now": printing.iso(now)})
+            closed += 1
+        except ClientError as exc:
+            if not dynamo.conditional_failed(exc):  # the kitchen or a cancellation was first
+                raise
+    return closed
+
+
 def station_name(ticket):
     """The station's name on a ticket. A ticket stored before the drinks
     station was called Dryck says "Bar"; it is shown and reprinted as Dryck,

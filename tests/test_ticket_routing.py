@@ -5,7 +5,10 @@ Epson (Server Direct Print) printer. DynamoDB is moto (test_printing's env)."""
 
 import base64
 import json
+from datetime import timedelta
 from urllib.parse import urlencode
+
+import pytest
 
 from shared import print_ticket as t
 from shared import printing as p
@@ -257,6 +260,38 @@ def test_kitchen_display_status_reprint_and_cancel(env):
     assert statuses == {"cancelled"}
     slips = drain(star_print, env, k1, k1s)
     assert len(slips) == 1 and "MAKULERAD #12" in slips[0]
+
+
+@pytest.mark.parametrize("before", ["confirmed", "preparing", "ready"])
+def test_a_completed_order_closes_the_tickets_the_kitchen_left_open(env, before):
+    stream(env, demo_order(status="pending_payment"), demo_order())
+    api(env, "PUT", f"tickets/{ORDER_ID}/kok", {"status": "ready"})
+    kitchen_ready = env["clock"]["now"]
+    env["clock"]["now"] = done = kitchen_ready + timedelta(minutes=20)
+    record = demo_order(status=before), demo_order(status="completed")
+    assert stream(env, *record) == {"batchItemFailures": []}
+    env["clock"]["now"] = done + timedelta(minutes=5)
+    stream(env, *record)  # redelivered: nothing moves
+    got = {x["stationId"]: x for x in api(env, "GET", "tickets")[1]["tickets"]}
+    assert {k: v["status"] for k, v in got.items()} == {"kok": "ready", "bar": "ready"}
+    assert got["kok"]["readyAt"] == p.iso(kitchen_ready)  # the kitchen's own time stays
+    assert got["bar"]["readyAt"] == got["bar"]["updatedAt"] == p.iso(done)
+
+
+def test_completing_never_opens_a_cancelled_ticket(env):
+    stream(env, demo_order(status="pending_payment"), demo_order())
+    r.cancel(LOC_A, ORDER_ID, env["clock"]["now"])
+    assert r.complete(LOC_A, ORDER_ID, env["clock"]["now"]) == 0
+    assert {x["status"] for x in r.source_tickets(LOC_A, ORDER_ID)} == {"cancelled"}
+
+
+def test_a_ticket_cancelled_meanwhile_stays_cancelled(env, monkeypatch):
+    stream(env, demo_order(status="pending_payment"), demo_order())
+    seen = r.source_tickets(LOC_A, ORDER_ID)
+    r.cancel(LOC_A, ORDER_ID, env["clock"]["now"])
+    monkeypatch.setattr(r, "source_tickets", lambda *a: seen)
+    assert r.complete(LOC_A, ORDER_ID, env["clock"]["now"]) == 0
+    monkeypatch.undo()
 
 
 def test_removed_printer_leaves_its_station(env):

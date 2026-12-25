@@ -9946,8 +9946,11 @@ components:
         sourceId: {type: string, description: "orderId of the order (online pickup, or a past QR table order)"}
         stationId: {type: string}
         stationName: {type: string}
-        status: {type: string, enum: [sent, preparing, ready, cancelled]}
-        readyAt: {type: string, format: date-time, description: When it was first marked ready.}
+        status:
+          type: string
+          enum: [sent, preparing, ready, cancelled]
+          description: A ticket still open when its order is completed turns ready, one of a cancelled order cancelled.
+        readyAt: {type: string, format: date-time, description: When it was first ready.}
         servedAt: {type: string, format: date-time, description: When a waiter marked a table order ticket served.}
         allergy: {type: boolean}
         notes: {type: string}

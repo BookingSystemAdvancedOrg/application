@@ -7,6 +7,7 @@ TRIGGER:
         MODIFY confirmed -> preparing | ready | completed, with pickupAt
                                                an order for later started early:
                                                its waiting ticket goes now
+        MODIFY * -> completed                  tickets the kitchen left open turn ready
         MODIFY * -> cancelled                  open jobs cancelled; "MAKULERAD"
                                                slip if a ticket may be printed
     * EventBridge Scheduler every 5 minutes, {"source": "sweep"}: jobs out of
@@ -101,6 +102,9 @@ def _record(record, now):
     elif new.get("status") == o.CANCELLED and old.get("status") != o.CANCELLED:
         slip = p.on_order_cancelled(new, now)
         logger.info(json.dumps({"print": "order_cancelled", "orderId": new["orderId"], "slip": slip}))
+    if new.get("status") == o.COMPLETED and old.get("status") != o.COMPLETED:
+        closed = routing.complete(new["locationId"], new["orderId"], now)
+        logger.info(json.dumps({"print": "order_completed", "orderId": new["orderId"], "ticketsClosed": closed}))
 
 
 def _stream(event):

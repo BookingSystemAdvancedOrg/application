@@ -177,8 +177,8 @@ only), `functions/guest-privacy`:
     counts them. A version S3 has locked stays until its lock ends
     (`documentsLocked`). Any other S3 refusal fails the erasure, which can
     be repeated. guest-privacy has `CATERING_DOCUMENTS_BUCKET_NAME`,
-    `s3:ListBucketVersions` for `*/offers/*` and `s3:DeleteObjectVersion`
-    on `*/offers/*` (infrastructure `security/iam/guest-privacy`). Files of
+    `s3:ListBucketVersions` for `*/offers/*`, `s3:DeleteObjectVersion` and
+    `s3:GetObjectRetention` on `*/offers/*` (infrastructure `security/iam/guest-privacy`). Files of
     requests erased before that go with the 13-month lifecycle rule.
   - the catering history's offer documents (`OFFER#vNNNN`) lose the
     guest's name, e-mail and a private guest's delivery address

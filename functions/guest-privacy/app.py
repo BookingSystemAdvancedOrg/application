@@ -87,8 +87,8 @@ AWS RESOURCE ACCESS:
     the reservation, order and catering-requests tables; Query on the
     catering-request-history table (export; erasure also UpdateItem on its
     OFFER# rows, see above); with the documents bucket:
-    s3:ListBucketVersions (prefix */offers/*) and s3:DeleteObjectVersion on
-    */offers/* (never signed/, which is locked).
+    s3:ListBucketVersions (prefix */offers/*), s3:DeleteObjectVersion and
+    s3:GetObjectRetention on */offers/* (never signed/, which is locked).
 """
 
 import json
@@ -336,9 +336,26 @@ def _erasure_note(evidence, now):
 
 def _offer_files_bucket():
     """The documents bucket, when this function may erase unlocked offer
-    files there (CATERING_DOCUMENTS_BUCKET_NAME with ListBucketVersions and
-    DeleteObjectVersion on */offers/*); else None and S3 is left alone."""
+    files there (CATERING_DOCUMENTS_BUCKET_NAME with ListBucketVersions,
+    DeleteObjectVersion and GetObjectRetention on */offers/*); else None and
+    S3 is left alone."""
     return os.environ.get("CATERING_DOCUMENTS_BUCKET_NAME") or None
+
+
+def _is_locked(s3, bucket, error):
+    """Whether an AccessDenied of DeleteObjects is an Object Lock: S3 says so
+    in its text, else the version's own retention is asked, so that a changed
+    text never stops an erasure for good."""
+    if "object lock" in str(error.get("Message")).lower():
+        return True
+    if not error.get("VersionId"):
+        return False
+    try:
+        lock = s3.get_object_retention(Bucket=bucket, Key=error["Key"], VersionId=error["VersionId"])["Retention"]
+    except ClientError:
+        return False  # no retention, or not readable: the denial was something else
+    until = lock.get("RetainUntilDate")
+    return until is not None and until > datetime.now(timezone.utc)
 
 
 def _delete_offer_files(tenant_id, item):
@@ -364,7 +381,7 @@ def _delete_offer_files(tenant_id, item):
         answer = s3.delete_objects(Bucket=bucket, Delete={"Objects": gone[start:start + 1000], "Quiet": True})
         # S3 answers 200 and lists what it did not delete.
         for error in answer.get("Errors") or []:
-            if error.get("Code") != "AccessDenied" or "object lock" not in str(error.get("Message")).lower():
+            if error.get("Code") != "AccessDenied" or not _is_locked(s3, bucket, error):
                 raise ClientError({"Error": {"Code": error.get("Code") or "Unknown",
                                              "Message": "an offer file was not deleted"}}, "DeleteObjects")
             locked += 1

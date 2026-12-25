@@ -3,6 +3,7 @@ export lists it, an erasure keeps the locked contract evidence (contract and
 bookkeeping), says why, and erases everything else."""
 
 import json
+from datetime import datetime, timezone
 
 import boto3
 import pytest
@@ -106,9 +107,13 @@ def test_erase_deletes_the_unlocked_offer_files_when_it_has_the_bucket(env, gues
     assert left == sorted([OFFERS + "v0001.pdf", SIGNED + "customer-bankid.json", f"{TENANT_A}/offers/q2/v0001.pdf"])
 
 
-@pytest.mark.parametrize("message, status", [
-    ("Access Denied because object protected by object lock.", 200), ("Access Denied", 503)])
-def test_a_locked_offer_file_stays_and_is_counted(env, guest, monkeypatch, message, status):  # noqa: F811
+LATER, EARLIER = datetime(2099, 1, 1, tzinfo=timezone.utc), datetime(2020, 1, 1, tzinfo=timezone.utc)
+
+
+@pytest.mark.parametrize("message, until, status", [
+    ("Access Denied because object protected by object lock.", None, 200), ("Access Denied", None, 503),
+    ("Access Denied", LATER, 200), ("Access Denied", EARLIER, 503)])
+def test_a_locked_offer_file_stays_and_is_counted(env, guest, monkeypatch, message, until, status):  # noqa: F811
     """S3 answers 200 and lists what it did not delete: a lock is reported, anything else fails the erasure."""
     s3 = boto3.client("s3", region_name=REGION)
     s3.create_bucket(Bucket="docs", CreateBucketConfiguration={"LocationConstraint": REGION})
@@ -122,7 +127,9 @@ def test_a_locked_offer_file_stays_and_is_counted(env, guest, monkeypatch, messa
         made = real(name, *args, **kwargs)
         if name == "s3":
             made.delete_objects = lambda **_: {"Errors": [
-                {"Key": OFFERS + "v0002.pdf", "Code": "AccessDenied", "Message": message}]}
+                {"Key": OFFERS + "v0002.pdf", "VersionId": "v", "Code": "AccessDenied", "Message": message}]}
+            if until:
+                made.get_object_retention = lambda **_: {"Retention": {"Mode": "COMPLIANCE", "RetainUntilDate": until}}
         return made
 
     monkeypatch.setattr(boto3, "client", client)

@@ -1,4 +1,6 @@
 [
+ {"method": "POST", "path": "/auth/login", "auth": "NONE"},
+ {"method": "POST", "path": "/auth/refresh", "auth": "NONE"},
  {"method": "POST", "path": "/auth/{proxy+}", "auth": "NONE"},
  {"method": "GET", "path": "/insights", "auth": "JWT"},
  {"method": "GET", "path": "/k/{code}", "auth": "NONE"},

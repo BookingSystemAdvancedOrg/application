@@ -446,18 +446,47 @@ def close_card_page(item, *, timeout=None):
 
 
 def forget_customer(item, *, timeout=None):
-    """Best effort, after close_card_page: the Stripe Customer made for a
-    booking that never was (the guest's name, phone and email on the
-    restaurant's account) is deleted. Returns "deleted", "none" or the
+    """The booking's Stripe Customer (the guest's name, phone, email and
+    saved card on the restaurant's account) is deleted: after close_card_page
+    for a booking that never was, and when a guest is erased (guest-privacy).
+    Safe to repeat: a customer that is already gone counts as deleted.
+    Charges and refunds stay in Stripe. Returns "deleted", "none" or the
     error class; never logs personal data."""
     if not item.get("stripeCustomerId") or not item.get("stripeAccountId"):
         return "none"
     try:
         stripe.request("DELETE", f"/v1/customers/{item['stripeCustomerId']}", account=item["stripeAccountId"],
                        timeout=timeout)
-    except (stripe.StripeError, stripe.StripeUnavailable) as exc:
+    except stripe.StripeError as exc:
+        return "deleted" if exc.code == "resource_missing" else type(exc).__name__
+    except stripe.StripeUnavailable as exc:
         return type(exc).__name__
     return "deleted"
+
+
+# What the booking keeps of its card: worthless once the customer is deleted.
+CARD_FIELDS = ("stripeCustomerId", "stripePaymentMethodId", "setupIntentId", "checkoutSessionId", "guaranteeCard")
+_DISPUTE_CLOSED = ("won", "lost", "warning_closed", "prevented")
+
+
+def fee_open(item):
+    """A fee or a fee refund is running, or a fee that failed can be charged
+    again: the card and the guest's contact details are still needed."""
+    payment = item.get("payment") or {}
+    if payment.get("status") in (PAY_PENDING, PAY_PROCESSING) or payment.get("refundPending"):
+        return True
+    return item.get("status") in (r.NO_SHOW_CHARGE_FAILED, r.CANCELLED_CHARGE_FAILED) and is_guaranteed(item)
+
+
+def fee_disputed(item, *, timeout=None):
+    """The guest's bank is disputing the charged fee (asked at Stripe, a
+    booking does not store it). Raises StripeError / StripeUnavailable."""
+    payment = item.get("payment") or {}
+    if payment.get("status") not in (PAY_SUCCEEDED, PAY_REFUNDED) or not payment.get("paymentIntentId"):
+        return False
+    found = stripe.request("GET", "/v1/disputes", {"payment_intent": payment["paymentIntentId"], "limit": 100},
+                           account=item["stripeAccountId"], timeout=timeout)
+    return any(d.get("status") not in _DISPUTE_CLOSED for d in (found or {}).get("data") or [])
 
 
 def retrieve_setup(item):

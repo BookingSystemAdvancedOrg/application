@@ -151,7 +151,11 @@ only), `functions/guest-privacy`:
   (`lockedUntil`) and on which legal basis, plus the unlocked copy still
   under `offers/` (`locked: false`, `copyOf`) while it exists. The file's contents are not in
   the export (the restaurant hands the export on); the restaurant downloads
-  the evidence itself if the guest asks for a copy.
+  the evidence itself if the guest asks for a copy. Each feature adds what
+  it stores (`features`): queue entries with contact details and note,
+  ticket orders with e-mail and phone, gift cards (only the asker's own
+  side: the buyer's e-mail and message, or the recipient's name, e-mail and
+  message), phone calls and callbacks with number, name and preferred time.
 - **Erasure:** `POST /privacy/guests/erase {email?, phone?}`:
   - consent: a withdrawal with source `erasure` (written by subject, without
     the address) on every channel that has records; the next data-retention run replaces the full records with a
@@ -187,9 +191,30 @@ only), `functions/guest-privacy`:
     IP and user agent are not touched (signature evidence, section 7).
     **Open:** today the history table's resource policy refuses this step, so
     the text and the offer documents stay (section 7, item 9).
-  - anything still in progress (a coming booking, an open or unpaid order,
-    a catering request not yet delivered or closed) is kept and listed;
-    the restaurant cancels it, then erases again.
+  - the Stripe Customer a card guarantee made on the restaurant's account
+    (name, e-mail, phone, saved card) is deleted before its booking is
+    anonymised (`stripeCustomersDeleted`); one already gone counts as
+    deleted. Charges and refunds stay in Stripe (bookkeeping). The booking
+    stays as it is, listed in `kept` with a `reason`, while its fee is open
+    (`fee_open`: running, failed and chargeable again, being refunded or
+    disputed; art. 17.3 e), and when Stripe does not answer
+    (`stripe_unavailable`) or refuses (`stripe_refused`, for example a
+    disconnected account): erase again and it is finished. guest-privacy
+    reads the platform Stripe key for this (infrastructure
+    `security/iam/guest-privacy`).
+  - phone calls are found by the calling number, by the number to call back
+    and by the bookings they made or changed (`reservationIds` in the hook),
+    so an erasure by e-mail only reaches them too. Call, turns, recording
+    and callbacks go together. The features are asked before the bookings
+    are anonymised, so a repeat after a 503 finds the same calls.
+  - anything still in progress (a coming booking, a guest at the table, an
+    open or unpaid order, a catering request not yet delivered or closed) is
+    kept and listed; the restaurant cancels it, then erases again. So are
+    ticket orders and tickets (`ticketOrder`, `ticket`) until the event is
+    over or, for a cancelled event, the buyer is told, and the last contact
+    on a gift card that can still be used (`giftCard`; a lost code can be
+    sent nowhere else). On a gift card only the asker's own side goes, never
+    the other person's.
 
 ## 5. Automatic deletion (`functions/data-retention`)
 
@@ -208,7 +233,8 @@ only), `functions/guest-privacy`:
   personal data.
 - **No messages.** Anonymising is a MODIFY without a new `notice`, so the
   stream consumers send nothing.
-- **Never touched:** the finance table (Booqy's invoicing), Stripe, catering
+- **Never touched:** the finance table (Booqy's invoicing), Stripe (an
+  erasure does reach it, section 4a), catering
   PDFs and signature evidence in S3 (section 2), tenant profiles, statistics
   without personal data.
 - **Anonymise** means the name becomes "Anonymiserad" and e-mail, phone,

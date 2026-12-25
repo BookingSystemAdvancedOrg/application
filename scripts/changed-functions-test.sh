@@ -53,11 +53,20 @@ git checkout -q -b main 2>/dev/null || true
 commit() { git add -A && git commit -q -m "$1" && git rev-parse HEAD; }
 for fn in alpha bravo charlie delta echo foxtrot; do
   mkdir -p "functions/$fn"
-  echo "FROM base" > "functions/$fn/Dockerfile"
+  printf 'FROM base\nCOPY shared/ /var/task/shared/\n' > "functions/$fn/Dockerfile"
   echo "v1" > "functions/$fn/app.py"
 done
-mkdir -p functions/not-a-function shared tests   # no Dockerfile: ignored
-echo "v1" > shared/x.py
+mkdir -p functions/not-a-function shared/pkg tests   # no Dockerfile: ignored
+# bravo -> x -> pkg/deep (relative, inside a function); charlie -> y;
+# delta, echo, foxtrot and alpha import nothing from shared/.
+printf 'def f():\n    from .pkg import deep\n' > shared/x.py
+echo "v1" > shared/y.py
+echo "v1" > shared/unused.py
+echo "v1" > shared/pkg/__init__.py
+echo "v1" > shared/pkg/deep.py
+echo "{}" > shared/data.json
+echo "from shared import x" > functions/bravo/app.py
+echo "from shared.y import v1" > functions/charlie/app.py
 echo "boto3" > requirements.txt
 echo "t1" > tests/test_x.py
 C1=$(commit "first")
@@ -112,12 +121,47 @@ expect_list "dev: dev- prefixed lookups" "charlie delta echo foxtrot"
 expect_line "dev: alpha live at HEAD"   "^alpha +skip +v2 +same-as-${C3:0:7}"
 expect_line "dev: bravo unchanged"      "^bravo +skip +v2 +same-as-${C1:0:7}"
 
-# --- a change under shared/ releases every function
-echo "v2" > shared/x.py
-commit "change shared" >/dev/null
-run prod
-expect_list "prod: shared/ change releases everything" "alpha bravo charlie delta echo foxtrot"
-git revert --no-edit HEAD >/dev/null
+# --- a change under shared/ releases the functions that reach it. All six have
+# the same live commit; those that import nothing from shared/ have an empty
+# list, which counts as unknown.
+cp -R "$FAKE/lambda" "$TMP/lambda.first"
+for fn in alpha bravo charlie delta echo foxtrot; do live "$fn" "$C3" aaaa 9; done
+change() { # <test name> <expected list> <command that changes the tree>
+  eval "$3"; commit "$1" >/dev/null
+  run prod
+  expect_list "$1" "$2"
+  git revert --no-edit HEAD >/dev/null
+}
+NOIMPORT="alpha delta echo foxtrot"
+change "unused module: only empty lists" "$NOIMPORT" 'echo "v2" > shared/unused.py'
+expect_line "unused module: bravo skipped"  "^bravo +skip +v9 +unused-shared-change-since-${C3:0:7}"
+expect_line "empty list is released"        "^alpha +release +v9 +shared-list-unavailable"
+expect_line "comparison with the old rule"  "would have picked 6; skipped as unaffected: bravo charlie"
+change "transitive import" "alpha bravo delta echo foxtrot" 'echo "v2" > shared/pkg/deep.py'
+expect_line "transitive import: reason" "^bravo +release +v9 +needs-shared/pkg/deep.py"
+change "package __init__ file" "alpha bravo delta echo foxtrot" 'echo "v2" > shared/pkg/__init__.py'
+change "JSON file releases everything" "alpha bravo charlie delta echo foxtrot" 'echo "[]" > shared/data.json'
+expect_line "JSON file: reason" "^charlie +release +v9 +shared-data-changed:shared/data.json"
+change "parse error releases whoever reaches it" "alpha bravo delta echo foxtrot" 'echo "def (" > shared/x.py'
+expect_line "parse error: reason" "^bravo +release +v9 +shared-list-unavailable"
+change "unresolved import" "alpha bravo charlie delta echo foxtrot" 'rm shared/y.py; echo "v2" >> shared/x.py'
+# A file the live version imported and HEAD no longer does: the live list has it.
+change "removed import" "alpha bravo delta echo foxtrot" 'echo "v2" > shared/x.py; rm shared/pkg/deep.py'
+expect_line "removed import: reason" "^bravo +release"
+
+# Only the list at the live commit knows a package file that is gone.
+change "removed __init__ file" "alpha bravo delta echo foxtrot" 'rm shared/pkg/__init__.py'
+expect_line "removed __init__ file: reason" "^bravo +release +v9 +needs-shared/pkg/__init__.py"
+# An image without shared/ is skipped, and counted as picked by the old rule.
+echo "FROM base" > functions/alpha/Dockerfile
+NOSHARED=$(commit "alpha without shared")
+live alpha "$NOSHARED" aaaa 9
+change "image without shared/" "bravo charlie delta echo foxtrot" 'echo "[]" > shared/data.json'
+expect_line "image without shared/: reason" "^alpha +skip +v9 +unused-shared-change"
+expect_line "image without shared/: comparison" "would have picked 6; skipped as unaffected: alpha"
+git revert --no-edit "$NOSHARED" >/dev/null
+
+rm -rf "$FAKE/lambda" && mv "$TMP/lambda.first" "$FAKE/lambda"   # back to the first live state
 
 # --- so does requirements.txt
 echo "boto3==1" > requirements.txt

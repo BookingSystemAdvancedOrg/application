@@ -1,0 +1,15 @@
+# Routes in contracts/routes.json that no OpenAPI document describes yet
+# (tests/test_openapi.py). The list only shrinks: remove a line when you
+# document the route; never add one for a new route.
+DELETE /locations/{locationId}/orders
+POST /locations/{locationId}/orders
+PUT /locations/{locationId}/orders
+DELETE /locations/{locationId}/orders/{proxy+}
+POST /public/site-builder/preview
+GET /tenant/site-builder
+PUT /tenant/site-builder/draft
+POST /tenant/site-builder/preview-links
+POST /tenant/site-builder/publish
+GET /tenant/site-builder/publish/{publishId}
+POST /tenant/site-builder/rollback
+GET /tenant/site-builder/versions

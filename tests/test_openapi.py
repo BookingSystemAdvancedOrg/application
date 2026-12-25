@@ -1,5 +1,7 @@
 import ast
 import copy
+import json
+import re
 from error_body import err
 from pathlib import Path
 
@@ -2050,3 +2052,52 @@ def test_help_assistant_fragment_documents_all_four_routes_and_the_request_id(op
     assert "requestId" in merged["components"]["schemas"]["HelpAssistantError"]["properties"]
     off = merged["paths"]["/tenant/help-assistant/answers"]["post"]["responses"]["403"]["description"]
     assert "help_assistant_off" in off
+
+
+# --- every API Gateway route is documented --------------------------------------------
+
+CONTRACTS_DIR = SPEC_PATH.parents[1] / "contracts"
+
+
+def undocumented_routes(routes, document):
+    """"METHOD /path" of every restaurant or guest route with no operation.
+    Operator routes are documented in Booqy Console. A {proxy+} route has one
+    when any operation of its method sits below it."""
+    def shape(path):
+        return re.sub(r"\{[^}]*\}", "{}", path)
+
+    documented = {(method.upper(), shape(path)) for path, item in document["paths"].items()
+                  for method in item if method in HTTP_METHODS}
+    missing = set()
+    for route in routes:
+        method, path = route["method"], route["path"]
+        if route["auth"] == "JWT (operator)" or path.startswith("/platform"):
+            continue
+        if path.endswith("{proxy+}"):
+            below = shape(path.removesuffix("{proxy+}"))
+            found = any(m == method and p.startswith(below) for m, p in documented)
+        else:
+            found = (method, shape(path)) in documented
+        if not found:
+            missing.add(f"{method} {path}")
+    return missing
+
+
+def test_every_route_is_documented_or_allowlisted(openapi_document):
+    document, _ = openapi_document
+    routes = json.loads((CONTRACTS_DIR / "routes.json").read_text())
+    lines = (CONTRACTS_DIR / "undocumented-routes.txt").read_text().splitlines()
+    allowed = {line for line in lines if line and not line.startswith("#")}
+    missing = undocumented_routes(routes, merge_fragments(document))
+
+    assert sorted(missing - allowed) == [], "document these routes"
+    assert sorted(allowed - missing) == [], "remove these from undocumented-routes.txt"
+
+
+def test_a_new_route_without_an_operation_is_found():
+    document = {"paths": {"/a/{id}": {"get": {}}, "/b/{x}/c": {"post": {}}}}
+    routes = [{"method": m, "path": p, "auth": a} for m, p, a in (
+        ("GET", "/a/{aId}", "JWT"), ("PUT", "/a/{aId}", "JWT"), ("POST", "/b/{proxy+}", "NONE"),
+        ("GET", "/b/{proxy+}", "NONE"), ("GET", "/platform/x", "JWT (operator)"))]
+
+    assert undocumented_routes(routes, document) == {"PUT /a/{aId}", "GET /b/{proxy+}"}

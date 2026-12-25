@@ -174,9 +174,12 @@ only), `functions/guest-privacy`:
     evidence of an offer never made binding, the unlocked copies of a
     binding contract's evidence) are deleted, every version,
     except the PDF of the version that was signed; `documentsDeleted`
-    counts them. This needs `CATERING_DOCUMENTS_BUCKET_NAME` and S3
-    permissions on guest-privacy (section 7); without them the bucket
-    lifecycle removes them after 13 months.
+    counts them. A version S3 has locked stays until its lock ends
+    (`documentsLocked`). Any other S3 refusal fails the erasure, which can
+    be repeated. guest-privacy has `CATERING_DOCUMENTS_BUCKET_NAME`,
+    `s3:ListBucketVersions` for `*/offers/*` and `s3:DeleteObjectVersion`
+    on `*/offers/*` (infrastructure `security/iam/guest-privacy`). Files of
+    requests erased before that go with the 13-month lifecycle rule.
   - the catering history's offer documents (`OFFER#vNNNN`) lose the
     guest's name, e-mail and a private guest's delivery address
     (`offerRecordsAnonymised`). The same step removes
@@ -269,9 +272,7 @@ only), `functions/guest-privacy`:
    `retention=contract`, which needs `s3:PutObjectTagging` on `*/signed/*`
    for catering-offer, catering-customer and catering-signing-webhook) and
    an expiration of about 8 years plus noncurrent-version expiration;
-   (b) guest-privacy needs `CATERING_DOCUMENTS_BUCKET_NAME`,
-   `s3:ListBucketVersions` and `s3:DeleteObjectVersion` on `*/offers/*` to
-   erase offer files at once; (c) the catering history's signing attempts
+   (b) done: guest-privacy erases offer files at once (section 2); (c) the catering history's signing attempts
    that never became a contract keep their IP until the request is deleted;
    (d) the unlocked `offers/` copies of a binding contract's evidence (full
    personal number) stay until the 13-month lifecycle rule: deleting them at

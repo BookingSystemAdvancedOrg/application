@@ -59,7 +59,8 @@ PURPOSE:
         binding, the unlocked copies of a binding contract's evidence that
         stay there until the 13-month lifecycle rule: signing.pendingEvidenceKept)
         are deleted, every version, when CATERING_DOCUMENTS_BUCKET_NAME is set
-        (documentsDeleted); the PDF of a signed version stays
+        (documentsDeleted); the PDF of a signed version stays, and so does a
+        file still under an Object Lock (documentsLocked)
       * still in progress (a coming booking, an open order, a catering
         request not yet delivered or closed) is kept and listed as "kept":
         the restaurant cancels it first, then erases again
@@ -239,10 +240,10 @@ _CARD_LINK_EXPORTED = ("expiresAt", "partySize", "sends", "textedAt", "doneAt")
 
 
 def _export_view(item):
-    """A stored row without keys, link hashes, expiry and the card links'
+    """A stored row without keys, hashes, expiry and the card links'
     bearer secrets (url, code, Stripe sessions, earlier links)."""
     view = {k: _plain(v) for k, v in item.items()
-            if k not in ("PK", "SK", "ttl") and not k.endswith("Hash")}
+            if k not in ("PK", "SK", "ttl", marketing.MOVED_FROM) and not k.endswith("Hash")}
     if isinstance(view.get("guaranteeLink"), dict):
         view["guaranteeLink"] = {k: v for k, v in view["guaranteeLink"].items() if k != "url"}
     if isinstance(view.get("cardLink"), dict):
@@ -343,11 +344,13 @@ def _offer_files_bucket():
 def _delete_offer_files(tenant_id, item):
     """Every version of the request's files under offers/ (offer PDFs and the
     pending evidence of a first signature: unlocked, no legal value), except
-    the PDF of a signed version, which is kept like the locked package.
-    -> number of versions deleted."""
+    the PDF of a signed version, which is kept like the locked package. A
+    file with an Object Lock (offers from before the locks were set per
+    file) cannot go before its lock ends: it stays and is counted.
+    -> (versions deleted, versions still locked)."""
     bucket = _offer_files_bucket()
     if not bucket:
-        return 0
+        return 0, 0
     keep = (item.get("signing") or {}).get("pdfKey") if item.get("signedOfferVersion") else None
     s3 = boto3.client("s3")
     prefix = f"{tenant_id}/offers/{item['requestId']}/"
@@ -356,9 +359,18 @@ def _delete_offer_files(tenant_id, item):
         for entry in (page.get("Versions") or []) + (page.get("DeleteMarkers") or []):
             if entry["Key"] != keep:
                 gone.append({"Key": entry["Key"], "VersionId": entry["VersionId"]})
+    locked = 0
     for start in range(0, len(gone), 1000):
-        s3.delete_objects(Bucket=bucket, Delete={"Objects": gone[start:start + 1000], "Quiet": True})
-    return len(gone)
+        answer = s3.delete_objects(Bucket=bucket, Delete={"Objects": gone[start:start + 1000], "Quiet": True})
+        # S3 answers 200 and lists what it did not delete.
+        for error in answer.get("Errors") or []:
+            if error.get("Code") != "AccessDenied" or "object lock" not in str(error.get("Message")).lower():
+                raise ClientError({"Error": {"Code": error.get("Code") or "Unknown",
+                                             "Message": "an offer file was not deleted"}}, "DeleteObjects")
+            locked += 1
+    if locked:
+        logger.warning(json.dumps({"guestData": "offerFilesLocked", "tenantId": tenant_id, "files": locked}))
+    return len(gone) - locked, locked
 
 
 def _anonymise_offers(table_name, item, now):
@@ -607,7 +619,7 @@ def _erase(ctx, email, phone):
     # A booking from yesterday (UTC) may still be today in Stockholm: one day of margin.
     today = (datetime.now(timezone.utc) - timedelta(days=1)).date().isoformat()
     result = {"consentWithdrawn": [], "marketingRowsDeleted": 0, "anonymised": 0, "kept": [], "keptEvidence": [],
-              "documentsDeleted": 0, "offerRecordsAnonymised": 0}
+              "documentsDeleted": 0, "documentsLocked": 0, "offerRecordsAnonymised": 0}
     name = consent.table_name()
     if name:
         table = dynamo.table(name)
@@ -643,8 +655,10 @@ def _erase(ctx, email, phone):
             note = _erasure_note(evidence, now)
             if note:
                 result["keptEvidence"].append({"id": item.get("requestId"), "locationId": item["locationId"], **note})
-            result["documentsDeleted"] += _delete_offer_files(ctx.tenant_id, item)
-            if _offer_files_bucket() and (item.get("signing") or {}).get("pendingEvidenceKept"):
+            deleted, locked = _delete_offer_files(ctx.tenant_id, item)
+            result["documentsDeleted"] += deleted
+            result["documentsLocked"] += locked
+            if _offer_files_bucket() and not locked and (item.get("signing") or {}).get("pendingEvidenceKept"):
                 # Those copies were under offers/ too: gone now, so the export stops listing them.
                 try:
                     dynamo.table(table_name).update_item(

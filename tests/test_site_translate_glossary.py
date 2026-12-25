@@ -190,6 +190,7 @@ def test_pers_abbreviation(lang, word):
     ("Fortsätt med bord 3", "Continue with table 3"),
     ("Fortsätt med bord 3 + 4", "Continue with tables 3 + 4"),
     ("Bord 3 + 4 hålls åt dig:", "Tables 3 + 4 are held for you:"),
+    ("Bord 3 + 4", "Tables 3 + 4"),
     ("Ert bord", "Your table"),
     ("Välj bord själv", "Choose the table yourself"),
     ("Avboka bordet", "Cancel the table"),
@@ -226,6 +227,8 @@ def test_pers_abbreviation(lang, word):
      "ANAR is closed right now. Opens at 10:10. Join the queue now and we text you when a table is free today."),
     ("ANAR är stängt just nu. Öppnar i morgon 10:10.", "ANAR is closed right now. Opens tomorrow at 10:10."),
     ("Innehåller: Gluten", "Contains: Gluten"),
+    ("40 gäster · ca 7 960 kr", "40 guests · about 7 960 kr"),
+    ("Faktura, betalas 30 dagar efter att den skickats", "Invoice, due 30 days after it is sent"),
 ])
 def test_new_kit_texts_as_the_site_sends_them(sv, en):
     keep = ["ANAR"]

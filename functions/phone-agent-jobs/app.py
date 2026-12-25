@@ -8,26 +8,33 @@ PURPOSE:
     ADR-L decision 5 and "Privacy and GDPR". The sweep ends calls that ran
     past their location's max length (+60 s) and processes ended calls
     older than 2 minutes that no end webhook processed (metering is
-    idempotent, so a call processed twice is metered once). The nightly job
+    idempotent, so a call processed twice is metered once), and e-mails the
+    restaurant the callbacks of the calls it processes. The nightly job
     closes callbacks open for 30 days, removes caller numbers and names from
     call rows and callbacks after 24 months (the contact rule; turns expire
     by TTL) and releases numbers whose 30-day grace after disable is over.
 
-    Both read the table with a Scan filtered on the row kind: calls are few
-    per tenant and the jobs run in the background. (Scale note: a status
-    index is the upgrade when the table grows; see docs/features/phone-agent.md.)
+    The sweep queries the calls not processed yet (GSI byNumber, GSI1PK =
+    OPENCALL). Calls written before those keys are found by a Scan in the
+    first sweep of each hour (remove once no such call is left), and the
+    nightly job gives them the keys. The nightly job reads the table with a
+    Scan filtered on the row kind.
 
 ENV_VARS:
-    ENVIRONMENT, PHONE_AGENT_TABLE_NAME, TENANT_TABLE_NAME, EVENT_BUS_NAME, TELEPHONY_CLIENT, VOICE_CLIENT
+    ENVIRONMENT, PHONE_AGENT_TABLE_NAME, TENANT_TABLE_NAME, EVENT_BUS_NAME, TELEPHONY_CLIENT, VOICE_CLIENT,
+    NOTIFICATION_FUNCTION_NAME, ADMIN_DASHBOARD_URL (the callback e-mail)
 """
 
 import json
 import logging
+import os
 from datetime import timedelta
 
-from boto3.dynamodb.conditions import Attr
+import boto3
+from boto3.dynamodb.conditions import Attr, Key
+from botocore.exceptions import ClientError
 
-from shared import telephony, tenant, voice_provider
+from shared import dynamo, telephony, tenant, voice_provider
 from shared.features import phone_agent as pa
 from shared.features.phone_agent import calls
 
@@ -56,18 +63,59 @@ def _scan(filter_expression):
         args["ExclusiveStartKey"] = page["LastEvaluatedKey"]
 
 
+def _unprocessed_calls():
+    return _scan(Attr("SK").begins_with("CALL#") & Attr("status").is_in(list(calls.OPEN) + ["ended"]))
+
+
+def _indexed_calls():
+    items, args = [], {"IndexName": os.environ.get("NUMBER_INDEX_NAME", "byNumber"),
+                       "KeyConditionExpression": Key("GSI1PK").eq(calls.OPEN_INDEX_PK)}
+    while True:
+        page = pa.table().query(**args)
+        items.extend(page.get("Items") or [])
+        if "LastEvaluatedKey" not in page:
+            return items
+        args["ExclusiveStartKey"] = page["LastEvaluatedKey"]
+
+
+def _index_calls():
+    """The index keys on calls not processed yet that lack them."""
+    for call in _unprocessed_calls():
+        if "#T#" in call["SK"] or call.get("GSI1PK"):
+            continue
+        try:
+            pa.table().update_item(Key={"PK": call["PK"], "SK": call["SK"]},
+                                   UpdateExpression="SET GSI1PK = :p, GSI1SK = :s",
+                                   ConditionExpression="attribute_exists(PK) AND #st <> :done",
+                                   ExpressionAttributeNames={"#st": "status"},
+                                   ExpressionAttributeValues={":p": calls.OPEN_INDEX_PK, ":s": call["startedAt"],
+                                                              ":done": "processed"})
+        except ClientError as exc:
+            if not dynamo.conditional_failed(exc):
+                raise
+
+
 def _check_cap(tenant_id, end):
     """CapReached for minutes only the sweep metered. No 80 % e-mail from
-    here: this function may not invoke notification."""
+    here: phone-agent-call sends it after its next call."""
     row = {**(tenant.get_tenant(tenant_id, fresh=True) or {}), "tenantId": tenant_id}
     calls.check_cap(row, pa.get_config(tenant_id), end, warn=None)
 
 
+def _lambda():
+    if "lambda" not in _clients:
+        _clients["lambda"] = boto3.client("lambda")
+    return _clients["lambda"]
+
+
 def sweep(at=None):
     at = at or pa.now()
-    rows = _scan(Attr("SK").begins_with("CALL#") & Attr("status").is_in(list(calls.OPEN) + ["ended"]))
+    rows = {(c["PK"], c["SK"]): c for c in _indexed_calls()}
+    if at.minute < 5:     # one sweep an hour: calls written before they had the index keys
+        for call in _unprocessed_calls():
+            rows.setdefault((call["PK"], call["SK"]), call)
     ended = processed = 0
-    for call in rows:
+    for call in rows.values():
         if "#T#" in call["SK"]:
             continue
         if call["status"] in calls.OPEN:
@@ -83,10 +131,11 @@ def sweep(at=None):
                     logger.warning(json.dumps({"voice": "end_failed", "code": exc.code}))
             call = calls.end(call, at, "max_length")
             ended += 1
-        elif at - (pa.parse_iso(call.get("endedAt")) or at) < STUCK_ENDED:
+        elif call["status"] != "ended" or at - (pa.parse_iso(call.get("endedAt")) or at) < STUCK_ENDED:
             continue
         state = json.loads(call.get("toolState") or "{}")
-        calls.process(call, state=state, at=at, notify_cap=_check_cap)
+        calls.process(call, state=state, at=at, notify_cap=_check_cap,
+                      notify_callback=lambda c: calls.email_callbacks(c, _lambda))
         processed += 1
     return {"ended": ended, "processed": processed}
 
@@ -94,6 +143,7 @@ def sweep(at=None):
 def nightly(at=None):
     at = at or pa.now()
     closed = scrubbed = released = 0
+    _index_calls()
     for cb in _scan(Attr("SK").begins_with("CALLBACK#") & Attr("status").eq("open")):
         created = pa.parse_iso(cb.get("createdAt")) or at
         if at - created >= timedelta(days=CALLBACK_AUTO_CLOSE_DAYS):

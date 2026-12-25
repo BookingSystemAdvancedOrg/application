@@ -23,7 +23,8 @@ PURPOSE:
     Booqy before the model's first turn, repeated on interruption and once
     per new language), the guards (entitlement, location, tenant pause, kill
     switches, agent hours, minutes cap), the agent loop with its tools, and
-    metering at call end. A Booqy outage never means a dead number: the SIP
+    metering at call end, when the restaurant also gets one e-mail per callback
+    asked for in the call. A Booqy outage never means a dead number: the SIP
     provider rings the restaurant's own phone when our side fails.
 
     After call_started the voice provider echoes `tenantId` and `callId`
@@ -34,7 +35,7 @@ ENV_VARS:
     ENVIRONMENT, PHONE_AGENT_TABLE_NAME, NUMBER_INDEX_NAME, TENANT_TABLE_NAME,
     LOCATION_TABLE_NAME, LOCATION_ID_INDEX_NAME, USER_TABLE_NAME, USER_TENANT_INDEX_NAME,
     EVENT_BUS_NAME, NOTIFICATION_FUNCTION_NAME, LLM_ENDPOINT_KEY_SECRET_ARN,
-    VOICE_CLIENT, TELEPHONY_CLIENT, AGENT_MODEL_CLIENT, PHONE_AGENT_MODEL_ID
+    VOICE_CLIENT, TELEPHONY_CLIENT, AGENT_MODEL_CLIENT, PHONE_AGENT_MODEL_ID, ADMIN_DASHBOARD_URL
 """
 
 import base64
@@ -145,7 +146,7 @@ def add_callback_for(call):
         (the number only when the caller said one, `explicit`). A closed one
         is left alone and a new one is made. Returns the id, else None."""
         at = pa.now()
-        for suffix in ("-cb", "-cb2", "-cb3"):
+        for suffix in calls.CALLBACK_SUFFIXES:
             callback_id = call["callId"] + suffix
             item = {**pa.callback_key(call["tenantId"], callback_id), "tenantId": call["tenantId"],
                     "callbackId": callback_id, "locationId": call["locationId"], "callId": call["callId"],
@@ -161,15 +162,29 @@ def add_callback_for(call):
                 row = pa.table().get_item(Key=pa.callback_key(call["tenantId"], callback_id),
                                           ConsistentRead=True).get("Item") or {}
                 if _update_callback(row, item, explicit):
+                    _mail_if_over(call)
                     return callback_id
                 if not explicit:   # closed: the new one keeps the number given earlier in this call
                     phone = row.get("phone") or phone
                 continue
             calls.publish("PhoneCallback.Requested", {"tenantId": call["tenantId"], "locationId": call["locationId"],
                                                       "callbackId": callback_id, "callId": call["callId"]})
+            _mail_if_over(call)
             return callback_id
         return None
     return add
+
+
+def _email_callbacks(call):
+    calls.email_callbacks(call, lambda: client("lambda"))
+
+
+def _mail_if_over(call):
+    """The caller hung up while the assistant noted the callback: the end of
+    the call was handled before the callback was there."""
+    current = calls.get_call(call["tenantId"], call["callId"])
+    if current and current.get("status") == "processed":
+        _email_callbacks(current)
 
 
 def _update_callback(row, item, explicit):
@@ -330,7 +345,8 @@ def finish(call, at, reason="hangup"):
     tenant_row = {**(tenant.get_tenant(ended["tenantId"], fresh=True) or {}), "tenantId": ended["tenantId"]}
     config = pa.get_config(ended["tenantId"])
     return calls.process(ended, state=state, at=at,
-                         notify_cap=lambda t, end: calls.check_cap(tenant_row, config, end, warn=_warn))
+                         notify_cap=lambda t, end: calls.check_cap(tenant_row, config, end, warn=_warn),
+                         notify_callback=_email_callbacks)
 
 
 # --- webhooks ----------------------------------------------------------------------------

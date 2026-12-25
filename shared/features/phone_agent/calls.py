@@ -21,9 +21,9 @@ import re
 from datetime import datetime, timedelta
 
 from boto3.dynamodb.types import TypeSerializer
-from botocore.exceptions import ClientError
+from botocore.exceptions import BotoCoreError, ClientError
 
-from shared import dynamo, events
+from shared import dynamo, events, tenant
 from shared.features import phone_agent as pa
 from shared.features.phone_agent import copy
 from shared.features.phone_agent.metrics import metric
@@ -31,6 +31,13 @@ from shared.features.phone_agent.metrics import metric
 logger = logging.getLogger(__name__)
 _ser = TypeSerializer()
 OPEN = ("ringing", "answered", "disclosed", "talking", "transferring")
+# GSI byNumber's partition of the calls not processed yet (GSI1SK = startedAt): what the sweep reads.
+# A number lookup asks for NUMBER#<e164>, so it never meets these.
+OPEN_INDEX_PK = "OPENCALL"
+# A call's callback rows: a second one only when staff closed the first during the call.
+CALLBACK_SUFFIXES = ("-cb", "-cb2", "-cb3")
+_TOPICS = {"booking": "Bokning", "largeParty": "Stort sällskap", "guarantee": "Kortgaranti", "language": "Språk",
+           "other": "Övrigt"}
 
 
 def publish(detail_type, detail):
@@ -55,7 +62,8 @@ def start(*, tenant_id, location_id, call_ref, caller, at: datetime):
     item = {**key, "tenantId": tenant_id, "locationId": location_id, "callId": call_id, "callRef": str(call_ref),
             "status": "ringing", "startedAt": pa.iso(at), "durationSec": 0, "billedMinutes": 0, "metered": False,
             "language": "sv", "counterOffer": "none", "turnCount": 0, "version": 1,
-            "ttl": int((at + timedelta(days=pa.CALL_TTL_DAYS)).timestamp())}
+            "ttl": int((at + timedelta(days=pa.CALL_TTL_DAYS)).timestamp()),
+            "GSI1PK": OPEN_INDEX_PK, "GSI1SK": pa.iso(at)}
     if caller:
         item.update({"from": caller, "fromHash": pa.phone_hash(tenant_id, caller)})
     try:
@@ -248,7 +256,70 @@ def _typed(item):
     return {k: _ser.serialize(v) for k, v in item.items()}
 
 
-def process(call, *, state=None, at=None, notify_cap=None):
+def _topic_sv(topic):
+    """"largeParty 12 people; other cake" in the restaurant's words (the tags are the tool's)."""
+    parts = []
+    for part in str(topic or "").split("; "):
+        tag, rest = (re.split(r"[\s:,]+", part, maxsplit=1) + [""])[:2]
+        word = _TOPICS.get(tag)
+        parts.append(part if not word else f"{word}: {rest}" if rest else word)
+    return "; ".join(parts)
+
+
+def _claim_mail(row):
+    """The callback row as it is now, marked as mailed; None when it was mailed or closed meanwhile."""
+    try:
+        return pa.table().update_item(
+            Key={"PK": row["PK"], "SK": row["SK"]}, UpdateExpression="SET mailedAt = :at",
+            ConditionExpression="#s = :open AND attribute_not_exists(mailedAt)",
+            ExpressionAttributeNames={"#s": "status"},
+            ExpressionAttributeValues={":at": pa.iso(pa.now()), ":open": "open"},
+            ReturnValues="ALL_NEW")["Attributes"]
+    except ClientError as exc:
+        if dynamo.conditional_failed(exc):
+            return None
+        raise
+
+
+def email_callbacks(call, client):
+    """phone-agent.callback-summary: one e-mail to the restaurant per callback
+    of the call that is still open, read after the call so corrections are in.
+    `mailedAt` on the row is claimed first, so no callback is mailed twice.
+    A failure is only logged: the task is in Bokningar either way."""
+    tenant_id, call_id = call["tenantId"], call["callId"]
+    try:
+        function = os.environ["NOTIFICATION_FUNCTION_NAME"]
+        for suffix in CALLBACK_SUFFIXES:
+            row = pa.table().get_item(Key=pa.callback_key(tenant_id, call_id + suffix),
+                                      ConsistentRead=True).get("Item")
+            if not row:
+                return
+            if row.get("status") != "open" or row.get("mailedAt"):
+                continue
+            location = tenant.get_location(tenant_id, call["locationId"]) or {}
+            to = location.get("email") or (tenant.get_tenant(tenant_id) or {}).get("replyToEmail")
+            if not to:
+                logger.error(json.dumps({"notice": "callback_summary", "failed": "no_address", "tenantId": tenant_id,
+                                         "locationId": call["locationId"]}))
+                return
+            row = _claim_mail(row)
+            if not row:
+                continue
+            base = (os.environ.get("ADMIN_DASHBOARD_URL") or "").rstrip("/")
+            lines = ["Någon vill bli uppringd.", "",
+                     f"Namn: {row.get('name') or '-'}", f"Nummer: {row.get('phone') or '-'}",
+                     f"Ärende: {_topic_sv(row.get('topic'))}", f"Önskad tid: {row.get('preferredTime') or '-'}", "",
+                     f"Öppna Bokningar: {base}/bokningar" if base else "Uppgiften finns under Bokningar i Booqy."]
+            notice = {"version": 1, "kind": "phone-agent.callback-summary", "tenantId": tenant_id,
+                      "locationId": call["locationId"], "channel": "email", "to": to, "subject": "Ring tillbaka",
+                      "text": "\n".join(lines), "replyTo": None}
+            client().invoke(FunctionName=function, InvocationType="Event",
+                            Payload=json.dumps({"notice": notice}).encode("utf-8"))
+    except (BotoCoreError, ClientError, KeyError) as exc:
+        logger.warning(json.dumps({"notice": "callback_summary", "invoke": "failed", "type": type(exc).__name__}))
+
+
+def process(call, *, state=None, at=None, notify_cap=None, notify_callback=None):
     """ended -> processed, once: minutes metered into the period's usage row
     in one transaction with the call's `metered` flag; outcome, summary and
     counterOffer from the tool state; PhoneCall.Ended (and the cap events)."""
@@ -290,7 +361,7 @@ def process(call, *, state=None, at=None, notify_cap=None):
         expr += ", #tr = :tr"
         names["#tr"], sets[":tr"] = "transfer", transfer
     # The retry memory and a held unfinished sentence hold call text: never kept past the call.
-    expr += " REMOVE lastTurn, heldFragment"
+    expr += " REMOVE lastTurn, heldFragment, GSI1PK, GSI1SK"
     try:
         dynamo.client().transact_write_items(TransactItems=[
             {"Update": {"TableName": table_name, "Key": _typed({"PK": call["PK"], "SK": call["SK"]}),
@@ -313,6 +384,8 @@ def process(call, *, state=None, at=None, notify_cap=None):
                                 "billedMinutes": minutes, "outcome": outcome,
                                 "reservationId": state.get("reservationId"), "callbackId": state.get("callbackId"),
                                 "counterOffer": counter})   # guaranteePending is on the call row, not in the contract
+    if notify_callback:     # first: it never raises, and a retry finds the call processed
+        notify_callback(call)
     if notify_cap:
         notify_cap(call["tenantId"], end)
     return done

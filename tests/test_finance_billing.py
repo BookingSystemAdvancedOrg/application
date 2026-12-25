@@ -629,3 +629,47 @@ def test_an_older_customer_updated_event_never_overwrites_the_card(app, stripe_a
     assert _send(app, older) == "ignored:stale"
     b = _billing(TENANT_A)
     assert b["defaultPaymentMethod"] == "pm_1" and b["cardEventCreated"] == 1_800_000_200
+
+
+# --- two bookings on the same day row at once -----------------------------------------------------
+
+@pytest.fixture
+def cancelled(app, monkeypatch):
+    """The next revenue bookings are cancelled with these reasons, then DynamoDB answers as usual."""
+    client, reasons = shared_dynamo.client(), []
+    real = client.transact_write_items
+
+    def transact(**kwargs):
+        if not reasons:
+            return real(**kwargs)
+        raise ClientError({"Error": {"Code": "TransactionCanceledException", "Message": "cancelled"},
+                           "CancellationReasons": [{"Code": code} for code in reasons.pop(0)]}, "TransactWriteItems")
+    monkeypatch.setattr(client, "transact_write_items", transact)
+    monkeypatch.setattr(app.billing.time, "sleep", lambda seconds: None)
+    return reasons
+
+
+def test_a_booking_conflict_is_tried_again_and_books_once(app, cancelled):
+    cancelled += [("None", "TransactionConflict"), ("TransactionConflict", "None")]
+    assert _send(app, _invoice()) == "applied:invoiced"
+    assert cancelled == [] and _day(TENANT_A, "2027-01-15")["invoicedSek"] == Decimal("990.00")
+
+
+def test_a_lasting_conflict_answers_500_and_the_redelivery_books(app, cancelled):
+    cancelled += [("None", "TransactionConflict")] * 5
+    assert app.handler(_event(_invoice()), None)["statusCode"] == 500
+    assert cancelled == [] and "invoicedSek" not in _day(TENANT_A, "2027-01-15")
+    assert _send(app, _invoice()) == "applied:invoiced"
+    assert _day(TENANT_A, "2027-01-15")["invoicedSek"] == Decimal("990.00")
+
+
+def test_an_already_booked_row_is_not_tried_again(app, cancelled):
+    cancelled += [("ConditionalCheckFailed", "TransactionConflict"), ("None", "None")]
+    assert _send(app, _invoice()) == "applied"
+    assert len(cancelled) == 1
+
+
+def test_any_other_cancellation_is_an_error(app, cancelled):
+    cancelled += [("None", "ThrottlingError"), ("None", "None")]
+    assert app.handler(_event(_invoice()), None)["statusCode"] == 500
+    assert len(cancelled) == 1

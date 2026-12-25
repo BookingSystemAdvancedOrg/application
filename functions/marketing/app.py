@@ -10,7 +10,8 @@ TRIGGER:
     GET    /marketing/templates/{id}
     PUT    /marketing/templates/{id}                   same body; theme = {color?, background?} "#rrggbb"
     DELETE /marketing/templates/{id}
-    POST   /marketing/preview                          {template} -> {subject, html} (nothing sent)
+    POST   /marketing/preview                          {template, discount?} -> {subject, html} (nothing
+                                                       sent; discount: the box with a sample code)
     GET    /marketing/audience?type=&days=&locationId= how many subscribers an audience reaches
            (type=segment&exportId=: a Guest CRM segment export, guestCrm only)
     GET    /marketing/campaigns
@@ -316,9 +317,18 @@ def _render(snapshot, links, *, name="", unsubscribe_url="#"):
         postal_address=snapshot["postalAddress"])
 
 
+def _with_sample_code(template, discount):
+    """The campaign's code box with a sample code ("0" is not in the code
+    alphabet): it can never be used."""
+    if not discount:
+        return template
+    return m.with_code_block(template, "TEST-0000", offer.code_note(discount, offer.expires_at(discount["validDays"])))
+
+
 def _preview(ctx, event):
-    data = http.body(event, allowed={"template"})
-    template = m.validate_template(data.get("template") or {})
+    data = http.body(event, allowed={"template", "discount"})
+    template = _with_sample_code(m.validate_template(data.get("template") or {}),
+                                 offer.validate_campaign_discount(data.get("discount")))
     snapshot = _sender_snapshot(ctx, template)
     links = m.campaign_links(template, snapshot["siteUrl"], "forhandsvisning", "0" * 16, snapshot["siteQuery"])
     subject, _, html_body = _render(snapshot, links, name="Anna Andersson")
@@ -439,12 +449,7 @@ def _campaign_action(ctx, campaign, action, event):
         to = profile.get("email") if profile.get("tenantId") == ctx.tenant_id else None
         if not m.valid_email(to):
             raise ValueError("your account has no email address to send a test to")
-        template = _frozen_template(ctx, campaign)
-        discount = campaign.get("discount")
-        if discount:
-            # A sample code ("0" is not in the code alphabet): it can never be used.
-            template = m.with_code_block(template, "TEST-0000",
-                                         offer.code_note(discount, offer.expires_at(discount["validDays"])))
+        template = _with_sample_code(_frozen_template(ctx, campaign), campaign.get("discount"))
         snapshot = _sender_snapshot(ctx, template)
         links = m.campaign_links(template, snapshot["siteUrl"], m.slug(campaign["name"]), campaign["campaignId"],
                                  snapshot["siteQuery"])

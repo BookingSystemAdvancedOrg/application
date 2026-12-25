@@ -84,6 +84,15 @@ def test_test_send_shows_a_sample_code_that_can_never_be_used(env):
     (mail,) = outbox(env)
     assert "TEST-0000" in mail["text"] and "15 % på din nästa beställning" in mail["text"]
     assert offer.normalize_code("TEST-0000") is None
+
+
+def test_the_preview_shows_the_code_box(env):  # noqa: F811
+    fn = load("marketing")
+    html = body_of(admin(fn, "POST", "/marketing/preview", {"template": TEMPLATE, "discount": DISCOUNT}))["html"]
+    assert "TEST-0000" in html and "15 % på din nästa beställning, minst 200 kr" in html
+    assert "TEST-0000" not in body_of(admin(fn, "POST", "/marketing/preview", {"template": TEMPLATE}))["html"]
+    assert admin(fn, "POST", "/marketing/preview",
+                 {"template": TEMPLATE, "discount": {**DISCOUNT, "percent": 90}})["statusCode"] == 400
     assert env.table.scan()["Items"] and not [i for i in env.table.scan()["Items"] if i["SK"].startswith("CODE#")]
 
 

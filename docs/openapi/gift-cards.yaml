@@ -644,6 +644,15 @@ components:
         purchasedAt: *id003
         buyerEmail: *id003
         recipientName: *id003
+        refundFailed:
+          type: object
+          description: >-
+            The latest refund of this card that Stripe could not carry out (refund.failed). The restaurant pays
+            the buyer back another way. Absent when none.
+          properties:
+            refundId: *id003
+            amountOre: *id002
+            at: *id003
     GiftCardsList:
       type: object
       properties:

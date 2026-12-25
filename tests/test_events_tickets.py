@@ -41,7 +41,9 @@ class FakeStripe:
     def __init__(self):
         self.calls = []
         self.fail = False
+        self.refund_status = "succeeded"
         self.known_refunds = []  # what GET /v1/refunds answers (the 24 h lookup)
+        self.intents = {}  # PaymentIntents that can no longer be cancelled: id -> what Stripe answers
 
     def __call__(self, method, path, params=None, *, account=None, idempotency_key=None):
         self.calls.append({"method": method, "path": path, "params": params, "account": account,
@@ -54,12 +56,16 @@ class FakeStripe:
         if path == "/v1/payment_intents":
             pid = f"pi_{idempotency_key[-12:]}"
             return {"id": pid, "client_secret": f"{pid}_secret", "amount": params["amount"], **offers}
+        if path.endswith("/cancel") and path.split("/")[3] in self.intents:
+            raise stripe.StripeError(400, {"code": "payment_intent_unexpected_state"})
         if method == "GET" and path.startswith("/v1/payment_intents/"):
             pid = path.rsplit("/", 1)[-1]
+            if pid in self.intents:
+                return {"id": pid, "client_secret": f"{pid}_secret", **self.intents[pid]}
             return {"id": pid, "client_secret": f"{pid}_secret", "status": "requires_payment_method", **offers}
         if path.endswith("/cancel"):
             return {"id": path.split("/")[3], "status": "canceled"}
-        return {"id": f"re_{len(self.calls)}", "status": "succeeded"}
+        return {"id": f"re_{len(self.calls)}", "status": self.refund_status}
 
     def refunds(self):
         return [c for c in self.calls if c["path"] == "/v1/refunds" and c["method"] == "POST"]
@@ -775,6 +781,116 @@ def test_stripe_down_releases_the_hold(env):
     assert occ_row(env)["held"] == 0 and occ_row(env)["seatsLeft"] == 4
 
 
+def test_the_same_order_id_with_another_email_is_changed_retry(env):
+    published(env)
+    first = buy(env)[1]
+    status, body = buy(env, buyerEmail="annan@example.se")
+    assert (status, body["code"]) == (409, "changed_retry")
+    status, again = buy(env, buyerEmail=" SARA@example.SE ")
+    assert status == 200 and again["clientSecret"] == first["clientSecret"]
+    assert order_row(env)["buyerEmail"] == "sara@example.se" and occ_row(env)["held"] == 2
+
+
+FREE = [{"typeId": T1, "name": "Quiz", "priceOre": 0, "vatRate": 25}]
+
+
+def test_a_free_order_is_never_issued_twice(env):
+    published(env, ticketTypes=FREE)
+    assert buy(env)[0] == 200
+    status, body = buy(env, buyerEmail="annan@example.se")
+    assert (status, body["code"]) == (409, "free_tickets_sent") and "Kontakta restaurangen" in body["message"]
+    assert buy(env, buyerEmail="SARA@example.se")[0] == 200
+    assert len(tickets(env)) == 2 and occ_row(env)["sold"] == 2
+    assert env.mail.kinds() == ["events-tickets.tickets"]
+
+
+def test_a_free_order_that_stopped_halfway_is_finished_by_the_retry(env, monkeypatch):
+    published(env, ticketTypes=FREE)
+    real = env.api._issue
+
+    def busy(*args, **kwargs):
+        raise et.EventsError(409, "changed_retry")
+    monkeypatch.setattr(env.api, "_issue", busy)
+    assert buy(env)[0] == 409 and occ_row(env)["held"] == 2 and tickets(env) == []
+    monkeypatch.setattr(env.api, "_issue", real)
+    assert buy(env)[0] == 200 and len(tickets(env)) == 2
+    assert occ_row(env)["held"] == 0 and occ_row(env)["sold"] == 2
+
+
+# --- the guest changes a held order ---------------------------------------------------------------
+
+FIRST, SECOND = "01ORDERAAAAAAAAAAAAAAAAAAA", "01ORDERBBBBBBBBBBBBBBBBBBB"
+
+
+def two_seats(e):
+    published(e, occurrences=[{"startAt": START, "endAt": "2026-12-04T22:00:00Z", "capacity": 2}])
+    assert buy(e, qty=2)[0] == 200
+
+
+def test_changing_a_held_order_frees_its_seats_first(env):
+    two_seats(env)
+    pid = order_row(env)["paymentIntentId"]
+    assert buy(env, order_id=SECOND, qty=1)[1]["code"] == "sold_out"
+    assert buy(env, order_id=SECOND, qty=1, replacesOrderId=FIRST)[0] == 200
+    assert any(c["path"] == f"/v1/payment_intents/{pid}/cancel" and c["account"] == ACCT_A for c in env.stripe.calls)
+    assert order_row(env)["status"] == "expired"
+    assert occ_row(env)["held"] == 1 and occ_row(env)["seatsLeft"] == 1
+    # the same request sent again answers the new order and releases nothing more
+    assert buy(env, order_id=SECOND, qty=1, replacesOrderId=FIRST)[0] == 200 and occ_row(env)["held"] == 1
+
+
+def test_changing_a_held_order_frees_a_capped_type(env):
+    published(env, ticketTypes=[{"typeId": T1, "name": "Middag", "priceOre": 50000, "vatRate": 12, "capacity": 2}])
+    assert buy(env, qty=2)[0] == 200
+    assert buy(env, order_id=SECOND, qty=1)[1]["code"] == "type_sold_out"
+    assert buy(env, order_id=SECOND, qty=1, replacesOrderId=FIRST)[0] == 200
+    assert type_row(env)["held"] == 1 and type_row(env)["seatsLeft"] == 1
+
+
+@pytest.mark.parametrize("status", ["succeeded", "processing"])
+def test_an_order_that_is_paid_is_never_replaced(env, status):
+    two_seats(env)
+    env.stripe.intents[order_row(env)["paymentIntentId"]] = {"status": status, "amount": 179000}
+    assert buy(env, order_id=SECOND, qty=1, replacesOrderId=FIRST) == (
+        409, {"error": "previous_order_paid", "code": "previous_order_paid"})
+    assert order_row(env)["status"] == "pending" and occ_row(env)["held"] == 2
+    assert pay(env)["result"] == "issued"
+    assert buy(env, order_id=SECOND, qty=1, replacesOrderId=FIRST)[1]["code"] == "previous_order_paid"
+    assert occ_row(env)["sold"] == 2
+
+
+def test_an_order_is_not_replaced_while_stripe_does_not_answer(env):
+    two_seats(env)
+    env.stripe.fail = True
+    status, body = buy(env, order_id=SECOND, qty=1, replacesOrderId=FIRST)
+    assert (status, body["code"]) == (502, "stripe_unavailable")
+    assert order_row(env)["status"] == "pending" and occ_row(env)["held"] == 2
+
+
+@pytest.mark.parametrize("bad", ["01ORDERUNKNOWNAAAAAAAAAAAA", "x", 7, None, ["a"]])
+def test_an_unknown_replaced_order_is_ignored(env, bad):
+    published(env)
+    assert buy(env, replacesOrderId=bad)[0] == 200
+
+
+def test_another_restaurants_order_is_never_replaced(env):
+    two_seats(env)
+    assert create(env, claims=OWNER_B, loc=LOC_B, event_id=EB)[0] == 201
+    assert publish(env, event_id=EB, claims=OWNER_B, loc=LOC_B)[0] == 200
+    occ_b = f"{EB}-20261204T1800Z"
+    assert buy(env, order_id=SECOND, qty=1, occ=occ_b, loc=LOC_B, replacesOrderId=FIRST)[0] == 200
+    assert order_row(env)["status"] == "pending" and occ_row(env)["held"] == 2
+    assert not any(c["path"].endswith("/cancel") for c in env.stripe.calls)
+
+
+def test_a_replaced_order_needs_the_bot_check_first(env, monkeypatch):
+    two_seats(env)
+    monkeypatch.setenv("BOT_CHECK_ENFORCED", "true")
+    monkeypatch.setenv("SITE_WAF_SECRET", "site-waf-edge-secret")
+    assert buy(env, order_id=SECOND, qty=1, replacesOrderId=FIRST)[1]["code"] == "bot_check_failed"
+    assert order_row(env)["status"] == "pending" and occ_row(env)["held"] == 2
+
+
 # --- issue, webhook ------------------------------------------------------------------------------
 
 def test_webhook_issues_once_and_emails(env):
@@ -836,6 +952,149 @@ def test_hold_expiry_releases_and_late_payment(env):
     # the first guest's payment still arrives: no seats left, so the whole payment is refunded
     assert pay(env)["result"] == "refunded:sold_out"
     assert env.stripe.refunds()[-1]["key"] == "ticket-late-01ORDERAAAAAAAAAAAAAAAAAAA"
+
+
+def order_row(e, order_id="01ORDERAAAAAAAAAAAAAAAAAAA"):
+    return e.table.get_item(Key=et.order_key(TENANT_A, order_id))["Item"]
+
+
+def test_a_paid_hold_whose_webhook_never_came_is_issued_by_the_sweep(env):
+    published(env)
+    buy(env)
+    order = order_row(env)
+    assert int(order["ttl"]) == int((NOW + timedelta(minutes=15, days=7)).timestamp())  # Stripe repeats for 3 days
+    env.stripe.intents[order["paymentIntentId"]] = {"status": "succeeded", "amount": 179000}
+    env.clock.value = NOW + timedelta(minutes=16)
+    out = env.api.handler({"job": "sweep"})
+    assert (out["issued"], out["expired"]) == (1, 0)
+    assert len(tickets(env)) == 2 and order_row(env)["status"] == "paid" and "ttl" not in order_row(env)
+    assert occ_row(env)["sold"] == 2 and occ_row(env)["held"] == 0 and env.stripe.refunds() == []
+    assert env.mail.kinds() == ["events-tickets.tickets"]
+    assert pay(env)["result"] == "already_issued" and len(tickets(env)) == 2
+    assert env.api.handler({"job": "sweep"})["issued"] == 0
+
+
+def test_a_payment_still_processing_keeps_its_hold_for_an_hour(env):
+    published(env)
+    buy(env, qty=4)
+    pid = order_row(env)["paymentIntentId"]
+    env.stripe.intents[pid] = {"status": "processing", "amount": 358000}
+    env.clock.value = NOW + timedelta(minutes=74)
+    assert env.api.handler({"job": "sweep"})["expired"] == 0
+    assert order_row(env)["status"] == "pending" and occ_row(env)["held"] == 4
+    env.clock.value = NOW + timedelta(minutes=76)
+    assert env.api.handler({"job": "sweep"})["expired"] == 1
+    assert occ_row(env)["held"] == 0 and occ_row(env)["seatsLeft"] == 4
+
+
+def test_the_sweep_keeps_the_hold_while_stripe_does_not_answer(env):
+    published(env)
+    buy(env)
+    env.clock.value = NOW + timedelta(minutes=16)
+    env.stripe.fail = True
+    out = env.api.handler({"job": "sweep"})
+    assert (out["expired"], out["failed"]) == (0, 1) and occ_row(env)["held"] == 2
+
+
+def test_a_paid_hold_for_a_cancelled_occurrence_stays_until_the_refund_went_through(env, monkeypatch):
+    published(env)
+    buy(env)
+    pid = order_row(env)["paymentIntentId"]
+    env.stripe.intents[pid] = {"status": "succeeded", "amount": 179000}
+    env.table.update_item(Key=et.occ_key(TENANT_A, E1, "20261204T1800Z"), UpdateExpression="SET #s = :c",
+                          ExpressionAttributeNames={"#s": "status"}, ExpressionAttributeValues={":c": "cancelled"})
+    env.clock.value = NOW + timedelta(minutes=16)
+
+    def refunds_down(method, path, params=None, **kw):
+        if path == "/v1/refunds":
+            raise stripe.StripeUnavailable("down")
+        return env.stripe(method, path, params, **kw)
+    monkeypatch.setattr(stripe, "request", refunds_down)
+    assert env.api.handler({"job": "sweep"})["failed"] == 1
+    assert order_row(env)["status"] == "pending"  # still found by the next sweep
+    monkeypatch.setattr(stripe, "request", env.stripe)
+    env.api.handler({"job": "sweep"})
+    assert order_row(env)["status"] == "expired" and len(env.stripe.refunds()) == 1 and tickets(env) == []
+
+
+def test_a_payment_without_its_order_is_alarmed(env, caplog):
+    published(env)
+    buy(env)
+    order = order_row(env)
+    hook = {"hook": "stripe.event", "tenantId": TENANT_A, "type": "payment_intent.succeeded", "account": ACCT_A,
+            "object": {"id": order["paymentIntentId"], "amount": 100,
+                       "metadata": {"kind": "ticket", "tenantId": TENANT_A, "orderId": order["orderId"]}}}
+    assert env.api.handler(hook)["result"] == "ignored:mismatch"
+    env.table.delete_item(Key=et.order_key(TENANT_A, order["orderId"]))
+    assert env.api.handler(hook)["result"] == "ignored:unknown_order"
+    lines = [json.loads(r.getMessage()) for r in caplog.records if "PAID_TICKET_MISSING" in r.getMessage()]
+    assert [(ln["reason"], ln["orderId"], ln["tenantId"], ln["paymentIntent"], ln["amount"]) for ln in lines] == [
+        (reason, order["orderId"], TENANT_A, order["paymentIntentId"], 100) for reason in ("mismatch", "no_order")]
+
+
+def _conflicts(env, monkeypatch, times, code="TransactionConflict"):
+    """The next `times` transactions are cancelled because another write held a row. Returns the send count."""
+    from botocore.exceptions import ClientError
+    from shared import dynamo
+    client = dynamo.client()
+    real, left, sent = client.transact_write_items, [times], []
+
+    def write(**kwargs):
+        sent.append(kwargs)
+        if left[0]:
+            left[0] -= 1
+            raise ClientError({"Error": {"Code": "TransactionCanceledException"},
+                               "CancellationReasons": [{"Code": "None"}, {"Code": code}]}, "TransactWriteItems")
+        return real(**kwargs)
+    monkeypatch.setattr(client, "transact_write_items", write)
+    slept = []
+    monkeypatch.setattr(env.api.time, "sleep", slept.append)
+    env.slept = slept
+    return sent
+
+
+def test_a_checkout_that_collides_is_sent_again(env, monkeypatch):
+    published(env)
+    sent = _conflicts(env, monkeypatch, 4)
+    assert buy(env)[0] == 200 and occ_row(env)["held"] == 2
+    assert len(sent) == 5 and len(env.slept) == 4 and all(0 <= s <= 0.8 for s in env.slept)
+
+
+def test_a_checkout_that_keeps_colliding_is_changed_retry_never_sold_out(env, monkeypatch):
+    published(env)
+    sent = _conflicts(env, monkeypatch, 5)
+    status, body = buy(env)
+    assert (status, body["code"]) == (409, "changed_retry") and len(sent) == 5
+    assert occ_row(env)["held"] == 0 and buy(env)[0] == 200
+
+
+def test_a_late_payment_that_collides_is_never_refunded(env, monkeypatch):
+    published(env)
+    buy(env)
+    env.clock.value = NOW + timedelta(minutes=16)
+    env.api.handler({"job": "sweep"})
+    _conflicts(env, monkeypatch, 5)
+    with pytest.raises(et.Busy):  # a FunctionError: stripe-webhook answers 500 and Stripe sends it again
+        pay(env)
+    assert env.stripe.refunds() == [] and tickets(env) == []
+    assert pay(env)["result"] == "issued" and env.stripe.refunds() == []
+
+
+def test_a_failed_condition_is_not_sent_again(env, monkeypatch):
+    published(env)
+    sent = _conflicts(env, monkeypatch, 1, code="ConditionalCheckFailed")
+    assert buy(env)[1]["code"] == "type_sold_out"
+    assert len(sent) == 1 and env.slept == []
+
+
+def test_check_in_and_transaction_retries_do_not_multiply(env, monkeypatch):
+    sold(env)
+    env.clock.value = datetime(2026, 12, 4, 18, 10, tzinfo=timezone.utc)
+    _, send = _scans(env)
+    sent = _conflicts(env, monkeypatch, 5)
+    status, out = send()
+    assert (status, out["code"]) == (503, "check_in_busy")
+    assert len(sent) == 5 + 1  # the first scan's tries, then the other guest's
 
 
 def test_late_payment_with_free_seats_is_issued(env):
@@ -1255,6 +1514,160 @@ def test_cancel_occurrence_mass_refund_resumable(env):
     assert call(env, "POST", OCC + "/cancel", params=p, claims=OWNER_A,
                 body={"jobId": "01JOBBBBBBBBBBBBBBBBBBBBBB", "version": 2})[1]["code"] == "invalid_state"
     assert call(env, "GET", L + "/jobs/{jobId}", params={**jp, "locationId": LOC_B}, claims=OWNER_B)[0] == 404
+
+
+# --- a refund Stripe could not carry out ---------------------------------------------------------------
+
+REFUND_TX = "01TXREFUNDAAAAAAAAAAAAAAAA"
+
+
+def location_mail(address="kassan@resta.example"):
+    from shared import tenant as shared_tenant
+    boto3.resource("dynamodb", region_name=REGION).Table("test-location").put_item(
+        Item=location_row(TENANT_A, LOC_A, timezone="Europe/Stockholm", email=address))
+    shared_tenant.reset_caches()
+
+
+def refund_one(e, ticket_id, tx=REFUND_TX):
+    return call(e, "POST", L + "/tickets/{ticketId}/refund", params={"locationId": LOC_A, "ticketId": ticket_id},
+                body={"txId": tx, "reason": "Sjuk"}, claims=OWNER_A)
+
+
+def refund_failed(e, refund_id, amount=89500, account=ACCT_A, **meta):
+    return e.api.handler({"hook": "stripe.event", "hookVersion": 1, "tenantId": TENANT_A, "type": "refund.failed",
+                          "account": account, "object": {"id": refund_id, "amount": amount, "status": "failed",
+                                                         "metadata": {"kind": "ticket", "tenantId": TENANT_A,
+                                                                      "orderId": "01ORDERAAAAAAAAAAAAAAAAAAA",
+                                                                      **meta}}})
+
+
+def tx_row(e, tx=REFUND_TX):
+    return e.table.get_item(Key=et.tx_key(TENANT_A, tx))["Item"]
+
+
+def failure_mails(e):
+    return [c["notice"] for c in e.mail.calls if c["notice"]["kind"] == "events-tickets.refund-failed"]
+
+
+def test_a_ticket_refund_that_came_back_is_flagged_and_mailed_once(env, caplog):
+    location_mail()
+    ticket_id = sold(env)[0]["ticketId"]
+    assert refund_one(env, ticket_id)[0] == 200
+    refund_id = tx_row(env)["stripeRefundId"]
+    assert refund_failed(env, refund_id, account=ACCT_B, ticketId=ticket_id)["result"] == "ignored:account_mismatch"
+    assert refund_failed(env, refund_id, ticketId=ticket_id)["result"] == "flagged:refund_failed"
+    assert refund_failed(env, refund_id, ticketId=ticket_id)["result"] == "already_flagged"
+    (mail,) = failure_mails(env)
+    assert mail["to"] == "kassan@resta.example" and mail["replyTo"] is None
+    assert "895 kr" in mail["text"] and "Vinmiddag" in mail["subject"] and "Swish" in mail["text"]
+    order = call(env, "GET", L + "/{eventId}/orders", params={"locationId": LOC_A, "eventId": E1},
+                 claims=OWNER_A)[1]["orders"][0]
+    assert order["refundFailed"] == {"refundId": refund_id, "amountOre": 89500, "at": et.iso(NOW)}
+    ticket = env.table.get_item(Key=et.ticket_key(TENANT_A, ticket_id))["Item"]
+    assert ticket["status"] == "refunded" and occ_row(env)["sold"] == 1  # never given back
+    assert any(r.levelname == "ERROR" and "ticket.refund_failed" in r.getMessage() for r in caplog.records)
+
+
+def test_two_refunds_of_one_order_that_came_back_are_each_mailed_once(env):
+    location_mail()
+    first, second = [t["ticketId"] for t in sold(env)]
+    refund_one(env, first)
+    refund_one(env, second, "01TXREFUNDBBBBBBBBBBBBBBBB")
+    ids = [(tx_row(env)["stripeRefundId"], first), (tx_row(env, "01TXREFUNDBBBBBBBBBBBBBBBB")["stripeRefundId"], second)]
+    for refund_id, ticket_id in ids + ids:
+        refund_failed(env, refund_id, ticketId=ticket_id)
+    assert len(failure_mails(env)) == 2
+
+
+def test_a_failed_refund_mail_is_sent_by_the_next_delivery(env):
+    location_mail()
+    ticket_id = sold(env)[0]["ticketId"]
+    refund_one(env, ticket_id)
+    refund_id = tx_row(env)["stripeRefundId"]
+    env.mail.status = 500
+    with pytest.raises(RuntimeError):
+        refund_failed(env, refund_id, ticketId=ticket_id)
+    env.mail.status, env.mail.calls = 202, []
+    assert refund_failed(env, refund_id, ticketId=ticket_id)["result"] == "flagged:refund_failed"
+    assert len(failure_mails(env)) == 1
+
+
+def test_a_late_payment_refund_that_came_back_is_flagged_and_mailed(env):
+    location_mail()
+    published(env)
+    buy(env, qty=4)
+    env.clock.value = NOW + timedelta(minutes=16)
+    env.api.handler({"job": "sweep"})
+    buy(env, order_id="01ORDERLATERAAAAAAAAAAAAAA", qty=4)
+    with pytest.raises(RuntimeError):  # not recorded as refunded yet: Stripe delivers it again
+        refund_failed(env, "re_early", amount=358000)
+    assert pay(env)["result"] == "refunded:sold_out"
+    assert int(order_row(env)["ttl"]) > int((NOW + timedelta(days=45)).timestamp())  # a refund can fail weeks later
+    assert refund_failed(env, "re_late", amount=358000)["result"] == "flagged:refund_failed"
+    assert refund_failed(env, "re_late", amount=358000)["result"] == "already_flagged"
+    (mail,) = failure_mails(env)
+    assert "3580 kr" in mail["text"] and "sara@example.se" in mail["text"]  # this order is in no list in admin
+    assert order_row(env)["refundFailed"]["refundId"] == "re_late"
+
+
+def test_a_ticket_refund_stripe_answers_as_failed_is_sent_again_with_a_new_key(env):
+    location_mail()
+    ticket_id = sold(env)[0]["ticketId"]
+    env.stripe.refund_status = "failed"
+    assert refund_one(env, ticket_id)[1]["code"] == "stripe_unavailable"
+    assert et.pending_refunds()[0]["txId"] == REFUND_TX and "stripeRefundId" not in tx_row(env)
+    (refused,) = tx_row(env)["refusedRefundIds"]
+    # Stripe's own event for it is no news: the sweep still sends the refund, nobody pays by hand
+    assert refund_failed(env, refused, ticketId=ticket_id)["result"] == "ignored:tried_again"
+    env.stripe.refund_status = "succeeded"
+    assert env.api.handler({"job": "sweep"})["refunds"] == 1
+    assert [r["key"] for r in env.stripe.refunds()] == [f"ticket-refund-{ticket_id}", f"ticket-refund-{ticket_id}-r1"]
+    assert et.pending_refunds() == [] and failure_mails(env) == []
+    assert refund_failed(env, "re_other", ticketId=ticket_id)["result"] == "ignored:replaced"
+
+
+def test_a_late_refund_stripe_answers_as_failed_is_sent_again_with_a_new_key(env):
+    published(env)
+    buy(env, qty=4)
+    env.clock.value = NOW + timedelta(minutes=16)
+    env.api.handler({"job": "sweep"})
+    buy(env, order_id="01ORDERLATERAAAAAAAAAAAAAA", qty=4)
+    env.stripe.refund_status = "failed"
+    with pytest.raises(RuntimeError):
+        pay(env)
+    assert "lateRefundAt" not in order_row(env)
+    env.stripe.refund_status = "succeeded"
+    assert pay(env)["result"] == "refunded:sold_out"
+    late = "ticket-late-01ORDERAAAAAAAAAAAAAAAAAAA"
+    assert [r["key"] for r in env.stripe.refunds()] == [late, f"{late}-r1"]
+
+
+def _late_refund_answers(env, monkeypatch, **error):
+    published(env)
+    buy(env, qty=4)
+    env.clock.value = NOW + timedelta(minutes=16)
+    env.api.handler({"job": "sweep"})
+    buy(env, order_id="01ORDERLATERAAAAAAAAAAAAAA", qty=4)
+
+    def request(method, path, params=None, **kw):
+        if path == "/v1/refunds":
+            raise stripe.StripeError(400, error)
+        return env.stripe(method, path, params, **kw)
+    monkeypatch.setattr(stripe, "request", request)
+
+
+def test_a_late_payment_refunded_by_hand_in_stripe_is_done(env, monkeypatch):
+    _late_refund_answers(env, monkeypatch, code="charge_already_refunded")
+    assert pay(env)["result"] == "refunded:sold_out" and order_row(env)["lateRefundAt"]
+    assert pay(env)["result"] == "ignored:late_refunded"
+
+
+def test_a_late_refund_stripe_keeps_refusing_is_alarmed_once(env, monkeypatch, caplog):
+    _late_refund_answers(env, monkeypatch, code="balance_insufficient")
+    for _ in range(env.api.REFUND_MAX_REFUSED + 2):
+        with pytest.raises(RuntimeError):
+            pay(env)
+    assert len([r for r in caplog.records if r.levelname == "ERROR" and '"stuck"' in r.getMessage()]) == 1
 
 
 def test_full_refund_in_stripe_voids_and_own_refund_ignored(env):

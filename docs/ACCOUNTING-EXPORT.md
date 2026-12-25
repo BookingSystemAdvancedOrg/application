@@ -114,6 +114,10 @@ the card payments Booqy booked for all locations in the file with Stripe's
 own charges and refunds, and warns when they differ. Warnings appear in admin
 after the download and in the JSON.
 
+A refund is booked on its own day also when the order or visit is older than
+the period, up to 400 days before the period starts (the same for a no-show
+fee charged late).
+
 A day without anything is an empty entry (left out of the SIE and CSV files).
 Exporting a day again gives the same entries: everything is read from stored
 records and Stripe's balance transactions, which don't change for a past day.
@@ -155,6 +159,8 @@ listing; Visma API access is requested by e-mail.
 
 ## Still open
 
+- A refund of an order or visit dated more than 400 days before the period is
+  not in the file (the Stripe reconciliation warning shows the difference).
 - Guarantee fees refunded in several parts are booked on the last refund's
   day (the reservation keeps only the total and the last date).
 - Tips: tipping is not recorded by Booqy; if it is ever added it needs

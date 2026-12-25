@@ -12,6 +12,11 @@ The source is the table restored to a point in time, named
 differs was changed after the restore point and is left alone without --force.
 Nothing is ever deleted. Only the tables in ALLOWED_TABLES are accepted.
 
+The published layout is one unit: a mix of old and new rows stops the online
+booking. A location is only restored there when its remaining rows are untouched
+since the restore point and no layout change was waiting; otherwise its rows
+are counted as blocked, also with --force.
+
 Prints counts per item type only. Uses your current AWS credentials; check the
 account first:
     aws sts get-caller-identity
@@ -31,6 +36,8 @@ from botocore.exceptions import ClientError
 # that a copied row cannot send a message, move money or bring back a guest.
 ALLOWED_TABLES = tuple(f"{env}{name}" for env in ("", "dev-")
                        for name in ("menu", "live-layout-element", "published-layout-snapshot"))
+# Rows of one location that only work together.
+WHOLE_TABLES = ("published-layout-snapshot", "dev-published-layout-snapshot")
 # Short-lived rows of the running system, never brought back.
 TRANSIENT_PREFIXES = ("LOCK#", "CODELOCK#", "HOLD#", "COUNTER#")
 
@@ -49,6 +56,14 @@ def query_all(table, condition):
         if "LastEvaluatedKey" not in page:
             return
         request["ExclusiveStartKey"] = page["LastEvaluatedKey"]
+
+
+def _fits_whole(source, target, condition):
+    """The target holds only rows equal to the source's, and the source has no
+    layout change waiting (its one-time schedule does not come back)."""
+    old = {row["SK"]: row for row in query_all(source, condition)}
+    return (all(old.get(row["SK"]) == row for row in query_all(target, condition))
+            and not any("pendingVersion" in row for row in old.values()))
 
 
 def _put(target, row, current):
@@ -70,14 +85,15 @@ def _put(target, row, current):
 
 def restore(source, target, location_ids, prefix="", apply=False, force=False, now=None):
     """Counter of (item type, outcome). Outcomes: missing and overwrite are
-    written with apply; same, newer (kept) and transient never are; raced means
-    the target row changed while this ran."""
+    written with apply; same, newer (kept), transient and blocked never are;
+    raced means the target row changed while this ran."""
     now = time.time() if now is None else now
     counts = Counter()
     for location_id in location_ids:
         condition = Key("PK").eq(f"LOCATION#{location_id}")
         if prefix:
             condition &= Key("SK").begins_with(prefix)
+        blocked = target.name in WHOLE_TABLES and not _fits_whole(source, target, condition)
         for row in query_all(source, condition):
             kind = item_type(row["SK"])
             if row["SK"].startswith(TRANSIENT_PREFIXES) or ("ttl" in row and row["ttl"] <= now):
@@ -93,6 +109,8 @@ def restore(source, target, location_ids, prefix="", apply=False, force=False, n
                 outcome = "same"
             else:
                 outcome = "overwrite" if force else "newer"
+            if blocked and outcome != "same":
+                outcome = "blocked"
             if apply and outcome in ("missing", "overwrite") and not _put(target, row, current):
                 outcome = "raced"
             counts[kind, outcome] += 1
@@ -117,6 +135,8 @@ def main(argv=None):
         parser.error(f"--target must be one of: {', '.join(ALLOWED_TABLES)}")
     if not args.source.startswith(args.target + "-"):
         parser.error(f"--source must be a restored copy named {args.target}-<anything>")
+    if args.prefix and args.target in WHOLE_TABLES:
+        parser.error("--prefix cannot be used with the published layout: its rows only work together")
 
     dynamodb = boto3.resource("dynamodb")
     env = "dev-" if args.target.startswith("dev-") else ""
@@ -132,7 +152,7 @@ def main(argv=None):
     for (kind, outcome), number in sorted(counts.items()):
         print(f"{kind:24} {outcome:10} {number}")
     print("Now run again every guest erasure made after the restore point.")
-    return 1 if any(outcome == "raced" for _, outcome in counts) else 0
+    return 1 if any(outcome in ("raced", "blocked") for _, outcome in counts) else 0
 
 
 if __name__ == "__main__":

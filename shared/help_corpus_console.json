@@ -1967,6 +1967,19 @@
    "audience": "all"
   },
   {
+   "id": "components-DesktopAppCard:show-the-steps-again:button",
+   "kind": "element",
+   "route": "/settings",
+   "hash": "desktop-app",
+   "title": "Show the steps again",
+   "where": "Settings, You, App",
+   "text": "",
+   "highlight": [
+    "help:settings:desktop-app"
+   ],
+   "audience": "all"
+  },
+  {
    "id": "components-DesktopAppCard:add-to-home-screen:heading",
    "kind": "element",
    "route": "/settings",

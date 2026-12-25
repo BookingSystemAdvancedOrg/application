@@ -1467,7 +1467,7 @@
     "annat bord",
     "flytta beställning"
    ],
-   "answer": "Byter gästerna bord flyttar du beställningen. Köket och baren får det nya bordet på sina bongar.",
+   "answer": "Byter gästerna bord flyttar du beställningen. Köket och baren får det nya bordet på sina bongar. Du kan också ändra bordet på bokningen i Bokningar, då följer beställningen med.",
    "steps": [
     "Öppna Beställningar och fliken Bord.",
     "Tryck på bordets kort, sedan Mer och Flytta.",
@@ -3315,6 +3315,34 @@
      "id": "hjalp-open",
      "label": "Öppna Hjälp",
      "to": "/hjalp"
+    }
+   ],
+   "kind": "guide"
+  },
+  {
+   "id": "kontakta-booqy",
+   "route": "/hjalp",
+   "title": "Kontakta Booqy",
+   "audience": "all",
+   "keywords": [
+    "kontakta booqy",
+    "mejla booqy",
+    "support",
+    "kundtjänst"
+   ],
+   "answer": "Under Hjälp mejlar du Booqy.",
+   "steps": [
+    "Öppna Hjälp.",
+    "Tryck Kontakta Booqy."
+   ],
+   "actions": [
+    {
+     "id": "hjalp-kontakt-open",
+     "label": "Öppna Hjälp",
+     "to": "/hjalp",
+     "highlight": [
+      "hjalp:kontakt"
+     ]
     }
    ],
    "kind": "guide"
@@ -5709,6 +5737,18 @@
    "text": "",
    "highlight": [
     "text:Starta guiden"
+   ],
+   "audience": "all"
+  },
+  {
+   "id": "features-guide-HjalpPage:fragor-till-booqy:heading",
+   "kind": "element",
+   "route": "/hjalp",
+   "title": "Frågor till Booqy",
+   "where": "Hjälp",
+   "text": "",
+   "highlight": [
+    "help:hjalp:kontakt"
    ],
    "audience": "all"
   },

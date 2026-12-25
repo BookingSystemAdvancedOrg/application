@@ -66,6 +66,10 @@ beside this repo). The admin page title is "Personalliggare (under granskning)".
 - `Personalliggare.Corrected` carries `correctsSeq: 0` for a late registration
   (the contract field is a required int).
 
+- **Slow AWS calls:** this function gives up a silent AWS call after 5 s and
+  tries again (4 tries); boto3's own 60 s is longer than the function's 28 s
+  and ended in a bare 500. No answer at all is a 503 `service_unavailable`.
+
 ## Unverified
 
 - That the `Deny` resource policy blocks Update/Delete for the Lambda role and

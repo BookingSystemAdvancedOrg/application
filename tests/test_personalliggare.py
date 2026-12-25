@@ -19,6 +19,7 @@ from types import SimpleNamespace
 import boto3
 import botocore.client
 import pytest
+from botocore.exceptions import ReadTimeoutError
 from moto import mock_aws
 
 from shared import dynamo as shared_dynamo
@@ -203,6 +204,30 @@ def test_persons_list_is_owner_only_and_tenant_scoped(env):
     assert call(env, "GET", "/tenant/personalliggare/persons", as_=STAFF_A)[0] == 403
     status, body = call(env, "GET", "/tenant/personalliggare/persons", as_=OWNER_B)
     assert [p["personId"] for p in body["persons"]] == [P_B]
+
+
+def test_persons_with_only_the_required_fields_are_listed(env):
+    env.res.Table(STATE).put_item(Item={"PK": f"TENANT#{TENANT_A}", "SK": "PERSON#01PERSONOLDAAAAAAAAAAAAAA",
+                                        "tenantId": TENANT_A, "personId": "01PERSONOLDAAAAAAAAAAAAAA"})
+    status, body = call(env, "GET", "/tenant/personalliggare/persons")
+    old = next(p for p in body["persons"] if p["personId"] == "01PERSONOLDAAAAAAAAAAAAAA")
+    assert status == 200 and len(body["persons"]) == 4
+    assert (old["name"], old["locationIds"], old["active"], old["hasCode"]) == ("", [], True, False)
+
+
+def test_an_aws_call_that_never_answers_ends_before_the_function_is_killed(env):
+    config = shared_dynamo.table(STATE).meta.client.meta.config
+    tries = config.retries["total_max_attempts"]
+    assert tries > 1 and tries * config.read_timeout + (tries - 1) * config.connect_timeout < 28
+    assert shared_dynamo.client().meta.config.read_timeout == config.read_timeout
+
+
+def test_persons_list_answers_503_when_aws_stays_silent(env, monkeypatch):
+    def silent(*args, **kwargs):
+        raise ReadTimeoutError(endpoint_url="https://dynamodb")
+    monkeypatch.setattr(pl, "query_all", silent)
+    status, body = call(env, "GET", "/tenant/personalliggare/persons")
+    assert (status, body["code"]) == (503, "service_unavailable")
 
 
 def test_put_person_validation_version_and_isolation(env):

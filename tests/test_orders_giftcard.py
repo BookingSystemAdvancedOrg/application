@@ -15,8 +15,8 @@ from shared import orders as o
 from shared import stripe_client
 from shared import tenant as shared_tenant
 from tenant_support import TENANT_A, TENANT_TABLE
-from test_orders import (LOC_A, TODAY, body_of, env, paid_session, post_order, stored,  # env: fixture
-                         stripe_event, webhook)
+from test_orders import (LOC_A, TODAY, body_of, env, notify, order_record, paid_session,  # env, notify: fixtures
+                         post_order, set_location, stored, stripe_event, webhook)
 
 TOTAL = 2 * 12500 + 3550
 
@@ -412,3 +412,57 @@ def test_orders_without_a_gift_card_cancel_as_before(env, monkeypatch):
     (refund,) = env["stripe"].calls
     assert refund["params"]["payment_intent"] == "pi_1" and calls == []
     assert "giftCard" not in stored(env, created["orderId"])
+
+
+# --- the card was voided after it paid -------------------------------------------------------------
+
+def _void(request):
+    return {"ok": True, "reversedOre": 0, "code": "card_void"}
+
+
+def test_cancel_with_a_void_card_tells_the_restaurant_once_and_the_guest_the_truth(env, notify, monkeypatch):
+    module, ses, sns = notify
+    set_location(env, email="kok@roma.se")
+    oid, _ = _paid_gift_order(env, monkeypatch, 10000)
+    install_hook(monkeypatch, "gift-cards", "checkout.giftcard", _void)
+    staff, images = env["m"]["staff"], [stored(env, oid)]
+    update = staff._update_status
+
+    def lost(*args, **kwargs):
+        images.append(stored(env, oid))
+        raise o.InvalidState("changed_retry")
+    monkeypatch.setattr(staff, "_update_status", lost)
+    assert set_status(env, oid, "cancelled")["statusCode"] == 409  # the card part is recorded, the cancel is not
+    monkeypatch.setattr(staff, "_update_status", update)
+    result = body_of(set_status(env, oid, "cancelled"))
+    images.append(stored(env, oid))
+    assert result["status"] == "cancelled"
+    assert result["giftCard"]["refundedOre"] == 0 and result["giftCard"]["unreturnedOre"] == 10000
+
+    ses.calls.clear(), sns.calls.clear()
+    records = [order_record(new, old=old) for old, new in zip(images, images[1:])]
+    assert module.handler({"Records": records}, None) == {"batchItemFailures": []}
+    to_staff, to_guest = ses.calls
+    assert to_staff["Destination"]["ToAddresses"] == ["kok@roma.se"]
+    assert "Betala tillbaka 100 kr" in to_staff["Message"]["Subject"]["Data"]
+    text = to_staff["Message"]["Body"]["Text"]["Data"]
+    assert "100 kr" in text and "spärrat" in text and "anna@example.se" not in text
+    text = to_guest["Message"]["Body"]["Text"]["Data"]
+    assert "100 kr av restaurangen direkt till dig" in text and "till ditt presentkort" not in text
+
+
+def test_the_guests_page_says_the_restaurant_pays_back(env, monkeypatch):
+    giftcards_on(env)
+    install_hook(monkeypatch, "gift-cards", "checkout.giftcard", reserve(TOTAL))
+    body = body_of(post_order(env, giftCardCode="ABCD"))
+    install_hook(monkeypatch, "gift-cards", "checkout.giftcard", _void)
+    set_status(env, body["orderId"], "cancelled")
+    page = body_of(env["m"]["get"].handler(status_event(body["orderId"], body["statusToken"]), None))
+    assert page["refundIssue"] is True and "giftCard" not in page
+
+
+def test_a_normal_cancel_owes_the_guest_nothing(env, monkeypatch):
+    oid, _ = _paid_gift_order(env, monkeypatch, 10000)
+    result = body_of(set_status(env, oid, "cancelled"))
+    assert "unreturnedOre" not in result["giftCard"] and "refundIssue" not in result
+    assert stored(env, oid)["notice"]["type"] == "order_cancelled"

@@ -11773,7 +11773,8 @@ components:
         refundIssue:
           type: boolean
           description: >-
-            A refund came back to the restaurant (refund.failed); the
+            A refund came back to the restaurant (refund.failed), or the
+            gift card of a cancelled order is void; the
             restaurant pays the guest back another way. No amounts.
         paidLate:
           type: boolean
@@ -11837,6 +11838,16 @@ components:
               description: What an owner refund can still give back (card part, öre).
             giftCard:
               type: object
+              properties:
+                last4: {type: string}
+                debitedOre: {type: integer}
+                refundedOre: {type: integer}
+                refundedAt: {type: string, format: date-time}
+                unreturnedOre:
+                  type: integer
+                  description: >-
+                    The order was cancelled but its gift card is void: the
+                    restaurant pays this part (öre) back by hand.
             refundFailed:
               type: array
               items:

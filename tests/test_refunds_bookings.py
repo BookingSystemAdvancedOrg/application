@@ -162,6 +162,20 @@ def test_a_failed_fee_refund_is_listed_once_and_mailed_to_the_restaurant(g, hook
     assert payment["refundedAmount"] == 30000 and len(stored(g, rid)["refundFailed"]) == 1
 
 
+def test_a_refund_event_from_before_the_failure_delivered_after_it_counts_nothing_twice(g, hook):
+    rid = charged(g)
+    body_of(staff_payment(g, rid, action="refund", amount=20000))
+    hook({**stripe_event("refund.failed", failed_refund(g, rid)), "created": 1_800_000_000})
+    charge = {"payment_intent": stored(g, rid)["payment"]["paymentIntentId"], "amount_refunded": 20000,
+              "metadata": {"reservationId": rid, "locationId": LOC_A}}
+    late = {**stripe_event("charge.refunded", charge), "created": 1_799_999_000}
+    assert body_of(hook(late))["result"] == "already_recorded"
+    assert stored(g, rid)["payment"]["refundedAmount"] == 20000
+    again = {**stripe_event("charge.refunded", charge), "created": 1_800_000_900}  # the owner tried in the Dashboard
+    assert body_of(hook(again))["result"] == "recorded"
+    assert stored(g, rid)["payment"]["refundedAmount"] == 40000
+
+
 def test_a_failed_refund_of_another_payment_or_restaurant_changes_nothing(g, hook):
     rid = charged(g)
     other = stripe_event("refund.failed", failed_refund(g, rid, payment_intent="pi_other"))

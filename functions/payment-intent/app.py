@@ -366,7 +366,7 @@ def _give_back(order_id, reverse):
         except feature_hooks.HookFailed as exc:
             failure = exc
     logger.warning(json.dumps({"giftCard": "reverse_left_to_nightly", "orderId": order_id,
-                             "code": getattr(failure, "code", None) or "hook_failed"}))
+                               "code": getattr(failure, "code", None) or "hook_failed"}))
     raise failure
 
 

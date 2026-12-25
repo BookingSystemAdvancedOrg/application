@@ -934,16 +934,18 @@ def refund(item, amount, now, actor, *, reason=None, notify=True):
     return item
 
 
-def record_stripe_refund(item, amount_refunded, now):
+def record_stripe_refund(item, amount_refunded, now, sent=None):
     """charge.refunded on the fee's PaymentIntent. Returns the result string.
     A failed refund stays in our total while Stripe drops it from
-    amount_refunded, so it is added back before comparing."""
-    failed = sum(int(e.get("amount") or 0) for e in item.get("refundFailed") or [])
+    amount_refunded, so it is added back before comparing. An event Stripe
+    made (`sent`) before the failure and delivers after it still has it in."""
+    sent = r.iso(sent or now)
+    failed = sum(int(e.get("amount") or 0) for e in item.get("refundFailed") or [] if e["at"] <= sent)
     _, result = refunds.from_stripe(_Fees(item), item, int(amount_refunded or 0) + failed, now)
     return result
 
 
-def record_refund_failure(item, refund, now):
+def record_refund_failure(item, refund, now, sent=None):
     """refund.failed on the fee's PaymentIntent: Stripe took the refund and
     could not carry it out (a closed card). As for orders
     (order_payments.record_refund_failure) the refund stays recorded, the
@@ -953,7 +955,7 @@ def record_refund_failure(item, refund, now):
     refund_id = refund.get("id")
     if not isinstance(refund_id, str) or not refund_id.startswith("re_"):
         return "ignored"
-    failed = {"refundId": refund_id, "amount": int(refund.get("amount") or 0), "at": r.iso(now)}
+    failed = {"refundId": refund_id, "amount": int(refund.get("amount") or 0), "at": r.iso(sent or now)}
     entry = r.history_entry("refund_failed", "stripe", now, amount=failed["amount"],
                             reason=refund.get("failure_reason"))
     try:

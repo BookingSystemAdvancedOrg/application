@@ -88,6 +88,26 @@ def test_two_posts_racing_into_the_transaction_make_one_booking(env, monkeypatch
     assert len(rows(env, "RESERVATION#")) == 1
 
 
+def test_the_first_post_still_being_written_is_waited_for(env, monkeypatch):
+    """DynamoDB refuses the second transaction while the first is in flight:
+    its booking is there a moment later, never a table_taken for staff's own booking."""
+    create, answers = env["m"]["create"], []
+    real = create._book
+
+    def refused(*args, **kwargs):
+        raise shared_r.Conflict("table_taken")
+
+    def commits_now(seconds):
+        monkeypatch.setattr(create, "_book", real)
+        answers.append(staff_booking(env, requestId=REQUEST))
+
+    monkeypatch.setattr(create, "_book", refused)
+    monkeypatch.setattr(create.time, "sleep", commits_now)
+    second = staff_booking(env, requestId=REQUEST)
+    assert second["statusCode"] == 201
+    assert body_of(second)["reservationId"] == body_of(answers[0])["reservationId"]
+
+
 def test_a_replay_sends_no_second_card_link(gs):
     first = sms_book(gs, requestId=REQUEST)[1]
     assert first["status"] == "pending"

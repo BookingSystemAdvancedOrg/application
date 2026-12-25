@@ -211,7 +211,7 @@ def _set_status(event, ctx, item):
         return updated
     if wanted == "arrived" and current == r.ARRIVED and departure.has_left(item):
         # Pressed "Har gått" by mistake: back at the table, if it is still free.
-        ops, updated = departure.come_back(item, ctx.tenant_id, ctx.sub, now)
+        ops, updated = departure.come_back(item, ctx.sub, now, ctx.location)
         r.transact(ops)
         return updated
     if wanted == "arrived":
@@ -224,7 +224,7 @@ def _set_status(event, ctx, item):
             # tables weren't given away meanwhile - the holds come back.
             if now >= ends:
                 raise r.InvalidState("already_ended")
-            retake = departure.retake_holds(item, ctx.tenant_id) if item.get("holdsReleased") else None
+            retake = departure.retake_holds(item, now, ctx.location) if item.get("holdsReleased") else None
             return _status_update(item, r.ARRIVED, ctx.sub, now, retake=retake, reason=reason)
         return _status_update(item, r.ARRIVED, ctx.sub, now, reason=reason)
     if wanted == "reserved":
@@ -361,14 +361,9 @@ def _extend(ctx, item, end_time, override, now):
 
     tables = item.get("tableIds") or []
     versions = r.read_lock_versions(location_id, date_str, tables)
-    for occupancy in availability.query_occupancies(location_id, date_str):
-        details = availability.validate_occupancy(occupancy, location_id, date_str)
-        if (details["tableId"] in tables
-                and occupancy.get("reservationId") != item["reservationId"]
-                and availability.intervals_overlap(start, end, details["startMinute"], details["endMinute"])):
-            raise r.Conflict("table_taken")
-
     new_end = f"{end // 60:02d}:{end % 60:02d}"
+    if departure.taken_from(item, tables, now, ctx.location, end_time=new_end) is not None:
+        raise r.Conflict("table_taken")
     ops = r.lock_updates(location_id, date_str, versions)
     for t in tables:
         ops.append({"Delete": {

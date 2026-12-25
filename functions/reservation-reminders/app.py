@@ -171,8 +171,9 @@ def is_due(item, now, hours, zone):
     except (KeyError, TypeError, ValueError):
         return False
     due = starts - timedelta(hours=hours)
-    return (_daytime(now, zone) and _send_from(due, starts, zone) <= now <= starts - _MIN_LEAD
-            and told <= due)
+    send_from = _send_from(due, starts, zone)
+    # Told after the evening's last run began: that message was the reminder.
+    return _daytime(now, zone) and send_from <= now <= starts - _MIN_LEAD and told <= min(due, send_from)
 
 
 def _mark(item, now):

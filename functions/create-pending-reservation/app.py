@@ -201,6 +201,7 @@ import json
 import logging
 import os
 import re
+import time
 from datetime import timedelta
 
 import boto3
@@ -243,6 +244,7 @@ _MANUAL_FIELDS = (_ONLINE_FIELDS - {"acceptTerms", "marketingOptIn", "turnstileT
 # click) gets the booking the first one made, for this long.
 _REQUEST_ID = re.compile(r"[0-9a-f]{32}")
 REQUEST_TTL = timedelta(hours=24)
+REQUEST_WAIT_SECONDS = 0.3
 # Where a phone guest lands after the Stripe page when the site's address is unknown.
 FALLBACK_RETURN_URL = "https://booqy.se"
 # Online booking attempts: (max attempts, window seconds) per client.
@@ -362,8 +364,12 @@ def _create(event, *, staff, lambda_context=None):
             return _book(ctx, location_id, now, staff=True, guarantee_mode=mode, lambda_context=lambda_context,
                          request=request, **booking)
         except r.Conflict:
-            # The same post in parallel took the table: its booking is the answer.
+            # The same post in parallel took the table: its booking is the answer,
+            # a moment later when that one is still being written.
             replay = _replayed_request(request)
+            if request and not replay:
+                time.sleep(REQUEST_WAIT_SECONDS)
+                replay = _replayed_request(request)
             if replay:
                 return replay
             raise

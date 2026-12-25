@@ -709,7 +709,7 @@ def _booking_move_ops(location_id, ctx, original, target, tables, now):
     # A held table that is no longer in the floor plan keeps its id and counts no seats.
     after = [by_id.get(x) or {"tableId": x, "label": x, "seats": 0} for x in sorted(keep)]
     try:
-        return departure.move_table(item, left, after, ctx.sub, now, ctx.tenant_id, ctx.location)
+        return departure.move_table(item, left, after, ctx.sub, now, ctx.location)
     except departure.TableBooked as exc:
         raise t.TabError("table_taken", message=f"{t.table_title(target['label'])} är upptaget från {exc.clock}. "
                                                 "Välj ett annat bord.") from None
@@ -798,7 +798,7 @@ def _return_ops(location_id, ctx, tab, now):
     if not item or item.get("status") != reservations.ARRIVED or not item.get(departure.LEFT_BY_TAB):
         return []
     try:
-        return departure.come_back(item, ctx.tenant_id, ctx.sub, now)[0]
+        return departure.come_back(item, ctx.sub, now, ctx.location)[0]
     except (reservations.Conflict, reservations.InvalidState,
             availability.AvailabilityConflict, availability.AvailabilityServiceFailure):
         logger.warning(json.dumps({"tableOrder": "reopen_without_guest", "tabId": tab["tabId"]}), exc_info=True)
@@ -821,7 +821,7 @@ def _guest_move(event, location_id, ctx, reservation_id, action):
         if leaving:
             ops = departure.leave(item, ctx.sub, now)[0]
         else:
-            ops = departure.come_back(item, ctx.tenant_id, ctx.sub, now)[0]
+            ops = departure.come_back(item, ctx.sub, now, ctx.location)[0]
         reservations.transact([*ops, t.state_op(location_id)])
     except reservations.InvalidState:
         raise t.TabError("table_not_seated") from None

@@ -81,7 +81,33 @@ def leave(item, actor, now, *, tab_id=None):
     return ops, _after(item, entry, actor, now, **changes)
 
 
-def move_table(item, dropped, tables, actor, now, tenant_id, location):
+def taken_from(item, table_ids, now, location, *, end_time=None, before_start=False):
+    """The minute another booking or block takes one of ``table_ids`` from,
+    between now and the booking's end (``end_time`` when that is about to
+    change), or None. What ended earlier stops nobody. ``before_start``: also
+    the time from now to a start still ahead (a party that sat down early)."""
+    location_id, date_str = item["locationId"], item["date"]
+    first, last = item["startTime"], end_time or item["endTime"]
+    end = availability.minute_of_day(last)
+    local = orders.local_now(location, now)
+    today = local.date().isoformat()
+    start = 0 if today < date_str else 24 * 60 if today > date_str else local.hour * 60 + local.minute
+    if not before_start:
+        start = max(start, availability.minute_of_day(first))
+    taken = []
+    for row in availability.query_occupancies(location_id, date_str):
+        other = availability.validate_occupancy(row, location_id, date_str)
+        if other["tableId"] not in table_ids or row.get("reservationId") == item["reservationId"]:
+            continue
+        # The same start and end is the same row key: it cannot be written next to it, even afterwards.
+        same_row = row["SK"].split("#")[2] == f"{first}-{last}"
+        if same_row or (start < end and availability.intervals_overlap(
+                start, end, other["startMinute"], other["endMinute"])):
+            taken.append(other["startMinute"])
+    return min(taken, default=None)
+
+
+def move_table(item, dropped, tables, actor, now, location):
     """Transaction items that move a seated booking's table hold: ``dropped``
     (a table id or None) is given back, ``tables`` ([{tableId, label, seats}])
     are its tables afterwards. The booking keeps its own start and end, but a
@@ -91,18 +117,9 @@ def move_table(item, dropped, tables, actor, now, tenant_id, location):
     new = [x["tableId"] for x in tables]
     added = [x for x in new if x not in old]
     versions = r.read_lock_versions(location_id, date_str, sorted({*added, *([dropped] if dropped else [])}))
-    availability.set_tenant(tenant_id)
-    local = orders.local_now(location, now)
-    past = local.date().isoformat() > date_str
-    start = 24 * 60 if past else max(local.hour * 60 + local.minute, availability.minute_of_day(item["startTime"]))
-    end = availability.minute_of_day(item["endTime"])
-    taken = [x["startMinute"] for x in (
-        availability.validate_occupancy(row, location_id, date_str)
-        for row in (availability.query_occupancies(location_id, date_str) if start < end else [])
-        if row.get("reservationId") != item["reservationId"])
-        if x["tableId"] in added and availability.intervals_overlap(start, end, x["startMinute"], x["endMinute"])]
-    if taken:
-        raise TableBooked(min(taken))
+    taken = taken_from(item, added, now, location, before_start=True)
+    if taken is not None:
+        raise TableBooked(taken)
     seats = sum(int(x["seats"]) for x in tables)
     entry = r.history_entry("edited", actor, now, fields=["tableIds"], previousTableIds=list(old), tableIds=new)
     return [
@@ -116,27 +133,18 @@ def move_table(item, dropped, tables, actor, now, tenant_id, location):
     ]
 
 
-def retake_holds(item, tenant_id):
+def retake_holds(item, now, location):
     """Transaction items that put a released booking's table holds back.
-    r.Conflict("table_taken") if a table was given away for an overlapping
-    time meanwhile."""
+    r.Conflict("table_taken") if a table was given away meanwhile for a time
+    that is not over."""
     location_id, date_str = item["locationId"], item["date"]
     tables = item.get("tableIds") or []
     versions = r.read_lock_versions(location_id, date_str, tables)
-    availability.set_tenant(tenant_id)
-    start = availability.minute_of_day(item["startTime"])
-    end = availability.minute_of_day(item["endTime"])
-    for occupancy in availability.query_occupancies(location_id, date_str):
-        details = availability.validate_occupancy(occupancy, location_id, date_str)
-        if (
-            details["tableId"] in tables
-            and occupancy.get("reservationId") != item["reservationId"]
-            and availability.intervals_overlap(start, end, details["startMinute"], details["endMinute"])
-        ):
-            raise r.Conflict("table_taken")
+    if taken_from(item, tables, now, location) is not None:
+        raise r.Conflict("table_taken")
     return r.lock_updates(location_id, date_str, versions) + r.hold_items(
         location_id, date_str, item["startTime"], item["endTime"], tables,
-        item["reservationId"], r.parse_iso(item["endsAt"]),
+        item["reservationId"], r.parse_iso(item["endsAt"]), now=now,
     )
 
 
@@ -160,15 +168,15 @@ def touch(item):
     }
 
 
-def come_back(item, tenant_id, actor, now):
+def come_back(item, actor, now, location):
     """Undo ``leave``: (transaction items, the booking afterwards). Raises
     r.Conflict("table_taken") when the table has been booked again."""
     if item.get("status") != r.ARRIVED or not has_left(item):
         raise r.InvalidState("not_left")
-    if now >= r.parse_iso(item["endsAt"]) + timedelta(minutes=t.ARRIVED_GRACE_MINUTES):
+    if now >= r.stay_ends_at(item, location, r.parse_iso(item["endsAt"])) + timedelta(minutes=t.ARRIVED_GRACE_MINUTES):
         raise r.InvalidState("already_ended")
     entry = r.history_entry("returned", actor, now)
-    ops = retake_holds(item, tenant_id)
+    ops = retake_holds(item, now, location)
     ops.append(_booking_update(item, actor, now, entry, condition=f"attribute_exists({LEFT_AT})",
                                removes=(LEFT_AT, LEFT_BY_TAB, "holdsReleased")))
     back = _after(item, entry, actor, now)

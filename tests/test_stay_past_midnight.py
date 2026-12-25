@@ -6,6 +6,7 @@ from decimal import Decimal
 
 import pytest
 
+from shared import departure
 from shared import reservations as r
 from shared import table_auto_free as auto
 from shared import table_orders as t
@@ -95,3 +96,12 @@ def test_a_closed_evening_or_a_day_and_night_restaurant(env):
 def test_a_night_when_the_clocks_change_ends_at_closing_time(env, day, ends, closing):
     item = drop_in(env, day, ends)
     assert r.stay_ends_at(item, open_hours("18:00", "03:00"), ends) == closing
+
+
+def test_leaving_by_mistake_is_undone_as_long_as_the_stay_can_last(env):
+    late = open_hours("18:00", "04:00")
+    item = {**drop_in(env), "leftAt": t.iso(utc(20, 1, 30)), "holdsReleased": True}
+    ops, back = departure.come_back(item, "sub", utc(20, 1, 35), late)  # 02:35 local
+    assert ops and "leftAt" not in back
+    with pytest.raises(r.InvalidState):
+        departure.come_back(item, "sub", utc(20, 1, 35), open_hours("18:00", "23:00"))

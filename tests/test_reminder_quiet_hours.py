@@ -82,3 +82,10 @@ def test_runs_that_drift_never_miss_the_evening(env, monkeypatch):
         item = {"status": "reserved", "customerEmail": "g@example.se", "createdAt": "2026-09-01T00:00:00Z",
                 "bookedFor": r.iso(local("2026-09-20", "08:00"))}
         assert any(module.is_due(item, now, 2, STOCKHOLM) for now in runs)
+
+
+@pytest.mark.parametrize("clock, expected", [("20:30", "19 20:45"), ("20:50", None)])
+def test_booked_in_the_last_run_of_the_evening_gives_no_reminder_minutes_later(env, monkeypatch, clock, expected):
+    created = local("2026-09-19", clock)
+    assert sent_at(env, monkeypatch, 2, local("2026-09-20", "08:00"), local("2026-09-19", "20:30"),
+                   created=created) == expected

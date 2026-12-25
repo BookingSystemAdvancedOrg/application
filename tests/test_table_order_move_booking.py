@@ -133,3 +133,44 @@ def test_the_booking_changed_meanwhile_is_not_overwritten(env, monkeypatch):
     status, body = move(env, tab, "t2")
     assert status == 409 and body["error"] == "changed_retry"
     assert booking(env)["tableIds"] == ["t3"]
+
+
+def test_a_party_that_sat_down_early_does_not_take_a_table_booked_before_its_start(env):
+    """In at 18:00 for 19:00: the target must be free from now, not from 19:00."""
+    tab = seated(env)
+    start = NOW + timedelta(hours=1)
+    env.res.Table(RESERVATION).put_item(Item={
+        **booking(env), "startTime": "19:00", "endTime": "21:00", "bookedFor": t.iso(start),
+        "endsAt": t.iso(start + timedelta(hours=2))})
+    hold(env, "t2", "e" * 32, start="18:30", end="19:00")
+    status, body = move(env, tab, "t2")
+    assert status == 409 and body["message"] == "Bord 2 är upptaget från 18:30. Välj ett annat bord."
+
+
+def test_a_party_in_before_midnight_for_a_start_after_it(env):
+    env.clock["now"] = NOW - timedelta(days=1) + timedelta(hours=5)  # 23:00 the evening before
+    item = booking(env)
+    ops = env.app.departure.move_table  # the date in the booking is tomorrow's
+    hold(env, "t2", "e" * 32, start="17:00", end="18:00")
+    with pytest.raises(env.app.departure.TableBooked) as taken:
+        ops(item, "t3", [{"tableId": "t2", "label": "2", "seats": 4}], "sub", env.clock["now"],
+            {"timezone": "Europe/Stockholm"})
+    assert taken.value.clock == "17:00"
+
+
+def test_after_the_partys_end_a_row_with_the_same_times_says_so(env):
+    """The same start and end is the same row key: say why, never an endless changed_retry."""
+    tab = seated(env)
+    env.clock["now"] = NOW + timedelta(hours=2)
+    hold(env, "t2", "e" * 32)
+    status, body = move(env, tab, "t2")
+    assert status == 409 and body["error"] == "table_taken"
+
+
+def test_leaving_and_reopening_past_a_booking_that_had_ended_when_they_moved(env):
+    tab = seated(env)
+    hold(env, "t2", "e" * 32, start="16:00", end="17:45")
+    moved = move(env, tab, "t2")[1]["tab"]
+    assert close_tab(env, moved)[0] == 200
+    assert call(env, "POST", f"{tab['tabId']}/reopen", {"requestId": rid()})[0] == 200
+    assert ("t2", BOOKED) in holds(env) and "leftAt" not in booking(env)

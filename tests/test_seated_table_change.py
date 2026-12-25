@@ -2,7 +2,8 @@
 
 from datetime import datetime, timezone
 
-from test_reservations import RESERVATION_TABLE, body_of, edit, env, guest_booking, set_status, stored_item  # noqa: F401
+from test_reservations import (DAY, LOC_A, RESERVATION_TABLE, body_of, edit, env, guest_booking, set_status,  # noqa: F401
+                               stored_item)
 
 
 def seated(env):
@@ -36,3 +37,20 @@ def test_a_guest_who_left_does_not_change_table(env):
     # As closing the order does (shared/departure.py leave).
     env["res"].Table(RESERVATION_TABLE).put_item(Item={**stored_item(env, rid), "leftAt": "2026-09-20T16:05:00Z"})
     assert body_of(edit(env, rid, {"tableIds": ["table-c"]}))["error"] == "guest_left"
+
+
+def put_block(env, table, start, end):
+    """Another party's row on the table."""
+    env["res"].Table("test-occupancy").put_item(Item={
+        "PK": f"LOCATION#{LOC_A}", "SK": f"SLOT#{DAY}#{start}-{end}#{table}", "reservationId": "e" * 32, "ttl": 1900000000})
+
+
+def test_a_seated_guest_is_extended_past_a_booking_that_ended_before(env):
+    """After Flytta the new table may carry a booking that was over by then."""
+    rid = seated(env)
+    env["clock"].value = datetime(2026, 9, 20, 16, 40, tzinfo=timezone.utc)  # 18:40
+    table = stored_item(env, rid)["tableIds"][0]
+    put_block(env, table, "17:00", "18:30")
+    assert edit(env, rid, {"endTime": "20:15", "overrideRule": True})["statusCode"] == 200
+    put_block(env, table, "20:15", "22:00")
+    assert body_of(edit(env, rid, {"endTime": "20:30", "overrideRule": True}))["error"] == "table_taken"

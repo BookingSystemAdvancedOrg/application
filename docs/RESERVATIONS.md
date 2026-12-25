@@ -110,7 +110,8 @@ the item: the link SMS promised it; Nordic numbers only). `notifications.reminde
 (`timeChangedAt`) inside that window get none (the guest was just told), and
 nothing within 1 h of the start. Reminders go out 09:00-21:00 local time: one
 due in the night waits until 09:00, or goes before 21:00 the evening before
-when the booking starts before 10:00. A reminder is claimed with one conditional update (`reminderSentAt`),
+when the booking starts before 10:00 (not when the guest was told after that
+evening's last run began). A reminder is claimed with one conditional update (`reminderSentAt`),
 so overlapping runs never send twice; a move clears it. Restaurant emails go
 to the location's email unless `notifications.staffEmails` is false.
 
@@ -586,7 +587,7 @@ the admin's Inställningar > Profil "Bokningstid"):
 - `gracePeriodHours` must stay shorter than the shortest booking length.
 - Availability slots carry `durationMinutes`, `extendable` and `ruleName`;
   so do the hold and the guest view. Manual blocks (block-table) take the
-  same length as a booking starting then.
+  same length as a booking starting then, to midnight stored as 23:59 too.
 
 ## Online table rules
 

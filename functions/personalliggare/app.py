@@ -57,9 +57,10 @@ logger.setLevel(logging.INFO)
 
 # boto3 waits 60 s for an answer by default, longer than this function may run
 # (28 s): one stalled connection ended as a killed function and a bare 500.
-# Now the call is tried again, and if AWS stays silent the caller gets a 503.
+# Now the call is tried again, and if AWS stays silent the caller gets a 503:
+# 4 tries of 4 s and up to 7 s of waits between them leave time to answer.
 _session = botocore.session.get_session()
-_session.set_default_client_config(Config(connect_timeout=2, read_timeout=5,
+_session.set_default_client_config(Config(connect_timeout=2, read_timeout=4,
                                           retries={"mode": "standard", "total_max_attempts": 4}))
 boto3.setup_default_session(botocore_session=_session)
 

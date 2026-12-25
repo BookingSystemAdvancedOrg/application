@@ -218,7 +218,9 @@ def test_persons_with_only_the_required_fields_are_listed(env):
 def test_an_aws_call_that_never_answers_ends_before_the_function_is_killed(env):
     config = shared_dynamo.table(STATE).meta.client.meta.config
     tries = config.retries["total_max_attempts"]
-    assert tries > 1 and tries * config.read_timeout + (tries - 1) * config.connect_timeout < 28
+    waits = sum(2 ** n for n in range(tries - 1))  # the longest backoff: 1, 2, 4 s
+    assert tries > 1 and config.connect_timeout < config.read_timeout
+    assert tries * config.read_timeout + waits <= 28 - 5  # room for the calls before it and the answer
     assert shared_dynamo.client().meta.config.read_timeout == config.read_timeout
 
 

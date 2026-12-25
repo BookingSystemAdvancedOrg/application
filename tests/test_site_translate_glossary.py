@@ -192,6 +192,7 @@ def test_pers_abbreviation(lang, word):
     ("Bord 3 + 4 hålls åt dig:", "Tables 3 + 4 are held for you:"),
     ("Bord 3 + 4", "Tables 3 + 4"),
     ("Ert bord", "Your table"),
+    ("Kort krävs", "Card required"),
     ("Välj bord själv", "Choose the table yourself"),
     ("Avboka bordet", "Cancel the table"),
     ("Behåll bokningen", "Keep the booking"),

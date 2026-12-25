@@ -1146,6 +1146,9 @@
     ["Skriv en giltig e-postadress.", "Enter a valid email address.", "Escribe un correo electrónico válido.", "أدخل بريدًا إلكترونيًا صالحًا.", "یک ایمیل معتبر وارد کنید."],
     ["Fyll i postnumret (fem siffror).", "Enter the postcode (five digits).", "Escribe el código postal (cinco cifras).", "أدخل الرمز البريدي (خمسة أرقام).", "کد پستی را وارد کنید (پنج رقم)."],
     ["Fyll i vem som signerar för företaget.", "Enter who signs for the company.", "Escribe quién firma por la empresa.", "أدخل اسم من يوقّع نيابة عن الشركة.", "نام امضاکننده از طرف شرکت را وارد کنید."],
-    ["Fyll i rollen för den som signerar.", "Enter the role of the person who signs.", "Escribe el cargo de quien firma.", "أدخل المنصب الوظيفي لمن يوقّع.", "سمت امضاکننده را وارد کنید."]
+    ["Fyll i rollen för den som signerar.", "Enter the role of the person who signs.", "Escribe el cargo de quien firma.", "أدخل المنصب الوظيفي لمن يوقّع.", "سمت امضاکننده را وارد کنید."],
+    ["Kort krävs", "Card required", "Se requiere tarjeta", "البطاقة مطلوبة", "کارت لازم است"],
+    ["Betald med kort", "Paid by card", "Pagado con tarjeta", "مدفوع بالبطاقة", "پرداخت شده با کارت"],
+    ["Nästa", "Next", "Siguiente", "التالي", "بعدی"]
   ]
 }

@@ -31,7 +31,8 @@ TRIGGER:
       GET    /locations/{locationId}/print/routing             stations, category routing, allergy ticket
       PUT    /locations/{locationId}/print/routing             owner: the same with version
       GET    /locations/{locationId}/print/tickets             the kitchen display: last day's tickets
-      PUT    /locations/{locationId}/print/tickets/{src}/{station}        {status}: sent|preparing|ready
+      PUT    /locations/{locationId}/print/tickets/{src}/{station}        {status}: sent|preparing|ready,
+                                                               or served (a ready table order ticket)
       POST   /locations/{locationId}/print/tickets/{src}/{station}/print  the ticket again on its printers
 
 PURPOSE:

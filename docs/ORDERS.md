@@ -135,7 +135,9 @@ voided meanwhile puts nothing back on the card (`giftCard.refundedOre` 0).
 `giftCard.unreturnedOre` is what the restaurant pays the guest by hand: the
 `order_gift_card_unreturned` notice e-mails the restaurant once, the guest's
 messages say the restaurant pays it back, and the status page gets
-`refundIssue: true`.
+`refundIssue: true`, never `unreturnedOre`. The page's own `giftCard` is
+{last4, debitedOre, refundedOre?}: what the gift card paid of `totalAmount`
+(the payment method paid the rest) and what went back to it.
 
 **A payment the guest left** (a cancelled Swish payment): while the
 Checkout Session is open, `GET .../order-status/{orderId}` answers
@@ -243,6 +245,32 @@ receipt and no kitchen ticket, has no `readyEstimate`, and logs
 whose order is gone logs `PAID_ORDER_MISSING`. Both are for an alarm; nothing
 is refunded by itself.
 
+## Pickup later the same day
+
+`pickupAt` on `POST /order` (optional, UTC). Without it everything is as soon
+as possible, as before.
+
+- **Times:** `GET .../ordering` answers `pickupTimes` (shared/orders.py
+  `pickup_times`): today only, 15 minute steps, from opening plus
+  prepMinutes to the last order, never before now plus prepMinutes, and
+  the kitchen never starts during a pause. Offered also while closed or
+  paused, so lunch can be ordered in the morning.
+- **Checked again on the server:** another time is 409
+  `pickup_time_unavailable` (10 minutes' grace for filling in the form). Each
+  dish must be served at pickupAt, not now.
+- **Promise:** `readyEstimate` is pickupAt when paid and when the kitchen
+  presses "Påbörja", so the SMS says it too. Paid or started more than 10
+  minutes too late for it: now plus prepMinutes. Paid after the day:
+  `paidLate`, as for every order. A pause set after ordering changes nothing.
+- **Kitchen:** starts at `kitchenAt` = pickupAt less prepMinutes. Tickets and
+  print jobs are made when the order is paid but show and print from then
+  (`printAt` on the job), with "HÄMTAS 18:00" on the paper. Started or printed
+  by hand earlier: they go at once. Cancelled or finished earlier: nothing
+  prints. Waiting prints follow when the printers, stations or auto print
+  change (`printing.reroute_waiting`).
+- **Statistics:** counted at the pickup hour; the kitchen's time runs from
+  kitchenAt (or an earlier start).
+
 ## Record
 
 `PK LOCATION#<locationId>`:
@@ -259,7 +287,7 @@ tableId, tableLabel, lines[{menuItemId, name, unitPrice, quantity, total,
 vatRate, category, categoryName}], totalAmount, vat[{rate, gross, net, vat}], currency,
 customerName, customerPhone, customerEmail, notes, language, prepMinutes,
 status, paymentStatus, number, stripeAccountId, checkoutSessionId,
-paymentIntentId, refund, readyEstimate, confirmedAt, readyAt, completedAt,
+paymentIntentId, refund, pickupAt, readyEstimate, confirmedAt, readyAt, completedAt,
 cancelledAt, notice, history, version, ttl (pending only)`. Amounts are öre.
 
 ## VAT

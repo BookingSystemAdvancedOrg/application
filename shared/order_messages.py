@@ -41,6 +41,8 @@ _TEXT = {
         "receipt.subject": "Kvitto beställning #{number} - {restaurant}",
         "receipt.lead.pickup": ("Tack för din beställning! Du får ett sms när restaurangen har börjat laga den "
                                 "och ett när den är klar att hämta."),
+        "receipt.lead.later": ("Tack för din beställning! Den är klar att hämta kl. {ready}. Du får ett sms när "
+                               "restaurangen har börjat laga den och ett när den är klar."),
         "receipt.lead.table": ("Tack för din beställning! Den serveras till {table}. Du får ett sms när "
                                "restaurangen har börjat laga den."),
         "ready.subject": "Din beställning #{number} är klar att hämta - {restaurant}",
@@ -112,6 +114,8 @@ _TEXT = {
         "receipt.subject": "Receipt order #{number} - {restaurant}",
         "receipt.lead.pickup": ("Thanks for your order! We'll text you when the restaurant starts on it "
                                 "and when it's ready to collect."),
+        "receipt.lead.later": ("Thanks for your order! It will be ready to collect at {ready}. We'll text you when "
+                               "the restaurant starts on it and when it's ready."),
         "receipt.lead.table": ("Thanks for your order! It will be served at {table}. We'll text you when "
                                "the restaurant starts on it."),
         "ready.subject": "Your order #{number} is ready to collect - {restaurant}",
@@ -376,7 +380,8 @@ def email(kind, item, tenant_row, location, link):
     ready = _local(item, item.get("readyEstimate"), "%H:%M")
     if kind == "order_confirmed":
         subject = _t(lang, "receipt.subject", number=number, restaurant=name)
-        lead = _t(lang, f"receipt.lead.{item.get('mode', 'pickup')}", ready=ready, table=_table(item, lang))
+        lead = _t(lang, "receipt.lead.later" if item.get("pickupAt") and ready
+                  else f"receipt.lead.{item.get('mode', 'pickup')}", ready=ready, table=_table(item, lang))
     elif kind == "order_started":
         subject = _t(lang, "started.subject", number=number, restaurant=name)
         lead = _t(lang, f"started.lead.{item.get('mode', 'pickup')}", ready=ready, table=_table(item, lang))

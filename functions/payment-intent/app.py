@@ -11,7 +11,10 @@ PURPOSE:
          (shared/request_guard.py) and the bot check (shared/bot_check.py).
       2. The location must take orders now in that mode (shared/orders.py:
          policy on, Stripe ready, not paused, open with time before last
-         order).
+         order). With `pickupAt` (optional, UTC, later the same day) it must
+         be one of orders.pickup_times instead, also while closed or paused
+         right now (409 pickup_time_unavailable), and the dishes must be
+         served at that time.
       3. Prices and VAT come from the menu - never from the request. A
          welcome-offer code (`discountCode`, shared/marketing_offer.py)
          lowers every line by its percent; the code is held for this order
@@ -99,7 +102,7 @@ logger.setLevel(logging.INFO)
 _PATH = "/order"
 _FIELDS = {"locationId", "mode", "tableCode", "items", "name", "phone", "email", "notes",
            "language", "acceptTerms", "turnstileToken", "attribution", "discountCode", "marketingOptIn",
-           "embedded", "marketingConsent", "giftCardCode", "requestId", "replacesOrderId", "replacesOrderToken"}
+           "embedded", "marketingConsent", "giftCardCode", "pickupAt", "requestId", "replacesOrderId", "replacesOrderToken"}
 MIN_CHARGE_ORE = 300        # Stripe's smallest card charge in SEK
 IP_LIMIT = (10, 10 * 60)
 CONTACT_LIMIT = (10, 60 * 60)
@@ -208,7 +211,8 @@ def _place_once(ctx, location_id, mode, data, wanted, guest, now):
     digest = o.request_hash([mode, wanted, {k: v for k, v in guest.items()
                                             if k not in ("attribution", "orderMarketingOptIn")},
                              data.get("discountCode") or None, data.get("giftCardCode") or None,
-                             data.get("embedded") is True])
+                             data.get("embedded") is True,
+                             *([data["pickupAt"]] if data.get("pickupAt") is not None else [])])
     lease = o.request_key(location_id, order_id)
     seconds = int(now.timestamp())
     table = dynamo.table(o.order_table())
@@ -258,11 +262,16 @@ def _repeat(item, digest, now, *, embedded):
 
 
 def _place(ctx, location_id, mode, data, wanted, guest, now, order_id, digest=None):
-    policy = o.require_open(ctx.location, ctx.tenant, mode, now)
+    pickup_at = None
+    if data.get("pickupAt") is None:
+        policy = o.require_open(ctx.location, ctx.tenant, mode, now)
+    else:
+        pickup_at = o.require_pickup_time(ctx.location, ctx.tenant, mode, data["pickupAt"], now)
+        policy = o.policy_of(ctx.location)
     account = o.stripe_account(ctx.tenant, ctx.location)
     local_date = o.local_now(ctx.location, now).date()
     lines, total = o.price_lines(location_id, wanted, mode, local_date,
-                                 timezone_name=ctx.location.get("timezone"))
+                                 timezone_name=ctx.location.get("timezone"), at=pickup_at)
 
     base, slug = site.base(ctx.tenant_id, ctx.tenant)
     if not base:
@@ -301,7 +310,8 @@ def _place(ctx, location_id, mode, data, wanted, guest, now, order_id, digest=No
             gift = _reserve_gift_card(ctx, location_id, order_id, data["giftCardCode"], total)
         return _write_and_checkout(ctx, location_id, mode, guest, policy, account, local_date, lines, total,
                                    discount, base, slug, order_id, now,
-                                   embedded=data.get("embedded") is True, gift=gift, digest=digest)
+                                   embedded=data.get("embedded") is True, gift=gift, digest=digest,
+                                   pickup_at=pickup_at)
     except Exception:
         if discount:
             offer.release_code(dynamo.table(marketing_table()), ctx.tenant_id, discount["code"], order_id)
@@ -475,7 +485,7 @@ def _release_replaced(tenant_id, location_id, order_id, token, now):
 
 
 def _write_and_checkout(ctx, location_id, mode, guest, policy, account, local_date, lines, total, discount,
-                        base, slug, order_id, now, *, embedded=False, gift=None, digest=None):
+                        base, slug, order_id, now, *, embedded=False, gift=None, digest=None, pickup_at=None):
     date_str = local_date.isoformat()
     item = {
         **o.order_key(location_id, date_str, order_id),
@@ -496,6 +506,7 @@ def _write_and_checkout(ctx, location_id, mode, guest, policy, account, local_da
         **{k: v for k, v in guest.items() if v is not None and k not in ("marketingOptIn", "orderMarketingOptIn")},
         **({"marketingOptIn": True} if guest.get("orderMarketingOptIn") else {}),
         "prepMinutes": policy["prepMinutes"],
+        **({"pickupAt": o.iso(pickup_at)} if pickup_at else {}),
         "status": o.PENDING_PAYMENT,
         "paymentStatus": o.PAY_PROCESSING,
         "stripeAccountId": account,

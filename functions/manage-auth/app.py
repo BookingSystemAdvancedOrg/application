@@ -23,6 +23,19 @@ PURPOSE:
     only, LOGIN_LIMITS), which keeps one address from using up the pool's
     sign-in quota for every restaurant.
 
+    Two-step login (optional, off until the user turns it on; a 6-digit code
+    from an authenticator app). With the caller's own access token in the
+    Authorization header, which Cognito checks:
+      POST /auth/mfa/status {}      -> {enabled}
+      POST /auth/mfa/start {}       -> {secret, otpauthUri}; nothing is on yet
+      POST /auth/mfa/verify {password, code} -> {enabled: true}
+      POST /auth/mfa/off {password, code} -> {enabled: false}
+    At sign-in the code goes to /auth/challenge (SOFTWARE_TOKEN_MFA). Wrong
+    codes are limited per user (MFA_CODE_LIMIT) on all of them. On and off both
+    take the password: on a tablet left signed in, nobody else can tie the
+    account to their own phone and lock its owner out. A lost phone:
+    Booqy Console resets it (Users tab).
+
     Cookie sessions (the admin app, served with the API under /api on the
     same address):
       A request with the header "X-Booqy-Session: cookie" gets the refresh
@@ -58,8 +71,9 @@ ENV_VARS:
 AWS RESOURCE ACCESS:
     Cognito InitiateAuth, RespondToAuthChallenge, GetTokensFromRefreshToken,
     RevokeToken, ForgotPassword and ConfirmForgotPassword, scoped to the user
-    pool. DynamoDB UpdateItem on
-    the request-guard table only.
+    pool. GetUser, AssociateSoftwareToken, VerifySoftwareToken and
+    SetUserMFAPreference are authorized by the user's access token, not by
+    IAM. DynamoDB UpdateItem on the request-guard table only.
 
 Full details: docs/LAMBDA_REFERENCE.md
 """
@@ -74,6 +88,7 @@ import os
 import re
 from datetime import datetime, timezone
 from http import HTTPStatus
+from urllib.parse import quote
 
 import boto3
 from botocore.exceptions import BotoCoreError, ClientError
@@ -169,6 +184,12 @@ LOGIN_LIMITS = (
     ("auth-login-ip", 30, 5 * 60),
     ("auth-login-ip-hour", 100, 60 * 60),
 )
+# Wrong authenticator codes per user, on every route that takes one.
+MFA_CODE_LIMIT = (5, 15 * 60)
+TOTP = "SOFTWARE_TOKEN_MFA"
+# The name the authenticator app shows, so a dev login is not taken for the real one.
+TOTP_ISSUER = "Booqy" if ENVIRONMENT == "prod" else f"Booqy {ENVIRONMENT}"
+_JWT_PATTERN = re.compile(r"[A-Za-z0-9_=-]+\.[A-Za-z0-9_=-]+\.[A-Za-z0-9_=-]+")
 _EMAIL_PATTERN = re.compile(r"[^@\s]+@[^@\s]+\.[^@\s]+")
 _EMAIL_MAX = 254
 _CODE_PATTERN = re.compile(r"[0-9]{6}")
@@ -417,11 +438,14 @@ def _cognito_auth_response(response, challenge_username=None, cookie_mode=False)
             or challenge_username
         )
 
+        session = response.get("Session")
+        if response["ChallengeName"] == TOTP:
+            session = _signed_session(challenge_username, session)
         response_body = {
             "status": "challenge",
             "challengeName": response["ChallengeName"],
             "challengeParameters": challenge_parameters,
-            "session": response.get("Session"),
+            "session": session,
         }
 
         if challenge_username:
@@ -440,7 +464,8 @@ def _cognito_auth_response(response, challenge_username=None, cookie_mode=False)
 
 
 _ROUTES = frozenset(
-    {"login", "challenge", "refresh", "logout", "forgot-password", "reset-password"}
+    {"login", "challenge", "refresh", "logout", "forgot-password", "reset-password",
+     "mfa/status", "mfa/start", "mfa/verify", "mfa/off"}
 )
 # Routes with their own limits in API Gateway: they carry no {proxy+}.
 _EXPLICIT_ROUTES = frozenset({"POST /auth/login", "POST /auth/refresh"})
@@ -476,6 +501,9 @@ def handler(event, context):
         if proxy_path == "challenge":
             return handle_challenge(body, cookie_mode)
 
+        if proxy_path.startswith("mfa/"):
+            return handle_mfa(proxy_path.removeprefix("mfa/"), body, event)
+
         if proxy_path == "logout":
             return handle_logout(event)
 
@@ -502,6 +530,19 @@ def handle_challenge(body, cookie_mode=False):
     session = _required_string(body, "session")
     username = _required_string(body, "username")
     responses = _required_string_map(body, "responses")
+
+    if challenge_name == TOTP:
+        code = _totp_code(responses, "SOFTWARE_TOKEN_MFA_CODE")
+        session = _login_session(username, session)
+        if session is None:
+            return _auth_error_response(HTTPStatus.UNAUTHORIZED.value, "session expired")
+        counted = _count_code(username)
+        try:
+            response = _answer_totp(username, session, code)
+        except (ClientError, BotoCoreError) as exc:
+            return _totp_error(exc, counted)
+        request_guard.refund(counted)
+        return _cognito_auth_response(response, username, cookie_mode)
 
     try:
         response = _get_cognito_client().respond_to_auth_challenge(
@@ -570,6 +611,20 @@ def handle_refresh(body, event=None):
     return _cognito_auth_response(response, cookie_mode=cookie_mode)
 
 
+def _revoke(refresh_token):
+    """Best effort: an unrevoked token still expires on its own
+    (REFRESH_COOKIE_MAX_AGE)."""
+    try:
+        _get_cognito_client().revoke_token(
+            Token=refresh_token,
+            ClientId=COGNITO_CLIENT_ID,
+            ClientSecret=COGNITO_CLIENT_SECRET,
+        )
+    except (ClientError, BotoCoreError) as exc:
+        code = _error_code(exc) if isinstance(exc, ClientError) else "transport"
+        logger.warning(json.dumps({"logout": "revoke_failed", "code": code}))
+
+
 def handle_logout(event):
     """Revokes the cookie's refresh token and clears the cookie."""
     refused = _check_cookie_request(event)
@@ -577,17 +632,7 @@ def handle_logout(event):
         return refused
     refresh_token = _read_refresh_cookie(event)
     if refresh_token and refresh_token is not _AMBIGUOUS:
-        try:
-            _get_cognito_client().revoke_token(
-                Token=refresh_token,
-                ClientId=COGNITO_CLIENT_ID,
-                ClientSecret=COGNITO_CLIENT_SECRET,
-            )
-        except (ClientError, BotoCoreError) as exc:
-            # The cookie is cleared regardless; an unrevoked token still
-            # expires on its own (REFRESH_COOKIE_MAX_AGE).
-            code = _error_code(exc) if isinstance(exc, ClientError) else "transport"
-            logger.warning(json.dumps({"logout": "revoke_failed", "code": code}))
+        _revoke(refresh_token)
     return _with_cookies(
         json_response(
             HTTPStatus.OK.value,
@@ -729,3 +774,236 @@ def handle_reset_password(body, ip):
         {"status": "reset"},
         headers={"Cache-Control": "no-store"},
     )
+
+
+# --- two-step login (authenticator app) -------------------------------------------
+
+def _totp_code(source, field):
+    # Authenticator apps show "123 456".
+    code = re.sub(r"\s+", "", _required_string(source, field))
+    if not _CODE_PATTERN.fullmatch(code):
+        raise ValueError(f"{field} must be the 6 digits from the authenticator app")
+    return code
+
+
+def _signed_session(username, session):
+    """The login session for the code step, tied to the user it was made for:
+    only someone who passed the password step has one, so nobody else can use
+    up a user's tries, and one user is always counted under one name."""
+    mac = hmac.new(COGNITO_CLIENT_SECRET.encode("utf-8"),
+                   f"two-step:{username}:{session}".encode("utf-8"), hashlib.sha256)
+    return f"{session}.{mac.hexdigest()}"
+
+
+def _login_session(username, signed):
+    """Cognito's session out of a signed one; None when we didn't make it."""
+    session = signed.rpartition(".")[0]
+    expected = _signed_session(username, session)
+    return session if hmac.compare_digest(expected.encode("utf-8"), signed.encode("utf-8")) else None
+
+
+def _count_code(username):
+    return request_guard.check(
+        [("auth-mfa-user", username.strip().lower(), *MFA_CODE_LIMIT)], _now()
+    )
+
+
+def _answer_totp(username, session, code):
+    return _get_cognito_client().respond_to_auth_challenge(
+        ClientId=COGNITO_CLIENT_ID,
+        ChallengeName=TOTP,
+        Session=session,
+        ChallengeResponses={
+            "USERNAME": username,
+            "SECRET_HASH": _secret_hash(username),
+            "SOFTWARE_TOKEN_MFA_CODE": code,
+        },
+    )
+
+
+def _totp_error(exc, counted):
+    """The answer to a code that didn't work. Only a tested code counts: an
+    expired session or a Cognito fault gives the attempt back, so it never
+    locks anyone out."""
+    error_code = _error_code(exc) if isinstance(exc, ClientError) else None
+    if error_code in {"CodeMismatchException", "EnableSoftwareTokenMFAException"}:
+        return _auth_error_response(HTTPStatus.BAD_REQUEST.value, "invalid code")
+    if error_code == "ExpiredCodeException":
+        # Right, but every code works once: the next one comes within 30 seconds.
+        return _auth_error_response(HTTPStatus.BAD_REQUEST.value, "code already used")
+    request_guard.refund(counted)
+    if error_code == "UserLambdaValidationException":
+        # Tokens are made here, so the trigger's refusal comes here too.
+        return _cognito_error_response(exc)
+    if error_code == "NotAuthorizedException":
+        if _is_disabled(exc):
+            return _auth_error_response(HTTPStatus.FORBIDDEN.value, "account_disabled")
+        return _auth_error_response(HTTPStatus.UNAUTHORIZED.value, "session expired")
+    if error_code in {"TooManyRequestsException", "LimitExceededException",
+                      "TooManyFailedAttemptsException"}:
+        return _auth_error_response(HTTPStatus.TOO_MANY_REQUESTS.value, "too many attempts")
+    logger.error(json.dumps({"twoStep": "failed", "code": error_code or "transport"}))
+    return _auth_error_response(*_DEFAULT_COGNITO_ERROR)
+
+
+def _is_disabled(exc):
+    return "disabled" in str(exc.response.get("Error", {}).get("Message") or "").lower()
+
+
+def _mfa_response(body):
+    return json_response(HTTPStatus.OK.value, body, headers={"Cache-Control": "no-store"})
+
+
+def handle_mfa(action, body, event):
+    """status, start, verify and off for the signed-in caller."""
+    scheme, _, token = (header(event, "authorization") or "").partition(" ")
+    if scheme.lower() != "bearer" or not _JWT_PATTERN.fullmatch(token):
+        return _auth_error_response(HTTPStatus.UNAUTHORIZED.value, "not signed in")
+    try:
+        # Cognito checks the signature, the expiry and that it isn't revoked.
+        user = _get_cognito_client().get_user(AccessToken=token)
+    except ClientError as exc:
+        if _error_code(exc) == "NotAuthorizedException" and not _is_disabled(exc):
+            return _auth_error_response(HTTPStatus.UNAUTHORIZED.value, "not signed in")
+        return _cognito_error_response(exc)
+    except BotoCoreError:
+        return _auth_error_response(*_DEFAULT_COGNITO_ERROR)
+
+    payload = token.split(".")[1]
+    claims = json.loads(base64.urlsafe_b64decode(payload + "=" * (-len(payload) % 4)))
+    # GetUser takes a token of any user pool (the operators' too).
+    if claims.get("client_id") != COGNITO_CLIENT_ID:
+        return _auth_error_response(HTTPStatus.UNAUTHORIZED.value, "not signed in")
+    # Booqy support signs in with single-use accounts.
+    if claims.get("role") == "super_user":
+        return _auth_error_response(HTTPStatus.FORBIDDEN.value, "forbidden")
+
+    enabled = TOTP in (user.get("UserMFASettingList") or [])
+    if action == "status":
+        return _mfa_response({"enabled": enabled})
+    if action == "off":
+        return _mfa_off(token, user, body) if enabled else _mfa_response({"enabled": False})
+    if enabled:
+        # A new key would replace the one in the phone without its code.
+        return _auth_error_response(HTTPStatus.CONFLICT.value, "two_step_already_on")
+    if action == "start":
+        return _mfa_start(token, user)
+    return _mfa_verify(token, user, body)
+
+
+def _user_email(user):
+    return next((a["Value"] for a in user.get("UserAttributes", []) if a["Name"] == "email"),
+                user["Username"])
+
+
+def _mfa_start(token, user):
+    try:
+        secret = _get_cognito_client().associate_software_token(AccessToken=token)["SecretCode"]
+    except (ClientError, BotoCoreError) as exc:
+        return _totp_error(exc, [])
+    label, issuer = quote(f"{TOTP_ISSUER}:{_user_email(user)}", safe=":"), quote(TOTP_ISSUER)
+    return _mfa_response({
+        "secret": secret,
+        "otpauthUri": f"otpauth://totp/{label}?secret={secret}&issuer={issuer}",
+    })
+
+
+def _refused(exc):
+    return (isinstance(exc, ClientError) and _error_code(exc) == "NotAuthorizedException"
+            and not _is_disabled(exc))
+
+
+def _password_sign_in(user, password):
+    """Checks the typed password the way AWS documents it: a full sign-in.
+    The caller revokes the session it may give (_end_side_session)."""
+    email = _user_email(user)
+    return _get_cognito_client().initiate_auth(
+        AuthFlow="USER_PASSWORD_AUTH",
+        ClientId=COGNITO_CLIENT_ID,
+        AuthParameters={
+            "USERNAME": email,
+            "PASSWORD": password,
+            "SECRET_HASH": _secret_hash(email),
+        },
+    )
+
+
+def _password_error(exc, counted):
+    if _refused(exc):
+        # 400: the session is fine, only the typed password is wrong.
+        return _auth_error_response(HTTPStatus.BAD_REQUEST.value, "wrong password")
+    return _totp_error(exc, counted)
+
+
+def _end_side_session(response):
+    refresh_token = response["AuthenticationResult"].get("RefreshToken")
+    if refresh_token:
+        _revoke(refresh_token)
+
+
+def _unexpected_challenge(response):
+    logger.error(json.dumps({"twoStep": "unexpected_challenge",
+                             "challenge": response.get("ChallengeName")}))
+    return _auth_error_response(*_DEFAULT_COGNITO_ERROR)
+
+
+def _mfa_verify(token, user, body):
+    """The password, then the first code from the new key: only then is it on."""
+    password = _required_string(body, "password")
+    code = _totp_code(body, "code")
+    counted = _count_code(user["Username"])
+    cognito = _get_cognito_client()
+    try:
+        signed_in = _password_sign_in(user, password)
+    except (ClientError, BotoCoreError) as exc:
+        return _password_error(exc, counted)
+    if "AuthenticationResult" not in signed_in:
+        return _unexpected_challenge(signed_in)
+    _end_side_session(signed_in)
+    try:
+        if cognito.verify_software_token(AccessToken=token, UserCode=code).get("Status") != "SUCCESS":
+            return _auth_error_response(HTTPStatus.BAD_REQUEST.value, "invalid code")
+        cognito.set_user_mfa_preference(
+            AccessToken=token,
+            SoftwareTokenMfaSettings={"Enabled": True, "PreferredMfa": True},
+        )
+    except (ClientError, BotoCoreError) as exc:
+        return _totp_error(exc, counted)
+    request_guard.refund(counted)
+    logger.info(json.dumps({"twoStep": "on"}))
+    return _mfa_response({"enabled": True})
+
+
+def _mfa_off(token, user, body):
+    """Password and a current code, checked with a full sign-in whose own
+    session is revoked again."""
+    password = _required_string(body, "password")
+    code = _totp_code(body, "code")
+    counted = _count_code(user["Username"])
+    try:
+        response = _password_sign_in(user, password)
+    except (ClientError, BotoCoreError) as exc:
+        return _password_error(exc, counted)
+    try:
+        if response.get("ChallengeName") == TOTP:
+            username = response.get("ChallengeParameters", {}).get("USER_ID_FOR_SRP") or _user_email(user)
+            try:
+                response = _answer_totp(username, response["Session"], code)
+            except ClientError as exc:
+                if _refused(exc):
+                    # Cognito refused this check, not the caller's session:
+                    # a 401 would make the app renew it and send this again.
+                    return _auth_error_response(HTTPStatus.BAD_REQUEST.value, "invalid code")
+                raise
+        if "AuthenticationResult" not in response:
+            return _unexpected_challenge(response)
+        _end_side_session(response)
+        _get_cognito_client().set_user_mfa_preference(
+            AccessToken=token,
+            SoftwareTokenMfaSettings={"Enabled": False, "PreferredMfa": False},
+        )
+    except (ClientError, BotoCoreError) as exc:
+        return _totp_error(exc, counted)
+    request_guard.refund(counted)
+    logger.info(json.dumps({"twoStep": "off"}))
+    return _mfa_response({"enabled": False})

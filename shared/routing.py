@@ -71,7 +71,7 @@ STATION_NAME_MAX = 30
 TICKET_TTL_DAYS = 2
 TAB_KINDS = ("tab", "tab_void", "tab_move")
 VIEW_FIELDS = ("sourceId", "stationId", "stationName", "entries", "allergy", "status", "notes", "orderId", "number",
-               "mode", "tableLabel", "placedAt", "createdAt", "updatedAt",
+               "mode", "tableLabel", "placedAt", "createdAt", "updatedAt", "pickupAt", "kitchenAt",
                # staff table orders (shared/tab_tickets.py)
                "tableId", "kind", "tabId", "round", "covers", "waiter", "fire", "waiting", "fromLabel", "toLabel",
                "voidReason", "readyAt", "servedAt")
@@ -303,15 +303,34 @@ def store(tenant_id, location_id, items):
 
 
 def list_tickets(location_id, now, *, hours=24):
-    """Tickets of the last `hours` (expired rows may linger until TTL)."""
+    """Tickets of the last `hours` (expired rows may linger until TTL). An
+    order for later has its ticket from kitchenAt, not before."""
     from shared import printing
-    since = printing.iso(now - timedelta(hours=hours))
+    since, until = printing.iso(now - timedelta(hours=hours)), printing.iso(now)
+
+    def came(item):
+        return max(item.get("createdAt") or "", item.get("kitchenAt") or "")
     items, kwargs = [], {"KeyConditionExpression": Key("PK").eq(printing.pk(location_id)) & Key("SK").begins_with("TICKET#")}
     while True:
         page = _table().query(**kwargs)
-        items.extend(i for i in page.get("Items") or [] if (i.get("createdAt") or "") >= since)
+        items.extend(i for i in page.get("Items") or []
+                     if came(i) >= since and (i.get("kitchenAt") or "") <= until)
         if "LastEvaluatedKey" not in page:
-            return sorted(items, key=lambda i: i.get("createdAt") or "")
+            return sorted(items, key=came)
+        kwargs["ExclusiveStartKey"] = page["LastEvaluatedKey"]
+
+
+def waiting_tickets(location_id, now):
+    """Tickets of orders for later whose time (kitchenAt) has not come."""
+    from shared import printing
+    items, kwargs = [], {"KeyConditionExpression": Key("PK").eq(printing.pk(location_id)) & Key("SK").begins_with("TICKET#"),
+                         "ConsistentRead": True}
+    while True:
+        page = _table().query(**kwargs)
+        items.extend(i for i in page.get("Items") or []
+                     if (i.get("kitchenAt") or "") > printing.iso(now) and i.get("status") != CANCELLED)
+        if "LastEvaluatedKey" not in page:
+            return items
         kwargs["ExclusiveStartKey"] = page["LastEvaluatedKey"]
 
 
@@ -393,6 +412,30 @@ def cancel(location_id, source_id, now):
                                  UpdateExpression="SET #s = :c, updatedAt = :now",
                                  ExpressionAttributeNames={"#s": "status"},
                                  ExpressionAttributeValues={":c": CANCELLED, ":now": printing.iso(now)})
+
+
+def complete(location_id, order_id, now):
+    """The order is handed over: the tickets the kitchen never marked are
+    ready. Ready and cancelled ones keep their state, so a redelivered record
+    changes nothing. Returns how many were closed."""
+    from shared import printing
+    closed = 0
+    for item in source_tickets(location_id, order_id):
+        if item.get("status") not in (SENT, PREPARING):
+            continue
+        try:
+            _table().update_item(
+                Key={"PK": item["PK"], "SK": item["SK"]},
+                UpdateExpression="SET #s = :ready, updatedAt = :now, readyAt = if_not_exists(readyAt, :now)",
+                ConditionExpression="#s IN (:sent, :preparing)",
+                ExpressionAttributeNames={"#s": "status"},
+                ExpressionAttributeValues={":ready": READY, ":sent": SENT, ":preparing": PREPARING,
+                                           ":now": printing.iso(now)})
+            closed += 1
+        except ClientError as exc:
+            if not dynamo.conditional_failed(exc):  # the kitchen or a cancellation was first
+                raise
+    return closed
 
 
 def station_name(ticket):

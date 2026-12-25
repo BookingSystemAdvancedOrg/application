@@ -90,9 +90,15 @@ ADR: `infrastructure/docs/adr/ADR-K-events-tickets.md`. Contract:
 - A transaction that only collides with other writes (`TransactionConflict`)
   is sent up to 5 times; then checkout answers 409 `changed_retry` and the
   webhook fails so Stripe delivers again, never a refund.
-- `replacesOrderId` at checkout: the guest's own held order is cancelled and
-  its seats are free before the new choice is checked; a paid one is 409
-  `previous_order_paid`.
+- `replacesOrderId` at checkout: the guest's own held seats count as free for
+  the new choice, and the swap is one transaction, so a refused choice
+  (`sold_out` ...) leaves the old hold and its payment as they were. A paid
+  one is 409 `previous_order_paid`.
+- Ticket e-mails: `MAIL#<orderId>` (sparse GSI1 `MAILS`) is written with the
+  tickets and deleted once notification has the e-mail. The sweep sends what
+  is left after 2 minutes, so a failed e-mail never fails the purchase or the
+  webhook. After an hour it logs `TICKETS_NOT_SENT` once per order (alarmed)
+  and keeps trying until the event is over.
 - Checkout: the hold is conditional on `seatsLeft` and the price at
   checkout, never on the type's `version`, so an owner's rename during a
   checkout is harmless (a price change gives 409 `changed_retry`).

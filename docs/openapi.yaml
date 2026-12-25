@@ -10950,6 +10950,13 @@ components:
           format: date-time
           description: >-
             Set when an arrived guest has paid and gone; the booking holds no table any more.
+        refundFailed:
+          type: array
+          description: >-
+            Refunds of the fee that Stripe could not carry out (refund.failed). The restaurant pays the guest
+            another way.
+          items:
+            $ref: '#/components/schemas/RefundFailed'
         reservationId:
           type: string
         locationId:

@@ -86,4 +86,11 @@ ADR: `infrastructure/docs/adr/ADR-E-gift-cards.md`. Contract: CONTRACTS.md 6.E, 
 - The code email stamps `codeSentAt` on the card once notification has it.
   A `payment_intent.succeeded` replay for an issued card without
   `codeSentAt` (older than 2 minutes) rotates the code and sends it again.
+- An order's debit stays in `byExpiry` (`REDEEM#<day>` on its `TXREF#` row)
+  until the nightly job has seen what became of the order: one that failed or
+  does not exist gets `reverse-order-<orderId>` (once, whoever asks first),
+  one that came through is only unmarked, an unpaid one waits. What the job
+  can't settle logs `GIFT_CARD_DEBIT_STUCK` (alarmed): a credit that has
+  failed for two days, an order unpaid for a week, or a card whose unused
+  part was refunded meanwhile.
 - Withdrawal right (14 days) and 24-month default validity: lawyer to confirm.

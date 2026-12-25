@@ -265,7 +265,10 @@ SetupIntent with `payment_method` expanded on `POST .../confirm`, from the
 PaymentMethod on the webhook (best effort).
 
 Guests get a receipt (`fee_charged` notice), the restaurant an email when a
-fee fails (`fee_failed`). Off-session charges that need 3-D Secure fail as
+fee fails (`fee_failed`) or when a refund of one comes back
+(`refund.failed`: `fee_refund_failed`, once per refund id in `refundFailed`,
+staff view only; `payment.refundedAmount` stays, the guest is still owed it
+and the restaurant pays another way). Off-session charges that need 3-D Secure fail as
 `authentication_required` - the restaurant settles those with the guest
 (a pay-by-link flow is a later addition).
 

@@ -185,7 +185,7 @@ _TEXT = {
 
 GUEST_NOTICES = ("confirmed", "changed", "cancelled_by_guest", "cancelled_by_restaurant", "reminder",
                  "fee_charged", "fee_refunded", "changed_by_guest", "card_added")
-STAFF_ONLY_NOTICES = ("fee_failed",)
+STAFF_ONLY_NOTICES = ("fee_failed", "fee_refund_failed")
 
 
 def money(ore):
@@ -574,6 +574,13 @@ def staff_email(kind, item, tenant_row, location, admin_url):
         subject = f"Avgiften kunde inte dras: {fee_label.lower()} {amount} - {name}"
         lead = (f"{fee_label} på {amount} kunde inte dras från gästens kort ({error}). "
                 "Försök igen från bokningen i admin, eller kontakta gästen.")
+    elif kind == "fee_refund_failed":
+        failed = [e for e in item.get("refundFailed") or [] if isinstance(e, dict)]
+        amount = money((failed[-1] if failed else {}).get("amount") or 0)
+        subject = f"Återbetalningen kom inte fram: bokning {item['date']} {item['startTime']} - {name}"
+        lead = (f"Återbetalningen på {amount} av avgiften kom inte fram till gästen. "
+                "Pengarna är tillbaka på ert Stripe-saldo. Betala tillbaka till gästen på annat sätt, "
+                "till exempel med Swish eller kontant.")
     elif kind == "confirmed":
         subject = f"Ny bokning {item['date']} {item['startTime']}, {_guests(item, 'sv')} - {name}"
         lead = "En gäst har bokat bord via er webbplats."

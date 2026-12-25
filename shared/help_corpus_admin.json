@@ -937,7 +937,7 @@
     "avgift",
     "debitera"
    ],
-   "answer": "Kommer gästen inte markerar du bokningen som Uteblev. Har gästen lämnat kortgaranti kan du ta ut no-show-avgiften samtidigt.",
+   "answer": "Kommer gästen inte markerar du bokningen som Uteblev. Har gästen lämnat kortgaranti kan du ta ut no-show-avgiften samtidigt. Väntar en avgift på Stripe försöker Booqy igen av sig självt; det går också att trycka Dra avgiften nu på bokningen.",
    "steps": [
     "Öppna Bokningar och tryck på bokningen.",
     "Tryck Uteblev.",
@@ -966,7 +966,7 @@
     "pengarna tillbaka",
     "återbetalning bokning"
    ],
-   "answer": "En avgift som har dragits från en gäst kan ägaren betala tillbaka från bokningen.",
+   "answer": "En avgift som har dragits från en gäst kan ägaren betala tillbaka från bokningen. Kommer pengarna inte fram till gästen får ni ett mejl och en varning på bokningen: betala då tillbaka på annat sätt, till exempel med Swish.",
    "steps": [
     "Öppna Bokningar och tryck på bokningen.",
     "Tryck Återbetala och bekräfta."

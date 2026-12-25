@@ -237,6 +237,12 @@ def when(item, lang=None):
               month=_MONTHS[lang][day.month - 1], time=item["startTime"])
 
 
+def _times(item):
+    """"22:30-00:30"; a booking to midnight is stored as ending 23:59."""
+    end = item["endTime"]
+    return f"{item['startTime']}-{'00:00' if end == '23:59' else end}"
+
+
 def _long_date(item, lang):
     day = _date.fromisoformat(item["date"])
     text = f"{_WEEKDAYS[lang][day.weekday()]} {day.day} {_MONTHS[lang][day.month - 1]} {day.year}"
@@ -380,7 +386,7 @@ def guest_email(kind, item, tenant_row, location, link):
     rows = [
         (_t(lang, "restaurant"), name),
         (_t(lang, "date"), _long_date(item, lang)),
-        (_t(lang, "time"), f"{item['startTime']}-{item['endTime']}"),
+        (_t(lang, "time"), _times(item)),
         (_t(lang, "guests"), _guests(item, lang)),
     ]
     if (location or {}).get("address"):
@@ -556,7 +562,7 @@ def staff_email(kind, item, tenant_row, location, admin_url):
     lines = [
         f"Namn: {item.get('customerName') or '-'}",
         f"Datum: {_long_date(item, 'sv')}",
-        f"Tid: {item['startTime']}-{item['endTime']}",
+        f"Tid: {_times(item)}",
         f"Antal: {_guests(item, 'sv')}",
         f"Bord: {tables}",
     ]

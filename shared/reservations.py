@@ -21,6 +21,8 @@ then the day's holds (consistent reads), checks availability with the shared
 engine and commits everything in ONE transaction that also requires the lock
 versions to be unchanged. Two concurrent writers to the same table and date
 can never both commit - the loser gets 409 and the guest picks again.
+A booking that runs past midnight has a row and a lock on both dates
+(slot_rows).
 Manual blocks (block-table) take the same lock.
 """
 
@@ -33,7 +35,7 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 from boto3.dynamodb.types import TypeDeserializer, TypeSerializer
 from botocore.exceptions import ClientError
 
-from shared import booking_rules, dynamo, email_address, table_names, tenant
+from shared import availability, booking_rules, dynamo, email_address, table_names, tenant
 
 # --- status ------------------------------------------------------------------
 
@@ -366,12 +368,37 @@ def check_tables(context, free, start_time, table_ids, party_size, max_party_siz
 
 # --- locks -------------------------------------------------------------------------
 
-def read_lock_versions(location_id, date_str, table_ids):
-    """Current lock version per table (0 when never locked), strongly
-    consistent - read BEFORE the holds so a change in between is caught."""
-    if not table_ids:
+# A booking that runs past midnight has one slot row and one lock per date and
+# table: 22:30-23:59 on its own date and 00:00-00:30 on the next. So the
+# availability of either date sees it, and two writers that overlap on either
+# side of midnight always meet on a lock. A row and a lock are named by
+# (date, start, end, table) and (date, table).
+
+def slot_rows(date_str, start, end, table_ids):
+    """The slot rows of a booking: {(date, start, end, table)}."""
+    if start < end:
+        spans = [(date_str, start, end)]
+    else:
+        spans = [(date_str, start, DAY_END), (availability.next_date(date_str), "00:00", end)]
+    return {(*span, t) for span in spans for t in table_ids or []}
+
+
+def item_rows(item):
+    return slot_rows(item["date"], item["startTime"], item["endTime"], item.get("tableIds"))
+
+
+def night_locks(date_str, table_ids):
+    """The locks a booking on ``date_str`` can need before its end is known:
+    its own date's and the next one's."""
+    return {(d, t) for d in (date_str, availability.next_date(date_str)) for t in table_ids or []}
+
+
+def read_locks(location_id, locks):
+    """{(date, table): version} (0 when never locked), strongly consistent:
+    read BEFORE the holds so a change in between is caught."""
+    if not locks:
         return {}
-    keys = [lock_key(location_id, date_str, t) for t in table_ids]
+    keys = [lock_key(location_id, d, t) for d, t in sorted(locks)]
     response = dynamo.client().batch_get_item(
         RequestItems={
             occupancy_table(): {
@@ -382,20 +409,22 @@ def read_lock_versions(location_id, date_str, table_ids):
     )
     if response.get("UnprocessedKeys"):
         raise ClientError({"Error": {"Code": "ProvisionedThroughputExceededException"}}, "BatchGetItem")
-    versions = {t: 0 for t in table_ids}
+    versions = {lock: 0 for lock in locks}
     for raw in response.get("Responses", {}).get(occupancy_table(), []):
         item = {k: _deserializer.deserialize(v) for k, v in raw.items()}
-        table_id = item["SK"].split("#", 2)[2]
-        versions[table_id] = int(item.get("version", 0))
+        _, date_str, table_id = item["SK"].split("#", 2)
+        versions[(date_str, table_id)] = int(item.get("version", 0))
     return versions
 
 
-def lock_updates(location_id, date_str, versions):
-    """Transaction items: bump each table's lock iff unchanged."""
-    expires = int((datetime.strptime(date_str, "%Y-%m-%d").replace(tzinfo=timezone.utc) + timedelta(days=3)).timestamp())
+def bump_locks(location_id, versions, rows):
+    """Transaction items: bump the lock of every date and table in ``rows``
+    iff unchanged since ``versions`` was read."""
     items = []
-    for table_id, version in sorted(versions.items()):
-        key = lock_key(location_id, date_str, table_id)
+    for date_str, table_id in sorted({(d, t) for d, _s, _e, t in rows}):
+        version = versions[(date_str, table_id)]
+        expires = int((datetime.strptime(date_str, "%Y-%m-%d").replace(tzinfo=timezone.utc)
+                       + timedelta(days=3)).timestamp())
         if version:
             condition = "version = :seen"
             values = {":seen": version, ":next": version + 1, ":ttl": expires}
@@ -405,7 +434,7 @@ def lock_updates(location_id, date_str, versions):
         items.append({
             "Update": {
                 "TableName": occupancy_table(),
-                "Key": serialize(key),
+                "Key": serialize(lock_key(location_id, date_str, table_id)),
                 "UpdateExpression": "SET version = :next, #ttl = :ttl",
                 "ConditionExpression": condition,
                 "ExpressionAttributeNames": {"#ttl": "ttl"},
@@ -448,9 +477,12 @@ def transact(items):
 
 # --- holds ---------------------------------------------------------------------------
 
-def hold_items(location_id, date_str, start, end, table_ids, reservation_id, ends_at, *,
-               now=None, hold_expires=None):
-    """Claim each table's slot row. A row left by a table hold whose time ran
+def _row_key(location_id, row):
+    return serialize(slot_key(location_id, *row))
+
+
+def hold_items(location_id, rows, reservation_id, ends_at, *, now=None, hold_expires=None):
+    """Claim slot rows. A row left by a table hold whose time ran
     out (holdExpiresAt passed) may be taken over - availability already
     shows those tables free. ``hold_expires`` marks this claim as such a
     hold (epoch seconds on the row)."""
@@ -461,7 +493,7 @@ def hold_items(location_id, date_str, start, end, table_ids, reservation_id, end
             "Put": {
                 "TableName": occupancy_table(),
                 "Item": serialize({
-                    **slot_key(location_id, date_str, start, end, t),
+                    **slot_key(location_id, *row),
                     "reservationId": reservation_id,
                     "ttl": ttl,
                     "holdExpiresAt": int(hold_expires.timestamp()) if hold_expires else None,
@@ -470,7 +502,22 @@ def hold_items(location_id, date_str, start, end, table_ids, reservation_id, end
                 "ExpressionAttributeValues": serialize({":now": now_epoch}),
             }
         }
-        for t in table_ids
+        for row in sorted(rows)
+    ]
+
+
+def drop_items(location_id, rows, reservation_id):
+    """Delete slot rows of a reservation (a row TTL already removed is fine)."""
+    return [
+        {
+            "Delete": {
+                "TableName": occupancy_table(),
+                "Key": _row_key(location_id, row),
+                "ConditionExpression": "attribute_not_exists(PK) OR reservationId = :rid",
+                "ExpressionAttributeValues": serialize({":rid": reservation_id}),
+            }
+        }
+        for row in sorted(rows)
     ]
 
 
@@ -482,55 +529,46 @@ def keep_hold_items(item):
         {
             "Update": {
                 "TableName": occupancy_table(),
-                "Key": serialize(slot_key(item["locationId"], item["date"], item["startTime"], item["endTime"], t)),
+                "Key": _row_key(item["locationId"], row),
                 "UpdateExpression": "REMOVE holdExpiresAt",
                 "ConditionExpression": "reservationId = :rid",
                 "ExpressionAttributeValues": serialize({":rid": item["reservationId"]}),
             }
         }
-        for t in item.get("tableIds") or []
+        for row in sorted(item_rows(item))
     ]
 
 
-def _owned_tables(item):
-    """Tables whose slot row still belongs to this reservation (consistent
+def _owned_rows(item):
+    """The slot rows that still belong to this reservation (consistent
     read). A table hold's rows can be taken over by another guest once its
     time ran out - releasing must leave those alone instead of failing."""
-    table_ids = item.get("tableIds") or []
-    if not table_ids:
-        return []
-    keys = [slot_key(item["locationId"], item["date"], item["startTime"], item["endTime"], t) for t in table_ids]
+    rows = item_rows(item)
+    if not rows:
+        return set()
     response = dynamo.client().batch_get_item(RequestItems={occupancy_table(): {
-        "Keys": [serialize(k) for k in keys], "ConsistentRead": True}})
+        "Keys": [_row_key(item["locationId"], row) for row in sorted(rows)], "ConsistentRead": True}})
     if response.get("UnprocessedKeys"):
         raise ClientError({"Error": {"Code": "ProvisionedThroughputExceededException"}}, "BatchGetItem")
     owned = set()
     for raw in response.get("Responses", {}).get(occupancy_table(), []):
         row = {k: _deserializer.deserialize(v) for k, v in raw.items()}
         if row.get("reservationId") == item["reservationId"]:
-            owned.add(row["SK"].rsplit("#", 1)[1])
-    return [t for t in table_ids if t in owned]
+            owned.add(row["SK"])
+    return {row for row in rows if slot_key(item["locationId"], *row)["SK"] in owned}
 
 
 def release_items(item):
-    """Delete the reservation's holds (only rows it still owns). Nothing to
-    delete once released (no-show / cancel)."""
+    """Transaction items that give the reservation's tables back: its locks
+    bumped and its slot rows deleted (only rows it still owns; nothing to
+    delete once released by a no-show or cancel)."""
+    location_id, rows = item["locationId"], item_rows(item)
+    ops = bump_locks(location_id, read_locks(location_id, {(d, t) for d, _s, _e, t in rows}), rows)
     if item.get("holdsReleased"):
-        return []
-    out = []
-    table_ids = item.get("tableIds") or []
+        return ops
     if item.get("status") == HELD or item.get("fromHold"):
-        table_ids = _owned_tables(item)
-    for t in table_ids:
-        out.append({
-            "Delete": {
-                "TableName": occupancy_table(),
-                "Key": serialize(slot_key(item["locationId"], item["date"], item["startTime"], item["endTime"], t)),
-                "ConditionExpression": "attribute_not_exists(PK) OR reservationId = :rid",
-                "ExpressionAttributeValues": serialize({":rid": item["reservationId"]}),
-            }
-        })
-    return out
+        rows = _owned_rows(item)
+    return ops + drop_items(location_id, rows, item["reservationId"])
 
 
 # --- reading -------------------------------------------------------------------------
@@ -635,28 +673,34 @@ def booking_rule(item):
     return {"durationMinutes": minutes, "extensionAllowed": False, "maxExtensionMinutes": 0}
 
 
-DAY_END = "23:59"  # a booking ends on the date it starts
+DAY_END = "23:59"  # how a booking that ends at midnight is stored
 STAY_UNTIL_LATEST = 6 * 60  # table_orders.LATE_NIGHT_UNTIL_HOUR: then the night is over
+
+
+def evening_closes_at(location, date_str):
+    """When the evening of ``date_str`` closes (UTC, 06:00 at the latest) if
+    that is after midnight, else None; also None for unreadable hours."""
+    try:
+        zone = ZoneInfo(location.get("timezone") or "Europe/Stockholm")
+        next_date = date.fromisoformat(date_str) + timedelta(days=1)
+        spans = booking_rules.date_spans(location["businessHours"],
+                                         booking_rules.special_days_by_date(location.get("specialDays")), next_date)
+    except (KeyError, TypeError, ValueError, AttributeError, ZoneInfoNotFoundError):
+        return None
+    closes = [min(closes, STAY_UNTIL_LATEST) for opens, closes in spans if opens < 0]
+    if not closes:
+        return None
+    # Wall clock, then UTC: a night when the clocks change still ends at closing time.
+    return (datetime.combine(next_date, time(), zone) + timedelta(minutes=max(closes))).astimezone(timezone.utc)
 
 
 def stay_ends_at(item, location, ends_at):
     """When a seated guest's stay is over: the booking's end (``ends_at``),
-    or closing time when the end was only cut at midnight on an evening whose
-    opening hours run past it."""
+    or closing time when the end is midnight on an evening whose opening
+    hours run past it (bookings made before 2026-12-26 were cut there)."""
     if item.get("endTime") != DAY_END:
         return ends_at
-    try:
-        zone = ZoneInfo(location.get("timezone") or "Europe/Stockholm")
-        next_date = date.fromisoformat(item["date"]) + timedelta(days=1)
-        spans = booking_rules.date_spans(location["businessHours"],
-                                         booking_rules.special_days_by_date(location.get("specialDays")), next_date)
-    except (KeyError, TypeError, ValueError, AttributeError, ZoneInfoNotFoundError):
-        return ends_at
-    closes = [min(closes, STAY_UNTIL_LATEST) for opens, closes in spans if opens < 0]
-    if not closes:
-        return ends_at
-    # Wall clock, then UTC: a night when the clocks change still ends at closing time.
-    return (datetime.combine(next_date, time(), zone) + timedelta(minutes=max(closes))).astimezone(timezone.utc)
+    return evening_closes_at(location, item.get("date")) or ends_at
 
 
 def staff_view(item):

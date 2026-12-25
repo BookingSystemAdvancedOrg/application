@@ -261,15 +261,15 @@ def test_same_table_twice_is_refused(env):
 def test_concurrent_bookings_cannot_both_win(env, monkeypatch):
     """Both writers read the same (empty) state; only one commits."""
     m = env["m"]["create"]
-    real = shared_r.read_lock_versions
+    real = shared_r.read_locks
     snapshots = []
 
-    def stale(location_id, date_str, table_ids):
+    def stale(location_id, locks):
         if not snapshots:
-            snapshots.append(real(location_id, date_str, table_ids))
+            snapshots.append(real(location_id, locks))
         return dict(snapshots[0])
 
-    monkeypatch.setattr(shared_r, "read_lock_versions", stale)
+    monkeypatch.setattr(shared_r, "read_locks", stale)
     monkeypatch.setattr(m.availability, "query_occupancies", lambda *a: [])
     first = guest_booking(env, tables=("table-c",), party=4)
     # Different duration -> different hold keys; only the lock can catch it.

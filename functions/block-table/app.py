@@ -56,6 +56,7 @@ from shared import reservations as r
 from shared.availability import (
     SLOT_STEP_MINUTES,
     _live_occupancies,
+    booking_instants,
     layout_cutover_floor,
 )
 from shared.auth import (
@@ -417,19 +418,6 @@ def _read_location(location_id):
     return _validate_location(item, location_id)
 
 
-def _resolve_local_instant(naive_value, location_timezone):
-    candidates = set()
-    for fold in (0, 1):
-        candidate = naive_value.replace(tzinfo=location_timezone, fold=fold)
-        utc_candidate = candidate.astimezone(timezone.utc)
-        round_trip = utc_candidate.astimezone(location_timezone)
-        if round_trip.replace(tzinfo=None) == naive_value:
-            candidates.add(utc_candidate)
-    if len(candidates) != 1:
-        raise ValueError("slot time is ambiguous or does not exist")
-    return candidates.pop()
-
-
 def _slot_details(request_details, location, now):
     if (
         not isinstance(now, datetime)
@@ -456,7 +444,7 @@ def _slot_details(request_details, location, now):
         # hours (shared/availability.py).
         if (
             start_minute >= opens_at
-            and end_minute <= min(closes_at, 24 * 60)
+            and end_minute <= closes_at
             and start_minute % SLOT_STEP_MINUTES == 0
         ):
             canonical = True
@@ -464,30 +452,20 @@ def _slot_details(request_details, location, now):
     if not canonical:
         raise ValueError("requested slot is outside the booking schedule")
     # To midnight is stored as 23:59, as for a booking.
-    end_minute = min(end_minute, 24 * 60 - 1)
-    duration_minutes = end_minute - start_minute
-
-    start_clock = time(start_minute // 60, start_minute % 60)
-    end_clock = time(end_minute // 60, end_minute % 60)
-    start_local = datetime.combine(requested_date, start_clock)
-    end_local = datetime.combine(requested_date, end_clock)
-    start_utc = _resolve_local_instant(start_local, location["timezone"])
-    end_utc = _resolve_local_instant(end_local, location["timezone"])
-    expected_duration = timedelta(minutes=duration_minutes)
-    if end_utc - start_utc != expected_duration:
-        raise ValueError("slot crosses a timezone transition")
+    if end_minute == 24 * 60:
+        end_minute -= 1
+    start_utc, end_utc = booking_instants(location, request_details["date"], start_minute, end_minute)
     if start_utc <= now:
         raise ValueError("requested slot must be in the future")
 
-    end_time = f"{end_minute // 60:02d}:{end_minute % 60:02d}"
+    end_time = f"{end_minute // 60 % 24:02d}:{end_minute % 60:02d}"
     location_id = request_details["locationId"]
     table_id = request_details["tableId"]
-    return {
-        "PK": f"LOCATION#{location_id}",
-        "SK": (
-            f"SLOT#{request_details['date']}#"
-            f"{request_details['startTime']}-{end_time}#{table_id}"
-        ),
+    # One row, or two for a block that runs past midnight (shared/reservations.py slot_rows).
+    rows = sorted(r.slot_rows(request_details["date"], request_details["startTime"], end_time, [table_id]))
+    keys = [r.slot_key(location_id, *row) for row in rows]
+    slot = {
+        **keys[0],
         "date": request_details["date"],
         "startTime": request_details["startTime"],
         "endTime": end_time,
@@ -496,6 +474,10 @@ def _slot_details(request_details, location, now):
         "startUtc": start_utc,
         "endUtc": end_utc,
     }
+    if len(keys) > 1:
+        slot["otherRow"] = keys[1]["SK"]
+        slot["midnightUtc"] = booking_instants(location, rows[1][0], 0, 1)[0]
+    return slot
 
 
 def _positive_integer(value):
@@ -933,7 +915,8 @@ def _effective_table_layout(location_id, table_id, slot, now):
         if (
             pending is not None
             and pending["status"] == _SCHEDULED
-            and slot["startUtc"] >= pending["parsedCutover"]
+            and (slot["startUtc"] >= pending["parsedCutover"]
+                 or slot.get("midnightUtc") == pending["parsedCutover"])
         ):
             pending_snapshot = _read_snapshot_item(
                 snapshot_table,
@@ -1003,7 +986,8 @@ def _effective_table_layout(location_id, table_id, slot, now):
                 if table_id in current["tableIds"]
                 else None
             )
-        if slot["startUtc"] < cutover:
+        over_midnight = slot.get("midnightUtc") == cutover
+        if slot["startUtc"] < cutover and not over_midnight:
             raise _BlockConflict(
                 "requested slot crosses a layout activation cutover"
             )
@@ -1014,11 +998,11 @@ def _effective_table_layout(location_id, table_id, slot, now):
             location_id,
             state,
         )
-        return (
-            pending["version"]
-            if table_id in target["tableIds"]
-            else None
-        )
+        if table_id not in target["tableIds"]:
+            return None
+        if over_midnight:  # tonight's plan, on a table the next plan keeps
+            return state["currentVersion"] if table_id in current["tableIds"] else None
+        return pending["version"]
     raise _BlockConflict("active layout changed; retry request")
 
 
@@ -1202,7 +1186,15 @@ def _manual_item(slot, caller_sub, now, layout_version):
         "ttl": slot["ttl"],
         "createdBy": caller_sub,
         "createdAt": _isoformat(now),
+        **({"otherRow": slot["otherRow"]} if "otherRow" in slot else {}),
     }
+
+
+def _manual_rows(item):
+    """The block's row, and its other half on the other side of midnight."""
+    if "otherRow" not in item:
+        return [item]
+    return [item, {**item, "SK": item["otherRow"], "otherRow": item["SK"]}]
 
 
 def _valid_occupancy_last_key(last_key, partition_key, prefix):
@@ -1332,46 +1324,47 @@ def _intervals_overlap(first_start, first_end, second_start, second_end):
 
 
 def _existing_block_for_slot(slot):
-    prefix = f"SLOT#{slot['date']}#"
-    items = _query_occupancies(slot["PK"], prefix)
-    existing_manual = None
-    requested_start = _minute_of_day(slot["startTime"])
-    requested_end = _minute_of_day(slot["endTime"])
-    for item in items:
-        key_details = _occupancy_key_details(item, slot["PK"])
-        if key_details["tableId"] != slot["tableId"]:
-            continue
-        if not _intervals_overlap(
-            requested_start,
-            requested_end,
-            key_details["startMinute"],
-            key_details["endMinute"],
-        ):
-            continue
+    wanted = [slot["SK"]] + ([slot["otherRow"]] if "otherRow" in slot else [])
+    found = {}
+    for own_key in wanted:
+        _, date_str, clock, _ = own_key.split("#")
+        requested_start, requested_end = (_minute_of_day(value) for value in clock.split("-"))
+        for item in _query_occupancies(slot["PK"], f"SLOT#{date_str}#"):
+            key_details = _occupancy_key_details(item, slot["PK"])
+            if key_details["tableId"] != slot["tableId"]:
+                continue
+            if not _intervals_overlap(
+                requested_start,
+                requested_end,
+                key_details["startMinute"],
+                key_details["endMinute"],
+            ):
+                continue
 
-        _validate_occupancy_item(item, slot["PK"])
-        if item.get("SK") == slot["SK"] and _is_manual_item(
-            item,
-            slot["PK"],
-        ):
-            if _positive_integer(item.get("ttl")) != slot["ttl"]:
-                raise _BlockConflict(
-                    "slot occupancy record is inconsistent"
-                )
-            if existing_manual is not None:
-                raise _BlockConflict("slot occupancy record is inconsistent")
-            existing_manual = item
-            continue
+            _validate_occupancy_item(item, slot["PK"])
+            if item.get("SK") == own_key and _is_manual_item(item, slot["PK"]):
+                if _positive_integer(item.get("ttl")) != slot["ttl"]:
+                    raise _BlockConflict(
+                        "slot occupancy record is inconsistent"
+                    )
+                if own_key in found:
+                    raise _BlockConflict("slot occupancy record is inconsistent")
+                found[own_key] = item
+                continue
+            raise _BlockConflict("slot is already occupied")
+    if not found:
+        return None
+    if len(found) != len(wanted) or len({item["reservationId"] for item in found.values()}) != 1:
         raise _BlockConflict("slot is already occupied")
-    return existing_manual
+    return found[slot["SK"]]
 
 
 def _lock_versions(slot):
-    """The table's lock version for the date, read BEFORE the occupancy
-    check: bookings, moves and extensions bump it, so a block committed with
-    it can never overlap one of them (shared/reservations.py)."""
-    return r.read_lock_versions(
-        slot["PK"].removeprefix("LOCATION#"), slot["date"], [slot["tableId"]]
+    """The table's lock versions, read BEFORE the occupancy
+    check: bookings, moves and extensions bump them, so a block committed with
+    them can never overlap one of them (shared/reservations.py)."""
+    return r.read_locks(
+        slot["PK"].removeprefix("LOCATION#"), r.night_locks(slot["date"], [slot["tableId"]])
     )
 
 
@@ -1379,25 +1372,30 @@ def _put_manual_item(item, versions):
     # The row of a table hold whose time ran out may be taken over, like a
     # booking does (shared/reservations.py hold_items). The table's lock is
     # bumped in the same transaction (409 when another writer got there first).
-    location_id, date_str = item["PK"].removeprefix("LOCATION#"), item["SK"].split("#")[1]
-    put = {"Put": {
+    location_id = item["PK"].removeprefix("LOCATION#")
+    rows = _manual_rows(item)
+    puts = [{"Put": {
         "TableName": SLOT_OCCUPANCY_TABLE_NAME,
-        "Item": r.serialize(item),
+        "Item": r.serialize(row),
         "ConditionExpression": (
             "(attribute_not_exists(PK) AND attribute_not_exists(SK)) "
             "OR holdExpiresAt <= :now"
         ),
         "ExpressionAttributeValues": r.serialize({":now": int(_utc_now().timestamp())}),
-    }}
+    }} for row in rows]
+    locked = []
+    for row in rows:
+        _, date_str, clock, table_id = row["SK"].split("#")
+        locked.append((date_str, *clock.split("-"), table_id))
     try:
         dynamo.client().transact_write_items(
-            TransactItems=r.lock_updates(location_id, date_str, versions) + [put]
+            TransactItems=r.bump_locks(location_id, versions, locked) + puts
         )
     except ClientError as exc:
         if exc.response.get("Error", {}).get("Code") != "TransactionCanceledException":
             raise
         codes = [reason.get("Code") for reason in exc.response.get("CancellationReasons") or []]
-        if codes and codes[-1] == "ConditionalCheckFailed":
+        if "ConditionalCheckFailed" in codes[-len(puts):]:
             raise ClientError(
                 {"Error": {"Code": "ConditionalCheckFailedException"}}, "PutItem"
             ) from None
@@ -1527,6 +1525,22 @@ def _expected_manual_condition(item):
 
 
 def _delete_manual_item(item):
+    rows = _manual_rows(item)
+    if len(rows) > 1:
+        try:
+            dynamo.client().transact_write_items(TransactItems=[{"Delete": {
+                "TableName": SLOT_OCCUPANCY_TABLE_NAME,
+                "Key": r.serialize({"PK": row["PK"], "SK": row["SK"]}),
+                "ConditionExpression": "reservationId = :id",
+                "ExpressionAttributeValues": r.serialize({":id": item["reservationId"]}),
+            }} for row in rows])
+        except ClientError as exc:
+            if exc.response.get("Error", {}).get("Code") != "TransactionCanceledException":
+                raise
+            raise ClientError(
+                {"Error": {"Code": "ConditionalCheckFailedException"}}, "DeleteItem"
+            ) from None
+        return
     table(SLOT_OCCUPANCY_TABLE_NAME).delete_item(
         Key={"PK": item["PK"], "SK": item["SK"]},
         **_expected_manual_condition(item),

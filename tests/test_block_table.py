@@ -2883,7 +2883,7 @@ def test_block_loses_to_a_booking_that_took_the_lock_meanwhile(app_and_tables, m
     app, tables = app_and_tables
     put_prerequisites(tables)
     # A booking/extension bumped the lock between our read and our write.
-    monkeypatch.setattr(app, "_lock_versions", lambda slot: {TABLE_ID: 0})
+    monkeypatch.setattr(app, "_lock_versions", lambda slot: {("2026-09-20", TABLE_ID): 0})
     tables["occupancy"].put_item(Item=lock_item(1))
 
     response = app.handler(make_event(), None)

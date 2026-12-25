@@ -412,12 +412,44 @@ def _resolve_local_instant(naive_value, location_timezone):
     return candidates.pop()
 
 
+def _local_utc(location_timezone, day, minute):
+    """UTC instant of ``minute`` counted from local midnight of ``day``
+    (1440 and above is the next date); ValueError in a DST gap or fold."""
+    return _resolve_local_instant(datetime.combine(day, time()) + timedelta(minutes=minute), location_timezone)
+
+
+def booking_instants(location, date_str, start_minute, end_minute):
+    """(start, end) in UTC of a booking on ``date_str``, both in minutes from
+    that date's local midnight (an end above 1440 is on the next date).
+
+    The end is always the real time after the start, so on a night when the
+    clocks change a booking is offered only when its clock times also say so:
+    ending in the repeated hour means its first pass, ending on the very
+    minute the clocks jump forward (02:00 that reads 03:00) is allowed, and
+    ValueError for one that would run across the change."""
+    zone, day = location["timezone"], date.fromisoformat(date_str)
+    start = _local_utc(zone, day, start_minute)
+    end = start + timedelta(minutes=end_minute - start_minute)
+    wanted = datetime.combine(day, time()) + timedelta(minutes=end_minute)
+    minute = timedelta(minutes=1)
+    if (end.astimezone(zone).replace(tzinfo=None) != wanted
+            and (end - minute).astimezone(zone).replace(tzinfo=None) + minute != wanted):
+        raise ValueError("the booking runs across a clock change")
+    return start, end
+
+
 def _first_step(minute):
     return -(-minute // SLOT_STEP_MINUTES) * SLOT_STEP_MINUTES
 
 
-_DAY_END = 23 * 60 + 59  # a booking ends on the date it starts
+_DAY_END = 23 * 60 + 59  # how a booking that ends at midnight is stored
 _MIDNIGHT = 24 * 60
+
+
+def _stored_end(minute):
+    """A booking to midnight is stored as ending 23:59 on its own date (one
+    minute short); one that runs past it keeps its real end."""
+    return _DAY_END if minute == _MIDNIGHT else minute
 
 
 def _interval_starts(opens_at, closes_at, duration_at, last_seating, keep_start):
@@ -426,18 +458,38 @@ def _interval_starts(opens_at, closes_at, duration_at, last_seating, keep_start)
     (``duration_at``), up to ``last_seating`` minutes (or that length, if
     longer) before closing, plus ``keep_start`` (an existing booking's own
     time, which may predate the grid or the rule) when the booking fits the
-    interval. ``closes_at`` above 23:59 is a closing after midnight: last
-    seating counts from it, but the booking still ends by midnight, stored as
-    23:59 (one minute shorter than its rule)."""
-    def fits(start, latest_end):
-        return start + duration_at(start) <= min(latest_end, _MIDNIGHT)
+    interval. ``closes_at`` above 1440 is a closing after midnight: a booking
+    that starts before midnight may end after it, up to closing. Starts after
+    midnight belong to the next date."""
+    def fits(start):
+        return start + duration_at(start) <= closes_at
 
     starts = [start for start in range(_first_step(opens_at), min(closes_at, _DAY_END), SLOT_STEP_MINUTES)
-              if start != keep_start and fits(start, closes_at) and start <= closes_at - last_seating]
-    if keep_start is not None and opens_at <= keep_start and fits(keep_start, closes_at):
+              if start != keep_start and fits(start) and start <= closes_at - last_seating]
+    if keep_start is not None and opens_at <= keep_start and fits(keep_start):
         starts.append(keep_start)
         starts.sort()
-    return [(start, min(duration_at(start), _DAY_END - start)) for start in starts]
+    return [(start, _stored_end(start + duration_at(start)) - start) for start in starts]
+
+
+def _slot(location, date_str, start_minute, end_minute, rule):
+    """One slot dict; ValueError when a clock change falls in it. ``endMinute``
+    counts from the date's midnight, so it is above 1440 for a slot that ends
+    on the next date, and then ``midnightUtc`` is that midnight."""
+    start_utc, end_utc = booking_instants(location, date_str, start_minute, end_minute)
+    slot = {
+        "startTime": _clock_time(start_minute),
+        "endTime": _clock_time(end_minute % _MIDNIGHT),
+        "startMinute": start_minute,
+        "endMinute": end_minute,
+        "startUtc": start_utc,
+        "endUtc": end_utc,
+        "durationMinutes": end_minute - start_minute,
+        "rule": rule,
+    }
+    if end_minute > _MIDNIGHT:
+        slot["midnightUtc"] = _local_utc(location["timezone"], date.fromisoformat(date_str), _MIDNIGHT)
+    return slot
 
 
 def _candidate_slots(details, location, now, *, earliest=None, keep_start=None, keep_minutes=None):
@@ -457,7 +509,9 @@ def _candidate_slots(details, location, now, *, earliest=None, keep_start=None, 
     earliest = (now + LEAD_TIME) if earliest is None else earliest.astimezone(timezone.utc)
     requested_date = date.fromisoformat(details["date"])
     local_today = now.astimezone(location["timezone"]).date()
-    if requested_date < local_today:
+    if requested_date < local_today and not (
+            # Past midnight, a booking from last evening that still runs keeps its own time.
+            keep_start is not None and requested_date == local_today - timedelta(days=1)):
         raise ValueError("date must not be in the past")
     # Whole local days: the last bookable date is bookable all day, and a
     # floor-plan switch never starts before the local midnight after it.
@@ -480,50 +534,19 @@ def _candidate_slots(details, location, now, *, earliest=None, keep_start=None, 
     last_seating = booking_rules.last_seating_minutes(time_rules)
     slots = []
     # Hours past midnight: from 00:00 until the previous evening's closing,
-    # and this evening's hours with bookings ending by 23:59 (shared/booking_rules.py).
+    # and this evening's own hours up to its closing (shared/booking_rules.py).
     for opens_at, closes_at in booking_rules.date_spans(
             location["businessHours"], location.get("specialDays") or {}, requested_date):
         opens_at = max(opens_at, 0)
         starts = _interval_starts(opens_at, closes_at, lambda m: rule_at(m)["durationMinutes"],
                                   last_seating, keep_start)
         for start_minute, duration in starts:
-            end_minute = start_minute + duration
-            start_local = datetime.combine(
-                requested_date,
-                time(start_minute // 60, start_minute % 60),
-            )
-            end_local = datetime.combine(
-                requested_date,
-                time(end_minute // 60, end_minute % 60),
-            )
             try:
-                start_utc = _resolve_local_instant(
-                    start_local,
-                    location["timezone"],
-                )
-                end_utc = _resolve_local_instant(
-                    end_local,
-                    location["timezone"],
-                )
+                slot = _slot(location, details["date"], start_minute, start_minute + duration, rule_at(start_minute))
             except ValueError:
                 continue
-
-            if (
-                end_utc - start_utc == timedelta(minutes=duration)
-                and earliest <= start_utc
-            ):
-                slots.append(
-                    {
-                        "startTime": _clock_time(start_minute),
-                        "endTime": _clock_time(end_minute),
-                        "startMinute": start_minute,
-                        "endMinute": end_minute,
-                        "startUtc": start_utc,
-                        "endUtc": end_utc,
-                        "durationMinutes": duration,
-                        "rule": rule_at(start_minute),
-                    }
-                )
+            if earliest <= slot["startUtc"]:
+                slots.append(slot)
     return slots
 
 
@@ -1010,7 +1033,7 @@ def _layout_slots(location_id, slots, now):
         pending_snapshot = None
         if pending is not None and pending["status"] == _SCHEDULED:
             cutover = pending["parsedCutover"]
-            if any(slot["startUtc"] >= cutover for slot in slots):
+            if any(slot["startUtc"] >= cutover or slot.get("midnightUtc") == cutover for slot in slots):
                 pending_snapshot = _read_snapshot_item(
                     snapshot_table,
                     {
@@ -1098,6 +1121,17 @@ def _layout_slots(location_id, slots, now):
                         slot,
                         pending["version"],
                         pending_tables,
+                    )
+                )
+            elif slot.get("midnightUtc") == cutover:
+                # An evening that runs into the first night of the new plan:
+                # only tables both plans have, so nobody loses theirs at midnight.
+                kept = {table_details["tableId"] for table_details in pending_tables}
+                resolved_slots.append(
+                    _slot_layout(
+                        slot,
+                        state["currentVersion"],
+                        [t for t in current_tables if t["tableId"] in kept],
                     )
                 )
 
@@ -1192,7 +1226,13 @@ def _live_occupancies(items, now_epoch=None):
     return live
 
 
+def _next_date(date_str):
+    return (date.fromisoformat(date_str) + timedelta(days=1)).isoformat()
+
+
 def _occupancy_key_details(item, location_id, requested_date):
+    """The table and minutes of a row, counted from ``requested_date``'s
+    midnight: a row of the next date starts at 1440."""
     partition_key = f"LOCATION#{location_id}"
     if not isinstance(item, dict) or item.get("PK") != partition_key:
         raise _AvailabilityConflict("slot occupancy record is inconsistent")
@@ -1206,7 +1246,7 @@ def _occupancy_key_details(item, location_id, requested_date):
     raw_date, raw_range, table_id = parts[1:]
     try:
         if (
-            raw_date != requested_date
+            raw_date not in (requested_date, _next_date(requested_date))
             or _DATE_PATTERN.fullmatch(raw_date) is None
             or date.fromisoformat(raw_date).isoformat() != raw_date
             or raw_range.count("-") != 1
@@ -1227,10 +1267,11 @@ def _occupancy_key_details(item, location_id, requested_date):
             "slot occupancy record is inconsistent"
         ) from None
 
+    offset = 0 if raw_date == requested_date else _MIDNIGHT
     return {
         "tableId": table_id,
-        "startMinute": _minute_of_day(start_time),
-        "endMinute": _minute_of_day(end_time),
+        "startMinute": _minute_of_day(start_time) + offset,
+        "endMinute": _minute_of_day(end_time) + offset,
     }
 
 
@@ -1259,9 +1300,9 @@ def _validate_occupancy(item, location_id, requested_date):
         seated = item.get("seatedFrom")
         if seated is not None:
             seated = int(_canonical_number(seated, positive=False, integer=True))
-            if not 0 <= seated < details["startMinute"]:
+            if not 0 <= seated < details["startMinute"] % _MIDNIGHT:
                 raise ValueError
-            details = {**details, "startMinute": seated}
+            details = {**details, "startMinute": seated + details["startMinute"] // _MIDNIGHT * _MIDNIGHT}
     except (ArithmeticError, TypeError, ValueError):
         raise _AvailabilityConflict(
             "slot occupancy record is inconsistent"
@@ -1407,7 +1448,26 @@ AvailabilityServiceFailure = _AvailabilityServiceFailure
 intervals_overlap = _intervals_overlap
 minute_of_day = _minute_of_day
 query_occupancies = _query_occupancies
+next_date = _next_date
 validate_occupancy = _validate_occupancy
+
+
+def context_occupancies(context):
+    """The live slot rows that matter to a day context: its date's, and the
+    next date's when one of its slots runs past midnight."""
+    if not context["slots"]:
+        return []
+    rows = query_occupancies(context["locationId"], context["date"])
+    if any(slot["endMinute"] > _MIDNIGHT for slot in context["slots"]):
+        rows = rows + query_occupancies(context["locationId"], _next_date(context["date"]))
+    return rows
+
+
+def booked_minutes(start_time, end_time):
+    """Minutes from "HH:MM" to "HH:MM"; an end at or before the start is on
+    the next date."""
+    minutes = _minute_of_day(end_time) - _minute_of_day(start_time)
+    return minutes if minutes > 0 else minutes + _MIDNIGHT
 
 
 def set_tenant(tenant_id):
@@ -1480,36 +1540,33 @@ WALK_IN_STEP_MINUTES = 5
 WALK_IN_MAX_AGE_MINUTES = 10
 
 
-def _own_slot(location, requested_date, start_minute, minutes=None):
+def closes_after_midnight(location, date_str):
+    """Minutes from ``date_str``'s midnight to the closing of its evening when
+    that is after midnight (Saturday 18:00-02:00: 1560), else None."""
+    return max((closes for opens, closes in booking_rules.date_spans(
+        location["businessHours"], location.get("specialDays") or {}, date.fromisoformat(date_str))
+        if closes > _MIDNIGHT), default=None)
+
+
+def _own_slot(location, requested_date, start_minute, minutes=None, *, by_midnight=False):
     """One slot from ``start_minute``, whatever the opening hours, lead time,
     last seating or grid say: as long as ``minutes`` or the booking time rule
-    of that minute, ending by 23:59. None when nothing is left of the day or
-    a clock change falls in it."""
-    requested = date.fromisoformat(requested_date)
+    of that minute. It passes midnight only on an evening that is open past
+    it (not ``by_midnight``), else it ends 23:59. None when nothing is left of
+    the day or a clock change falls in it."""
     rule = booking_rules.resolve_booking_rule(
-        location.get("bookingTimeRules"), location["durationMinutes"], requested, start_minute)
-    end_minute = min(start_minute + (minutes or rule["durationMinutes"]), _DAY_END)
-    duration = end_minute - start_minute
-    if duration <= 0:
+        location.get("bookingTimeRules"), location["durationMinutes"], date.fromisoformat(requested_date),
+        start_minute)
+    end_minute = _stored_end(start_minute + (minutes or rule["durationMinutes"]))
+    if not minutes and end_minute > _MIDNIGHT and (
+            by_midnight or closes_after_midnight(location, requested_date) is None):
+        end_minute = _DAY_END
+    if end_minute <= start_minute:
         return None
     try:
-        start_utc, end_utc = (
-            _resolve_local_instant(datetime.combine(requested, time(m // 60, m % 60)), location["timezone"])
-            for m in (start_minute, end_minute))
+        return _slot(location, requested_date, start_minute, end_minute, rule)
     except ValueError:
         return None
-    if end_utc - start_utc != timedelta(minutes=duration):
-        return None
-    return {
-        "startTime": _clock_time(start_minute),
-        "endTime": _clock_time(end_minute),
-        "startMinute": start_minute,
-        "endMinute": end_minute,
-        "startUtc": start_utc,
-        "endUtc": end_utc,
-        "durationMinutes": duration,
-        "rule": rule,
-    }
 
 
 def _one_slot_context(location_id, requested_date, now, location, slot):
@@ -1530,7 +1587,8 @@ def walk_in_context(location_id, requested_date, now, *, location=None, start_ti
     A drop-in sits down now, so it has one slot: today (local), starting at
     the local time now rounded down to 5 minutes (12:38 -> 12:35), whatever
     the opening hours, special days, lead time or last seating say. Its
-    length is the booking time rule of that minute, ending by 23:59; a table
+    length is the booking time rule of that minute, past midnight only on an
+    evening open past it (else it ends 23:59); a table
     is free when nothing (booking, hold or block) overlaps it. A clock change
     inside it leaves no slot.
 
@@ -1554,7 +1612,12 @@ def walk_in_context(location_id, requested_date, now, *, location=None, start_ti
     slot = None
     if start % WALK_IN_STEP_MINUTES == 0 and current - WALK_IN_MAX_AGE_MINUTES <= start <= current:
         slot = _own_slot(location, requested_date, start)
-    return _one_slot_context(location_id, requested_date, now, location, slot)
+    context = _one_slot_context(location_id, requested_date, now, location, slot)
+    if slot and slot["endMinute"] > _MIDNIGHT and not any(s["tables"] for s in context["slots"]):
+        # A new floor plan takes over at midnight without any of tonight's tables.
+        slot = _own_slot(location, requested_date, start, by_midnight=True)
+        context = _one_slot_context(location_id, requested_date, now, location, slot)
+    return context
 
 
 def own_time_context(location_id, requested_date, now, start_time, minutes):
@@ -1577,23 +1640,14 @@ def read_location(location_id):
     return _read_location(location_id)
 
 
-def local_instant(location, date_str, minute):
-    """UTC instant of a local minute of day; ValueError in a DST gap or fold."""
-    naive = datetime.combine(date.fromisoformat(date_str), time()) + timedelta(minutes=minute)
-    if naive.date().isoformat() != date_str:
-        raise ValueError("time must be on the same day")
-    return _resolve_local_instant(naive, location["timezone"])
-
-
 def closing_minute(location, date_str, start_minute):
-    """Closing minute of the opening interval a booking starting at
-    ``start_minute`` belongs to on ``date_str`` (special days included), or
-    None when no interval contains it."""
-    requested = date.fromisoformat(date_str)
-    for interval in booking_rules.date_intervals(
-            location["businessHours"], location.get("specialDays") or {}, requested):
-        if _minute_of_day(interval["opensAt"]) <= start_minute < _minute_of_day(interval["closesAt"]):
-            return _minute_of_day(interval["closesAt"])
+    """Closing minute (above 1440 after midnight) of the opening interval a
+    booking starting at ``start_minute`` belongs to on ``date_str`` (special
+    days included), or None when no interval contains it."""
+    for opens, closes in booking_rules.date_spans(
+            location["businessHours"], location.get("specialDays") or {}, date.fromisoformat(date_str)):
+        if opens <= start_minute < closes:
+            return closes
     return None
 
 

@@ -257,12 +257,15 @@ def _list(event, location_id, ctx):
     bookings = _guest_bookings(location_id, ctx, now, today) if tables else []
     guests = t.guests_by_table(bookings, now, ctx.location) if tables else {}
     following = t.next_bookings(bookings, guests, now, ctx.location)
+    # Only when tonight's hours pass midnight: how far a stay may be extended.
+    closes = reservations.evening_closes_at(ctx.location, t.late_night_date(ctx.location, now) or today)
     return http.respond(200, {
         "version": version,
         "serverTime": t.iso(now),
         "tabs": [t.tab_view(x, _ticket_states(location_id, x["tabId"])) for x in open_tabs],
         "closedToday": [t.tab_view(x) for x in closed[:t.CLOSED_TODAY_MAX]],
         "tables": t.table_states(tables, locks, guests, following),
+        **({"eveningClosesAt": t.iso(closes)} if closes and closes > now else {}),
     })
 
 
@@ -367,12 +370,11 @@ def _open_conflict(location_id, table, now):
 
 def _guest_bookings(location_id, ctx, now, today):
     """The bookings a table's guest is picked from: today's, and just after
-    midnight also last night's arrived ones."""
+    midnight also last night's (seated, or booked past midnight and not here yet)."""
     bookings = reservations.list_day(location_id, today)
     yesterday = t.late_night_date(ctx.location, now)
     if yesterday:
-        bookings += [x for x in reservations.list_day(location_id, yesterday)
-                     if x.get("status") == reservations.ARRIVED]
+        bookings += reservations.list_day(location_id, yesterday)
     return bookings
 
 
@@ -408,7 +410,10 @@ def _guest(location_id, ctx, data, table, now, today):
             # Paid and gone: the table is free for someone else.
             raise t.TabError("table_not_seated")
         seated_here = item.get("status") == reservations.ARRIVED and table["tableId"] in (item.get("tableIds") or [])
-        if item.get("date") == today and item.get("status") in (
+        last_evening = item.get("date") == t.late_night_date(ctx.location, now)
+        waited_for = last_evening and item.get("status") in (reservations.RESERVED, reservations.PENDING) \
+            and now < reservations.parse_iso(item["endsAt"])
+        if (item.get("date") == today or waited_for) and item.get("status") in (
                 reservations.ARRIVED, reservations.RESERVED, reservations.PENDING):
             if seated_here or not needs_arrival:
                 booking = t.guest_view(item, location=ctx.location)
@@ -417,7 +422,7 @@ def _guest(location_id, ctx, data, table, now, today):
                 raise t.TabError("table_not_seated")
             else:
                 raise t.TabError("guest_moved")
-        elif item.get("date") == t.late_night_date(ctx.location, now) and t.still_seated(item, now, ctx.location):
+        elif last_evening and t.still_seated(item, now, ctx.location):
             if needs_arrival and not seated_here:
                 raise t.TabError("guest_moved")
             last_night = item if seated_here else None

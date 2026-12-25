@@ -718,10 +718,12 @@ def shortest_duration_minutes(rules, fallback_minutes):
 
 def blocking_window(rules, local_date, from_minute, to_minute):
     """A window without extension that the added time [from, to) of an
-    extension would run into, or None."""
-    for window in day_windows(rules, local_date):
-        if (not window["extension"]["allowed"]
-                and from_minute < minute_of_day(window["endTime"])
-                and minute_of_day(window["startTime"]) < to_minute):
-            return window
+    extension would run into, or None. Minutes from ``local_date``'s
+    midnight; above 1440 the next date's windows count."""
+    for days in (0, 1):
+        for window in day_windows(rules, local_date + timedelta(days=days)):
+            if (not window["extension"]["allowed"]
+                    and from_minute < minute_of_day(window["endTime"]) + days * 1440
+                    and minute_of_day(window["startTime"]) + days * 1440 < to_minute):
+                return window
     return None

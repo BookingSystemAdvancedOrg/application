@@ -297,8 +297,7 @@ def expire_items(item, now, *, action="expired", actor="system"):
     or a table hold that ran out / was let go -> expired, its tables
     released, its marker gone."""
     entry = r.history_entry(action, actor, now, status=r.EXPIRED)
-    versions = r.read_lock_versions(item["locationId"], item["date"], item.get("tableIds") or [])
-    return (r.lock_updates(item["locationId"], item["date"], versions) + r.release_items(item) + [{
+    return (r.release_items(item) + [{
         "Update": {
             "TableName": r.reservation_table(),
             "Key": r.serialize(r.reservation_key(item["locationId"], item["date"], item["reservationId"])),

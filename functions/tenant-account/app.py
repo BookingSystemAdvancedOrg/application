@@ -547,7 +547,7 @@ def _accept_dpa(ctx, event):
     if set(body) - {"version"}:
         raise ValueError("only version may be sent")
     version = body.get("version")
-    if not dpa.acceptable(version, _fresh_profile(ctx.tenant_id)):
+    if version != dpa.CURRENT_VERSION:
         return http.respond(
             HTTPStatus.CONFLICT.value,
             {"error": "dpa_version_outdated", "currentVersion": dpa.CURRENT_VERSION},

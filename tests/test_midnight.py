@@ -313,6 +313,28 @@ def test_staff_change_the_tables_and_party(late):
     assert edit(late, rid, {"tableIds": ["table-c"]})["statusCode"] == 400
 
 
+def test_a_seated_guest_past_midnight_changes_table_from_now(late):
+    """Bokningar's table change (docs/RESERVATIONS.md): the rest of the night counts, on both dates."""
+    without_table_orders(late)
+    rid, _ = booked(late, start="23:00")
+    late["clock"].value = local(DAY, 23, 5)
+    assert set_status(late, rid, "arrived")["statusCode"] == 200
+    # Taken after midnight: refused, though it is free until then.
+    assert book(late, "00:00", NEXT, tables=("table-c",), email="b@example.se", phone="070-999 88 77")["statusCode"] == 201
+    response = edit(late, rid, {"tableIds": ["table-c"]})
+    assert response["statusCode"] == 409 and body_of(response) == err("table_taken")
+    taken = f"SLOT#{NEXT}#00:00-02:00#table-c"
+    assert edit(late, rid, {"tableIds": ["table-a"], "partySize": 2})["statusCode"] == 200
+    assert keys(late) == [f"SLOT#{DAY}#23:00-23:59#table-a", f"SLOT#{NEXT}#00:00-01:00#table-a", taken]
+    # Still seated after midnight, and past the end.
+    late["clock"].value = local(NEXT, 0, 15)
+    assert edit(late, rid, {"tableIds": ["table-b"]})["statusCode"] == 200
+    assert keys(late) == [f"SLOT#{DAY}#23:00-23:59#table-b", f"SLOT#{NEXT}#00:00-01:00#table-b", taken]
+    late["clock"].value = local(NEXT, 1, 10)
+    assert edit(late, rid, {"tableIds": ["table-a"]})["statusCode"] == 200
+    assert (stored_item(late, rid)["date"], stored_item(late, rid)["endTime"]) == (DAY, "01:00")
+
+
 def test_a_move_over_midnight_and_back(late):
     rid, _ = booked(late, start="23:00")
     assert edit(late, rid, {"date": NEXT, "startTime": "00:00"})["statusCode"] == 200

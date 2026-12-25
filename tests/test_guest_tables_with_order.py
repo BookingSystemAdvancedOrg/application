@@ -1,13 +1,16 @@
 """Bokningar changes a seated party's tables where tables take orders: the
 open orders go along (table-order guests/{reservationId}/move)."""
 
+from datetime import datetime, timedelta, timezone
+from decimal import Decimal
+
 import pytest
 
 from shared import table_orders as t
 from shared import tenant as shared_tenant
 from tenant_support import LOC_A, TENANT_A, TENANT_TABLE
-from test_table_order_api import (BOOKED, booking, call, env, hold, holds, open_tab, put_booking,  # noqa: F401
-                                  two_tables, unseat)
+from test_table_order_api import (AFTER_MIDNIGHT, BOOKED, NEXT_DAY, RESERVATION, SLOTS, TODAY,  # noqa: F401
+                                  booking, call, env, hold, holds, open_tab, put_booking, two_tables, unseat)
 
 FREE = "2" * 32  # the fixture's nameless drop-in at t2
 
@@ -119,6 +122,50 @@ def test_a_write_in_between_is_read_again(env, monkeypatch):
 
     monkeypatch.setattr(t, "transact", lose_once)
     assert change(env, "t2")[0] == 200 and tab_of(env, tab)["tableId"] == "t2"
+
+
+def past_midnight(env):
+    """Åsa at t3 from 22:30 to 01:30, now 00:30, with an order."""
+    unseat(env, FREE)
+    start = datetime(2026, 11, 19, 21, 30, tzinfo=timezone.utc)
+    env.res.Table(RESERVATION).put_item(Item={
+        **booking(env), "startTime": "22:30", "endTime": "01:30", "bookedFor": t.iso(start),
+        "endsAt": t.iso(start + timedelta(hours=3))})
+    for day, span in ((TODAY, "22:30-23:59"), (NEXT_DAY, "00:00-01:30")):
+        row(env, "t3", day, span)
+    env.clock["now"] = AFTER_MIDNIGHT
+    return open_tab(env, "t3", reservationId=BOOKED)[1]["tab"]
+
+
+def row(env, table, day, span, reservation_id=BOOKED):
+    env.res.Table(SLOTS).put_item(Item={
+        "PK": f"LOCATION#{LOC_A}", "SK": f"SLOT#{day}#{span}#{table}", "reservationId": reservation_id,
+        "ttl": Decimal(int((AFTER_MIDNIGHT + timedelta(hours=3)).timestamp()))})
+
+
+def test_a_party_past_midnight_moves_on_both_dates_with_its_order(env):
+    tab = past_midnight(env)
+    status, body = change(env, "t2")
+    assert status == 200, body
+    assert (body["reservation"]["date"], body["reservation"]["endTime"]) == (TODAY, "01:30")
+    assert sorted(x["SK"] for x in env.res.Table(SLOTS).scan()["Items"] if x["SK"].startswith("SLOT#")) == [
+        f"SLOT#{TODAY}#22:30-23:59#t2", f"SLOT#{NEXT_DAY}#00:00-01:30#t2"]
+    assert tab_of(env, tab)["tableId"] == "t2"
+    # The order's own Flytta takes the same way back.
+    env.clock["now"] += timedelta(minutes=1)
+    tab = tab_of(env, tab)
+    status, body = call(env, "POST", f"{tab['tabId']}/move", {
+        "requestId": "f" * 32, "expectedVersion": tab["version"], "tableId": "t3"})
+    assert status == 200, body
+    assert holds(env) == [("t3", BOOKED), ("t3", BOOKED)]
+
+
+def test_a_table_booked_later_the_same_night_is_refused(env):
+    tab = past_midnight(env)
+    row(env, "t2", NEXT_DAY, "01:00-03:00", "e" * 32)
+    status, body = change(env, "t2")
+    assert status == 409 and body["message"] == "Bord 2 är upptaget från 01:00. Välj ett annat bord."
+    assert booking(env)["tableIds"] == ["t3"] and tab_of(env, tab)["tableId"] == "t3"
 
 
 def test_staff_with_only_bokningar_may_do_it_but_not_open_orders(env):

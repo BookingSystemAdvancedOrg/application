@@ -958,6 +958,8 @@ def staff_view(item):
         "history": item.get("history") or [],
         # What an owner refund can still give back (card part, öre).
         "refundable": refundable_amount(item),
+        # ... and with the gift card's part: sent back as ``left`` with a refund.
+        "refundLeft": refundable_amount(item) + gift_refundable(item),
         # What came back or a void gift card could not take, less what the
         # restaurant has marked as paid by hand; 0 = handled.
         "repayOre": repay_amount(item) if by_hand_total(item) else None,

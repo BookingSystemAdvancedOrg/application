@@ -37,6 +37,17 @@ def test_partial_then_rest_on_a_completed_order(env):
     assert body_of(refund(env, oid, amount=1)) == {"error": "nothing_to_refund"}
 
 
+def test_the_same_refund_sent_again_after_a_lost_answer_is_refused(env):
+    oid = place_and_pay(env)["orderId"]
+    assert o.staff_view(stored(env, oid))["refundLeft"] == TOTAL
+    first = body_of(refund(env, oid, amount=5000, left=TOTAL))
+    assert first["refundLeft"] == TOTAL - 5000
+    again = refund(env, oid, amount=5000, left=TOTAL)
+    assert again["statusCode"] == 409 and body_of(again) == {"error": "changed_retry"}
+    assert len(refund_calls(env)) == 1
+    assert refund(env, oid, amount=5000, left=TOTAL - 5000)["statusCode"] == 200
+
+
 def test_owner_only_and_paid_orders_only(env):
     oid = place_and_pay(env)["orderId"]
     assert refund(env, oid, role="staff_user", amount=100)["statusCode"] == 403

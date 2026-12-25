@@ -447,9 +447,11 @@ def finish_gift_refund(item, now):
     return refunds.finish(_GiftCardRefunds(item), item, pending, now, replay=True)[0] if pending else item
 
 
-def refund_order(item, amount, now, actor, *, reason=None, notify=True):
+def refund_order(item, amount, now, actor, *, reason=None, notify=True, left=None):
     """Owner refund of any amount up to what is left: the card part first, the
-    rest back to the gift card. The guest gets one message with both parts."""
+    rest back to the gift card. The guest gets one message with both parts.
+    ``left`` is what the owner's screen said was left: a request that is sent
+    again after its answer was lost finds less and is changed_retry."""
     if item.get("paymentStatus") not in PAID_STATUSES:
         raise o.InvalidState("not_paid")
     if item.get("status") not in REFUNDABLE_STATUSES:
@@ -458,6 +460,8 @@ def refund_order(item, amount, now, actor, *, reason=None, notify=True):
         finish_gift_refund(item, now)
         raise refunds.Conflict("changed_retry")  # what is left is not what the owner saw
     card_left = o.refundable_amount(item)
+    if left is not None and left != card_left + o.gift_refundable(item):
+        raise refunds.Conflict("changed_retry")
     amount = refunds.parse_amount(amount, card_left + o.gift_refundable(item))
     card = min(amount, card_left)
     if card:

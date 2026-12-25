@@ -23,7 +23,8 @@ TRIGGER:
          A card voided meanwhile takes nothing back: giftCard.unreturnedOre
          is what the restaurant pays the guest by hand, told once by e-mail.
     POST /locations/{locationId}/orders/{orderId}/refund
-         {"amount": öre (optional = what is left), "reason", "notifyGuest"}
+         {"amount": öre (optional = what is left), "left": the refundLeft
+         on the screen (optional), "reason", "notifyGuest"}
          Owner only: (part of) the payment back without cancelling, on
          confirmed / preparing / ready / completed paid orders. The card
          part (refundable) first, the rest back to the gift card
@@ -166,13 +167,14 @@ def _refund(event, location_id, ctx, order_id):
     owner only, (part of) the payment back without cancelling."""
     if not ctx.is_owner:
         raise tenant.TenantError(403, "owner_only")
-    data = http.body(event, allowed={"amount", "reason", "notifyGuest"})
+    data = http.body(event, allowed={"amount", "left", "reason", "notifyGuest"})
     item = o.load(location_id, order_id)
     if item.get("tenantId") != ctx.tenant_id:
         raise o.NotFound
     updated = order_payments.refund_order(item, data.get("amount"), o.now_utc(), ctx.sub,
                                           reason=refunds.parse_reason(data.get("reason")),
-                                          notify=refunds.parse_notify(data.get("notifyGuest")))
+                                          notify=refunds.parse_notify(data.get("notifyGuest")),
+                                          left=data.get("left"))
     logger.info(json.dumps({"order": "refunded", "orderId": order_id,
                             "total": int((updated.get("refund") or {}).get("amount") or 0)}))
     return http.respond(200, o.staff_view(updated))

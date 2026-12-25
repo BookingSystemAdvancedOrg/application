@@ -5695,6 +5695,13 @@ paths:
                   type: integer
                   minimum: 1
                   description: öre; default what is left
+                left:
+                  type: integer
+                  minimum: 0
+                  description: |
+                    The order's `refundLeft` as shown to the owner. 409
+                    `changed_retry` when it is no longer that, so a request
+                    sent again after a lost answer never refunds twice.
                 reason:
                   type: string
                   maxLength: 200
@@ -12342,6 +12349,9 @@ components:
               description: >-
                 What an owner refund can still give back to the card (öre);
                 the gift card's part is giftCard.refundableOre.
+            refundLeft:
+              type: integer
+              description: Both parts together (öre); send it back as `left` with a refund.
             repayOre:
               type: integer
               description: >-

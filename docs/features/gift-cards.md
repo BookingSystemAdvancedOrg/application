@@ -51,7 +51,9 @@ ADR: `infrastructure/docs/adr/ADR-E-gift-cards.md`. Contract: CONTRACTS.md 6.E, 
   failure; failures are counted per day, `failedDays`), TX `expire-<cardId>` once. The same
   index carries `CLEANUP#<day>` 24 months after a card is used, expired or
   void, when buyer/recipient contact, message and the email hashes are
-  removed (privacy.erase removes the same fields, hashes included).
+  removed. `privacy.erase` removes only the asker's side (buyer: e-mail and hash; recipient: name,
+  e-mail, hash and message) from the card and its purchase; the last address on a card that can still be
+  used stays and is listed in `keptItems`. `privacy.export` shows the asker's side only.
 - **Accounting** (`accounting.events`): sale debit Stripe / credit 2421; the
   card part of an online order moved from Stripe to 2421 (the order export
   books the whole order on Stripe); breakage debit 2421 / credit 3990; owner

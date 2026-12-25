@@ -980,34 +980,64 @@ def _cards_for(tenant_id, event):
     return [c for c in gc.all_cards(tenant_id) if email_hash in (c.get("buyerEmailHash"), c.get("recipientEmailHash"))]
 
 
-CONTACT_FIELDS = ("buyerEmail", "recipientName", "recipientEmail", "message")
-CARD_CONTACT_FIELDS = CONTACT_FIELDS + ("buyerEmailHash", "recipientEmailHash")  # the hashes find a person too
+BUYER_CONTACT = ("buyerEmail",)
+RECIPIENT_CONTACT = ("recipientName", "recipientEmail", "message")
+CONTACT_FIELDS = BUYER_CONTACT + RECIPIENT_CONTACT
+_HASHES = ("buyerEmailHash", "recipientEmailHash")  # they find a person too; on the card only
+CARD_CONTACT_FIELDS = CONTACT_FIELDS + _HASHES
 
 
-def _strip_contact(card):
-    gc.table().update_item(Key=gc.card_key(card["tenantId"], card["cardId"]),
-                           UpdateExpression="REMOVE " + ", ".join(CARD_CONTACT_FIELDS))
+def _strip_contact(card, fields=CARD_CONTACT_FIELDS):
+    """The purchase first: a repeat after a failure finds the card by its hash."""
     try:
         gc.table().update_item(Key=gc.purchase_key(card["tenantId"], card["purchaseId"]),
-                               UpdateExpression="REMOVE " + ", ".join(CONTACT_FIELDS),
+                               UpdateExpression="REMOVE " + ", ".join(f for f in fields if f not in _HASHES),
                                ConditionExpression="attribute_exists(PK)")
     except ClientError as exc:
         if not dynamo.conditional_failed(exc):
             raise
+    gc.table().update_item(Key=gc.card_key(card["tenantId"], card["cardId"]),
+                           UpdateExpression="REMOVE " + ", ".join(fields))
+
+
+def _sides(card, email_hash):
+    """(the person bought the card, the person got it): both when somebody
+    bought it for themselves."""
+    return card.get("buyerEmailHash") == email_hash, card.get("recipientEmailHash") == email_hash
+
+
+def _export_card(card, email_hash):
+    """Only the asker's own side: never the other person's e-mail."""
+    buyer, recipient = _sides(card, email_hash)
+    own = (BUYER_CONTACT + ("message",) if buyer else ()) + (RECIPIENT_CONTACT if recipient else ())
+    return {"kind": "gift_card", "cardId": card["cardId"], "last4": card["last4"],
+            "balanceOre": int(card["balanceOre"]), "status": gc.shown_status(card), "expiresAt": card["expiresAt"],
+            "role": "buyer" if buyer else "recipient", **{k: card[k] for k in own if card.get(k)}}
 
 
 def privacy_hook(event, erase):
+    """Erasing takes the asker's side off the card and its purchase; the
+    other person's stays. A card that can still be used keeps its last
+    address (without it a lost code can never be sent again) and is listed
+    in keptItems: refund it or erase again when it is used up."""
+    email_hash = gc.email_hash(event["tenantId"], event.get("email") or "")
     cards = _cards_for(event["tenantId"], event)
     if not erase:
-        mine = gc.email_hash(event["tenantId"], event.get("email") or "")
-        return {"items": [{"kind": "gift_card", "cardId": c["cardId"], "last4": c["last4"],
-                           "balanceOre": int(c["balanceOre"]), "status": gc.shown_status(c),
-                           "expiresAt": c["expiresAt"], "role": "buyer" if c.get("buyerEmailHash") == mine
-                           else "recipient"} for c in cards]}
+        return {"items": [_export_card(c, email_hash) for c in cards]}
+    kept = []
     for card in cards:
-        _strip_contact(card)
+        buyer, recipient = _sides(card, email_hash)
+        other_left = (card.get("buyerEmail") and not buyer) or (card.get("recipientEmail") and not recipient)
+        if other_left:
+            _strip_contact(card, BUYER_CONTACT + _HASHES[:1] if buyer else RECIPIENT_CONTACT + _HASHES[1:])
+        elif gc.shown_status(card) == "active" and int(card["balanceOre"]) > 0:
+            kept.append({"kind": "giftCard", "locationId": card.get("soldAtLocationId"), "status": "active",
+                         "date": gc.local_day(gc.parse_iso(card["expiresAt"])), "id": card["cardId"]})
+        else:
+            _strip_contact(card)
     # The card and its balance stay valid (bearer instrument, bookkeeping record).
-    return {"erased": {"giftCardContacts": len(cards)}, "kept": {"giftCards": len(cards)}}
+    return {"erased": {"giftCardContacts": len(cards) - len(kept)}, "kept": {"giftCards": len(cards)},
+            "keptItems": kept}
 
 
 def purge_hook(event):

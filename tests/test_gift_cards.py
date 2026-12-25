@@ -445,6 +445,9 @@ def test_list_searches_by_buyer_and_recipient(env):
     assert found("Åsa") == [] and gc.search_matches({"recipientName": "Åsa"}, "Åsa")  # NFD name, NFC query
     assert not gc.search_matches({"last4": "X01Z", "recipientName": "Bo"}, "olle@")  # a name is not read as a code
     assert http_call(env, "GET", "/tenant/gift-cards", query={"q": "olle"}, claims=STAFF_A)[1]["error"] == "no_access"
+    olle = next(c for c in gc.all_cards(TENANT_A) if c.get("buyerEmail") == "olle@foretag.se")
+    env.res.Table(TABLE).update_item(Key=gc.card_key(TENANT_A, olle["cardId"]), UpdateExpression="SET balanceOre = :z",
+                                     ExpressionAttributeValues={":z": 0})  # used up
     hook(env, "privacy.erase", tenantId=TENANT_A, email="olle@foretag.se")  # GDPR erase: no longer found or shown
     assert found("olle@") == [] and found("svensson") == []
     _, body = http_call(env, "GET", "/tenant/gift-cards", claims=OWNER_A)
@@ -891,17 +894,51 @@ def test_accounting_events_a_part_refunded_order_moves_stripe_to_the_liability(e
     assert roles == {"stripe": 50000 - 15000, "giftCardLiability": -50000 + 15000} and event["warnings"] == []
 
 
-def test_privacy_export_and_erase_keep_the_card(env):
+def _purchase(env):
+    return env.res.Table(TABLE).get_item(Key=gc.purchase_key(TENANT_A, P1))["Item"]
+
+
+def test_privacy_export_shows_only_the_askers_side(env):
     _, card_id = issue(env)
-    exported = hook(env, "privacy.export", tenantId=TENANT_A, email="sara@example.se")
-    assert [i["role"] for i in exported["items"]] == ["recipient"]
-    erased = hook(env, "privacy.erase", tenantId=TENANT_A, email="kopare@example.se")
-    assert erased["erased"] == {"giftCardContacts": 1}
     card = gc.get_card(TENANT_A, card_id)
-    assert "buyerEmail" not in card and "recipientEmail" not in card and card["status"] == "active"
-    assert "buyerEmailHash" not in card and "recipientEmailHash" not in card  # the hashes identify a person too
-    assert hook(env, "privacy.export", tenantId=TENANT_A, email="sara@example.se")["items"] == []
+    (got,) = hook(env, "privacy.export", tenantId=TENANT_A, email="sara@example.se")["items"]
+    assert got["role"] == "recipient" and got["recipientEmail"] == "sara@example.se" and "buyerEmail" not in got
+    assert got["recipientName"] == card["recipientName"] and got["message"] == card["message"]
+    (bought,) = hook(env, "privacy.export", tenantId=TENANT_A, email="kopare@example.se")["items"]
+    assert bought["role"] == "buyer" and bought["buyerEmail"] == "kopare@example.se"
+    assert bought["message"] == card["message"] and "recipientEmail" not in bought and "recipientName" not in bought
     assert hook(env, "privacy.export", tenantId=TENANT_B, email="sara@example.se")["items"] == []
+
+
+def test_privacy_erase_takes_one_side_and_keeps_a_usable_card_reachable(env):
+    _, card_id = issue(env)
+    erased = hook(env, "privacy.erase", tenantId=TENANT_A, email="sara@example.se")
+    assert erased["erased"] == {"giftCardContacts": 1} and erased["keptItems"] == []
+    for row in (gc.get_card(TENANT_A, card_id), _purchase(env)):
+        assert row["buyerEmail"] == "kopare@example.se"
+        assert not {"recipientEmail", "recipientEmailHash", "recipientName", "message"} & set(row)
+    assert hook(env, "privacy.export", tenantId=TENANT_A, email="sara@example.se")["items"] == []
+    # The buyer is now the only way to send a lost code again: kept and listed while the card can be used.
+    kept = hook(env, "privacy.erase", tenantId=TENANT_A, email="kopare@example.se")
+    assert kept["erased"] == {"giftCardContacts": 0}
+    (item,) = kept["keptItems"]
+    assert (item["kind"], item["id"], item["status"], item["locationId"]) == ("giftCard", card_id, "active", LOC_A)
+    assert gc.get_card(TENANT_A, card_id)["buyerEmail"] == "kopare@example.se"
+    env.res.Table(TABLE).update_item(Key=gc.card_key(TENANT_A, card_id), UpdateExpression="SET balanceOre = :z",
+                                     ExpressionAttributeValues={":z": 0})
+    done = hook(env, "privacy.erase", tenantId=TENANT_A, email="kopare@example.se")
+    assert done["erased"] == {"giftCardContacts": 1} and done["keptItems"] == []
+    card = gc.get_card(TENANT_A, card_id)
+    assert "buyerEmail" not in card and "buyerEmailHash" not in card and card["status"] == "active"
+    assert "buyerEmail" not in _purchase(env)
+
+
+def test_privacy_erase_of_the_buyer_leaves_the_recipient(env):
+    _, card_id = issue(env)
+    hook(env, "privacy.erase", tenantId=TENANT_A, email="kopare@example.se")
+    card = gc.get_card(TENANT_A, card_id)
+    assert "buyerEmail" not in card and "buyerEmailHash" not in card
+    assert card["recipientEmail"] == "sara@example.se" and card["recipientEmailHash"]
 
 
 def test_purge_keeps_bookkeeping_rows_with_ttl(env):

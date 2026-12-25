@@ -130,6 +130,17 @@ def test_a_coming_booking_and_a_guest_at_the_table_keep_their_card(env, guest, b
     assert erase(env)[1] is None
 
 
+def test_a_fee_started_during_the_erasure_keeps_the_booking(env, guest, booking, stripe, monkeypatch):  # noqa: F811
+    booking(status=r.NO_SHOW)
+
+    def charged_meanwhile(method, path, params=None, **_):
+        booking(status=r.NO_SHOW, payment={**FEE, "status": "pending"})
+        return {"deleted": True}
+    monkeypatch.setattr(stripe_client, "request", charged_meanwhile)
+    assert erase(env)[1]["reason"] == "fee_open"
+    assert row(guest)["customerEmail"] == ANNA["customerEmail"] and row(guest)["stripeCustomerId"] == "cus_1"
+
+
 def test_too_little_time_left_is_reported(env, guest, booking, stripe):  # noqa: F811
     class Short:
         def get_remaining_time_in_millis(self):

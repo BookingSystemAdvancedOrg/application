@@ -633,12 +633,20 @@ class _Cards:
 
 
 def _anonymise(name, kind, item, now, note=None):
+    """False when it was already done, or a fee started since `item` was read."""
     expr, names, values = retention.anonymise_update(kind, item, now, note=note, also=guarantee.CARD_FIELDS)
     names["#pk"] = "PK"
+    condition = "attribute_exists(#pk) AND attribute_not_exists(#a)"
+    if kind == "booking":
+        names["#pay"] = "payment"
+        if "payment" in item:
+            condition += " AND #pay = :seen"
+            values[":seen"] = item["payment"]
+        else:
+            condition += " AND attribute_not_exists(#pay)"
     try:
         dynamo.table(name).update_item(
-            Key={"PK": item["PK"], "SK": item["SK"]}, UpdateExpression=expr,
-            ConditionExpression="attribute_exists(#pk) AND attribute_not_exists(#a)",
+            Key={"PK": item["PK"], "SK": item["SK"]}, UpdateExpression=expr, ConditionExpression=condition,
             ExpressionAttributeNames=names, ExpressionAttributeValues=values)
         return True
     except ClientError as exc:
@@ -762,7 +770,12 @@ def _erase(ctx, email, phone, context=None):
                     if not consent.conditional_failed(exc):
                         raise
         if not item.get("anonymisedAt"):
-            result["anonymised"] += int(_anonymise(table_name, kind, item, now, note))
+            done = _anonymise(table_name, kind, item, now, note)
+            result["anonymised"] += int(done)
+            if kind == "booking" and not done:
+                item = _as_stored(table_name, item)
+                if item and not item.get("anonymisedAt"):  # staff charged a fee in the same moment
+                    result["kept"].append(_kept(kind, item, "fee_open"))
         if kind == "catering" and not item.get("guestTextAnonymisedAt"):
             result["offerRecordsAnonymised"] += _anonymise_offers(table_name, item, now)
     result["stripeCustomersDeleted"] = cards.deleted

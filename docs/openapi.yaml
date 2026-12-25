@@ -7431,8 +7431,11 @@ paths:
         0, see docs/privacy.md section 7). Unlocked offer
         files (also the unlocked copies of a binding contract's evidence)
         are deleted where the function has the documents bucket
-        (documentsDeleted). Items still in progress are kept and listed;
-        cancel them first.
+        (documentsDeleted). The Stripe Customer of a card guarantee is
+        deleted before its booking is anonymised (stripeCustomersDeleted).
+        Items still in progress are kept and listed; cancel them first. A
+        booking whose fee is open, or whose Stripe Customer could not be
+        deleted, is kept with a reason: erase again. Safe to repeat.
       security:
         - bearerAuth: []
       x-required-groups: [owner_user]
@@ -7470,11 +7473,18 @@ paths:
                     items:
                       type: object
                       properties:
-                        kind: {type: string, enum: [booking, order, catering]}
+                        kind: {type: string, enum: [booking, order, catering, ticketOrder, ticket, giftCard]}
                         locationId: {type: string}
                         status: {type: string}
-                        date: {type: string, nullable: true}
+                        date: {type: string, nullable: true, description: 'Day of the visit, delivery or event; the last day a gift card is valid.'}
                         id: {type: string}
+                        reason:
+                          type: string
+                          enum: [fee_open, stripe_unavailable, stripe_refused]
+                          description: >-
+                            Only when the booking itself is over. fee_open: its fee is running, can be charged again,
+                            is being refunded or is disputed. stripe_unavailable, stripe_refused: the saved card could
+                            not be deleted at Stripe; erase again.
                   keptEvidence:
                     type: array
                     description: Catering contracts whose locked signature evidence is kept, and why.
@@ -7493,6 +7503,7 @@ paths:
                               file: {type: string}
                               alsoIn: {type: array, items: {type: string}}
                               lockedUntil: {type: string}
+                  stripeCustomersDeleted: {type: integer, description: Stripe Customers (contact details and saved card) deleted on the restaurant's account.}
                   documentsDeleted: {type: integer, description: Versions of unlocked offer files deleted.}
                   documentsLocked: {type: integer, description: Versions of offer files S3 refused to delete because they are locked; they stay until the lock ends.}
                   offerRecordsAnonymised: {type: integer, description: Offer documents in the catering history stripped of the guest's contact details.}

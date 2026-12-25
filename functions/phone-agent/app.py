@@ -623,51 +623,90 @@ def _phone(event):
         return None
 
 
-def _guest_rows(tenant_id, phone):
-    wanted = pa.phone_hash(tenant_id, phone)
+def _guest_rows(tenant_id, phone, reservation_ids=()):
+    """(calls, callbacks) of a guest: by the number (the one they called
+    from, the one to call back), by the bookings a call made or changed, and
+    each call's callbacks and each callback's call, whatever number is on
+    them. Calls found only through a callback come first: an erasure that
+    stops halfway still finds them the next time."""
+    wanted = pa.phone_hash(tenant_id, phone) if phone else None
+    booked = {x for x in reservation_ids if isinstance(x, str) and x}
     # One query: the "CALL" prefix already covers CALL#... and CALLBACK#...
     # (a second CALLBACK# query would list every callback twice).
     rows = pa.query_all(pa.tenant_pk(tenant_id), "CALL", ConsistentRead=True)
-    found_calls = [r for r in rows if r["SK"].startswith("CALL#") and "#T#" not in r["SK"]
-                   and r.get("fromHash") == wanted]
-    found_callbacks = [r for r in rows if r["SK"].startswith("CALLBACK#") and r.get("phoneHash") == wanted]
-    return found_calls, found_callbacks
+    all_calls = [r for r in rows if r["SK"].startswith("CALL#") and "#T#" not in r["SK"]]
+    all_callbacks = [r for r in rows if r["SK"].startswith("CALLBACK#")]
+
+    def direct_call(c):
+        return bool(wanted and c.get("fromHash") == wanted) or c.get("reservationId") in booked
+
+    def direct_callback(cb):
+        return bool(wanted and cb.get("phoneHash") == wanted)
+
+    call_ids = {c.get("callId") for c in all_calls if direct_call(c)}
+    call_ids |= {cb.get("callId") for cb in all_callbacks if direct_callback(cb)}
+    call_ids.discard(None)
+    found_calls = [c for c in all_calls if c.get("callId") in call_ids]
+    found_callbacks = [cb for cb in all_callbacks if direct_callback(cb) or cb.get("callId") in call_ids]
+    return sorted(found_calls, key=direct_call), found_callbacks
 
 
-def privacy_export(tenant_id, phone):
-    found_calls, found_callbacks = _guest_rows(tenant_id, phone)
+def privacy_export(tenant_id, phone, reservation_ids=()):
+    found_calls, found_callbacks = _guest_rows(tenant_id, phone, reservation_ids)
+    wanted = pa.phone_hash(tenant_id, phone) if phone else None
+    # A call found only by a booking may be somebody else's who booked for the guest: no number of theirs.
+    own = {c.get("callId") for c in found_calls if wanted and c.get("fromHash") == wanted}
+    own |= {cb.get("callId") for cb in found_callbacks if wanted and cb.get("phoneHash") == wanted}
     items = [{"kind": "phone_call", "locationId": c.get("locationId"), "startedAt": c.get("startedAt"),
-              "outcome": c.get("outcome"), "summary": c.get("summary") or "",
+              **({"from": c["from"]} if c.get("from") and c.get("callId") in own else {}),
+              "outcome": c.get("outcome"), "summary": c.get("summary") or "", "recorded": bool(c.get("recording")),
               "turns": [t.get("text") for t in pa.query_all(pa.tenant_pk(tenant_id), c["SK"] + "#T#")]}
              for c in found_calls]
     items += [{"kind": "phone_callback", "locationId": c.get("locationId"), "topic": c.get("topic"),
+               **({k: c.get(k) for k in ("name", "phone", "preferredTime")} if c.get("callId") in own
+                  or (wanted and c.get("phoneHash") == wanted) else {}),
                "createdAt": c.get("createdAt"), "status": c.get("status")} for c in found_callbacks]
     return {"items": items}
 
 
-def privacy_erase(tenant_id, phone):
+def _erase_call(tenant_id, c):
+    """Recording and turns first, the call row last: it is what a repeat
+    after a failure finds them by. -> turns erased."""
+    recording = pa.plain(c.get("recording") or {})
+    if recording.get("key") and os.environ.get("RECORDINGS_BUCKET"):
+        client("s3").delete_object(Bucket=os.environ["RECORDINGS_BUCKET"], Key=recording["key"])
+    turns = pa.query_all(pa.tenant_pk(tenant_id), c["SK"] + "#T#")
+    for t in turns:
+        pa.table().update_item(Key={"PK": t["PK"], "SK": t["SK"]},
+                               UpdateExpression="SET #x = :r REMOVE textSv, textEn",
+                               ExpressionAttributeNames={"#x": "text"},
+                               ExpressionAttributeValues={":r": "[raderad]"})
+    pa.table().update_item(Key={"PK": c["PK"], "SK": c["SK"]},
+                           UpdateExpression="REMOVE #f, fromHash, summary, recording, agentMessages, toolState, "
+                                            "heldFragment, lastTurn",
+                           ExpressionAttributeNames={"#f": "from"})
+    return len(turns)
+
+
+def _erase_callback(cb):
+    pa.table().update_item(Key={"PK": cb["PK"], "SK": cb["SK"]},
+                           UpdateExpression="REMOVE #n, phone, phoneHash, topic, preferredTime",
+                           ExpressionAttributeNames={"#n": "name"})
+
+
+def privacy_erase(tenant_id, phone, reservation_ids=()):
     """Removes the caller's number, name, summary, every turn's text (kept as
-    "[raderad]") with its translations and the recording; keeps minutes and the disclosure evidence."""
-    found_calls, found_callbacks = _guest_rows(tenant_id, phone)
-    turns = 0
-    for c in found_calls:
-        recording = pa.plain(c.get("recording") or {})
-        if recording.get("key") and os.environ.get("RECORDINGS_BUCKET"):
-            client("s3").delete_object(Bucket=os.environ["RECORDINGS_BUCKET"], Key=recording["key"])
-        pa.table().update_item(Key={"PK": c["PK"], "SK": c["SK"]},
-                               UpdateExpression="REMOVE #f, fromHash, summary, recording, agentMessages, toolState, "
-                                                "heldFragment, lastTurn",
-                               ExpressionAttributeNames={"#f": "from"})
-        for t in pa.query_all(pa.tenant_pk(tenant_id), c["SK"] + "#T#"):
-            pa.table().update_item(Key={"PK": t["PK"], "SK": t["SK"]},
-                                   UpdateExpression="SET #x = :r REMOVE textSv, textEn",
-                                   ExpressionAttributeNames={"#x": "text"},
-                                   ExpressionAttributeValues={":r": "[raderad]"})
-            turns += 1
+    "[raderad]") with its translations and the recording, and the callbacks'
+    name, number, topic and time; keeps minutes and the disclosure evidence."""
+    found_calls, found_callbacks = _guest_rows(tenant_id, phone, reservation_ids)
+    wanted = pa.phone_hash(tenant_id, phone) if phone else None
+    own = [cb for cb in found_callbacks if wanted and cb.get("phoneHash") == wanted]
     for cb in found_callbacks:
-        pa.table().update_item(Key={"PK": cb["PK"], "SK": cb["SK"]},
-                               UpdateExpression="REMOVE #n, phone, phoneHash, topic",
-                               ExpressionAttributeNames={"#n": "name"})
+        if cb not in own:
+            _erase_callback(cb)
+    turns = sum(_erase_call(tenant_id, c) for c in found_calls)
+    for cb in own:  # last: they lead to calls made from another number
+        _erase_callback(cb)
     return {"erased": {"calls": len(found_calls), "turns": turns, "callbacks": len(found_callbacks)},
             "kept": {"callMinutes": len(found_calls)}}
 
@@ -730,11 +769,12 @@ def _hook(event):
             return billing_usage(tenant_id, event)
         if hook in ("privacy.export", "privacy.erase"):
             phone = _phone(event)
-            if not phone:
+            booked = event.get("reservationIds") if isinstance(event.get("reservationIds"), list) else []
+            if not phone and not booked:
                 return {"ok": True, "items": []} if hook == "privacy.export" else {"ok": True, "erased": {},
                                                                                     "kept": {}}
-            return {"ok": True, **(privacy_export(tenant_id, phone) if hook == "privacy.export"
-                                   else privacy_erase(tenant_id, phone))}
+            return {"ok": True, **(privacy_export(tenant_id, phone, booked) if hook == "privacy.export"
+                                   else privacy_erase(tenant_id, phone, booked))}
     except pa.PhoneAgentError as exc:
         return {"ok": False, "status": exc.status, "code": exc.code.replace(" ", "_")}
     return {"ok": False, "status": 400, "code": "unknown_hook"}

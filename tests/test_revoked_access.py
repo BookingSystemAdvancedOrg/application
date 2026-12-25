@@ -91,10 +91,11 @@ def test_access_is_closed_even_when_cognito_fails(app_state, change, method):  #
     app, user_table, cognito = app_state
     put_user(user_table)
     getattr(cognito, method).side_effect = client_error("InternalErrorException", method)
+    old = token(int(time.time()))  # held before the change: one made after it may be from the next second
 
     assert app.handler(CHANGES[change], None)["statusCode"] == 503
 
-    assert status(token(int(time.time()))) == REFUSED
+    assert status(old) == REFUSED
 
 
 def test_nothing_changes_in_cognito_when_access_cannot_be_closed(app_state, monkeypatch):  # noqa: F811

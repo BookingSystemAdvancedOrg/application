@@ -249,6 +249,69 @@ def test_billing_usage_privacy_and_purge(env):
     assert env.api.handler({"hook": "nope", "tenantId": TENANT_A})["code"] == "unknown_hook"
 
 
+OTHER = "+46709998877"
+
+
+def _erase_rows(env, **who):
+    return env.api.handler({"hook": "privacy.erase", "tenantId": TENANT_A, **who})["erased"]
+
+
+def _turn_texts(call_id):
+    return {t["text"] for t in pa.query_all(pa.tenant_pk(TENANT_A), pa.call_key(TENANT_A, call_id)["SK"] + "#T#")}
+
+
+def test_erasing_the_spoken_number_reaches_the_call_it_was_given_in(env):
+    enable(env)
+    call_id = _a_call(env)  # rings from CALLER, asks to be called back on OTHER
+    env.live.add_callback_for(env.live.calls.get_call(TENANT_A, call_id))(
+        name="Anna", phone=OTHER, topic="Allergier", preferred="efter 17")
+    items = env.api.handler({"hook": "privacy.export", "tenantId": TENANT_A, "phone": OTHER})["items"]
+    assert [i["kind"] for i in items] == ["phone_call", "phone_callback"]
+    assert items[0]["from"] == CALLER
+    assert (items[1]["name"], items[1]["phone"], items[1]["preferredTime"]) == ("Anna", OTHER, "efter 17")
+    erased = _erase_rows(env, phone=OTHER)
+    assert (erased["calls"], erased["callbacks"]) == (1, 1)
+    row = env.live.calls.get_call(TENANT_A, call_id)
+    assert "from" not in row and "fromHash" not in row and _turn_texts(call_id) == {"[raderad]"}
+    assert _erase_rows(env, phone=OTHER) == {"calls": 0, "turns": 0, "callbacks": 0}  # nothing left to find
+
+
+def test_erasing_the_calling_number_reaches_its_callback(env):
+    enable(env)
+    call_id = _a_call(env)
+    env.live.add_callback_for(env.live.calls.get_call(TENANT_A, call_id))(name="Anna", phone=OTHER, topic="Allergier",
+                                                                         preferred="efter 17")
+    assert _erase_rows(env, phone=CALLER)["callbacks"] == 1
+    (cb,) = pa.query_all(pa.tenant_pk(TENANT_A), "CALLBACK#")
+    assert not {"name", "phone", "phoneHash", "topic", "preferredTime"} & set(cb)
+
+
+def test_a_call_is_found_by_the_booking_it_made(env):
+    """An erasure by e-mail only, or a booking made from another number."""
+    enable(env)
+    call_id = _a_call(env)
+    key = pa.call_key(TENANT_A, call_id)
+    pa.table().update_item(Key=key, UpdateExpression="SET reservationId = :r", ExpressionAttributeValues={":r": "res-1"})
+    who = {"email": "anna@example.se", "reservationIds": ["res-1"]}
+    (item,) = env.api.handler({"hook": "privacy.export", "tenantId": TENANT_A, **who})["items"]
+    assert item["kind"] == "phone_call" and "from" not in item  # may be somebody else's number
+    assert _erase_rows(env, email="anna@example.se", reservationIds=["res-2"])["calls"] == 0
+    assert env.api.handler({"hook": "privacy.erase", "tenantId": TENANT_B, **who})["erased"]["calls"] == 0
+    assert _erase_rows(env, **who)["calls"] == 1 and _turn_texts(call_id) == {"[raderad]"}
+
+
+def test_an_erasure_that_stops_halfway_finds_the_call_again(env, monkeypatch):
+    enable(env)
+    call_id = _a_call(env)
+    env.live.add_callback_for(env.live.calls.get_call(TENANT_A, call_id))(name="Anna", phone=OTHER, topic="Allergier")
+    real = env.api._erase_call
+    monkeypatch.setattr(env.api, "_erase_call", lambda *_: 1 / 0)
+    with pytest.raises(ZeroDivisionError):
+        _erase_rows(env, phone=OTHER)
+    monkeypatch.setattr(env.api, "_erase_call", real)
+    assert _erase_rows(env, phone=OTHER)["calls"] == 1
+
+
 def test_privacy_hooks_count_a_callback_once(env):
     """CALL# and CALLBACK# share the "CALL" prefix: one query, no double
     listing of the guest's callbacks."""

@@ -134,7 +134,8 @@ paths:
         `SOFTWARE_TOKEN_MFA` comes for a user who turned on two-step login.
         Errors: `invalid code` (the session still works, try again), `code
         already used` (400), `session expired` (401, sign in again). At most 5
-        wrong codes per user per 15 minutes.
+        wrong codes per user per 15 minutes; `username` must be the
+        `challengeUsername` here, an email address is refused (400).
       security: []
       x-required-groups: []
       requestBody:

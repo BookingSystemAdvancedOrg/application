@@ -71,9 +71,9 @@ def call(app, action, body=None, access_token=None):  # noqa: F811
     return response["statusCode"], json.loads(response["body"])
 
 
-def answer_code(app, code=CODE, username=SUB):  # noqa: F811
+def answer_code(app, code=CODE, username=SUB, session="s" * 20):  # noqa: F811
     response = app.handler(auth_event("challenge", {
-        "challengeName": "SOFTWARE_TOKEN_MFA", "session": "s" * 20, "username": username,
+        "challengeName": "SOFTWARE_TOKEN_MFA", "session": session, "username": username,
         "responses": {"SOFTWARE_TOKEN_MFA_CODE": code}}), None)
     return response["statusCode"], json.loads(response["body"])
 
@@ -166,6 +166,11 @@ def test_five_wrong_codes_per_user_whatever_the_route(app, cognito, guard):  # n
     assert answer_code(app, username="another-user")[0] == 400
 
 
+def test_the_email_gives_no_second_set_of_tries(app, cognito):  # noqa: F811
+    assert answer_code(app, username="owner+1@example.com")[0] == 400
+    cognito.respond_to_auth_challenge.assert_not_called()
+
+
 def test_right_codes_are_not_counted(app, cognito, guard):  # noqa: F811
     assert [answer_code(app)[0] for _ in range(8)] == [200] * 8
 
@@ -206,6 +211,13 @@ def test_what_the_code_step_answers(app, cognito, error, message, status, code):
     cognito.respond_to_auth_challenge.side_effect = cognito_error(error, message)
     got, body = answer_code(app)
     assert (got, body.get("code", body["error"])) == (status, code)
+
+
+@pytest.mark.parametrize("session", ["x", "s" * 4097])
+def test_a_made_up_session_is_not_a_fault_of_ours(app, cognito, session):  # noqa: F811
+    status, body = answer_code(app, session=session)
+    assert (status, body["code"]) == (401, "session_expired")
+    cognito.respond_to_auth_challenge.assert_not_called()
 
 
 @pytest.mark.parametrize("code", ["", "12345", "1234567", "abcdef"])

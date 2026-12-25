@@ -187,6 +187,8 @@ LOGIN_LIMITS = (
 # Wrong authenticator codes per user, on every route that takes one.
 MFA_CODE_LIMIT = (5, 15 * 60)
 TOTP = "SOFTWARE_TOKEN_MFA"
+# Cognito's own limits; outside them the call fails as if the service were down.
+SESSION_MIN, SESSION_MAX = 20, 4096
 # The name the authenticator app shows, so a dev login is not taken for the real one.
 TOTP_ISSUER = "Booqy" if ENVIRONMENT == "prod" else f"Booqy {ENVIRONMENT}"
 _JWT_PATTERN = re.compile(r"[A-Za-z0-9_=-]+\.[A-Za-z0-9_=-]+\.[A-Za-z0-9_=-]+")
@@ -530,6 +532,12 @@ def handle_challenge(body, cookie_mode=False):
 
     if challenge_name == TOTP:
         code = _totp_code(responses, "SOFTWARE_TOKEN_MFA_CODE")
+        # Cognito takes the email too, but the wrong codes are counted per user
+        # id: two names would give twice the guesses.
+        if "@" in username:
+            raise ValueError("username must be the challengeUsername from the login answer")
+        if not SESSION_MIN <= len(session) <= SESSION_MAX:
+            return _auth_error_response(HTTPStatus.UNAUTHORIZED.value, "session expired")
         counted = _count_code(username)
         try:
             response = _answer_totp(username, session, code)

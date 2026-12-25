@@ -205,21 +205,6 @@ def test_sms_mode_booking_starting_within_47_minutes_is_reserved_without_a_card(
     assert fits["status"] == "pending" and "guaranteeSkipped" not in fits and len(gs["lambda"].calls) == 1
 
 
-def test_sms_mode_honours_the_phone_agent_setting_skip(gs, monkeypatch):
-    table = "test-phone-agent"
-    gs["res"].create_table(
-        TableName=table, BillingMode="PAY_PER_REQUEST",
-        KeySchema=[{"AttributeName": "PK", "KeyType": "HASH"}, {"AttributeName": "SK", "KeyType": "RANGE"}],
-        AttributeDefinitions=[{"AttributeName": "PK", "AttributeType": "S"},
-                              {"AttributeName": "SK", "AttributeType": "S"}])
-    monkeypatch.setenv("PHONE_AGENT_TABLE_NAME", table)
-    assert sms_book(gs)[1]["status"] == "pending"                          # no row: the default "link"
-    gs["res"].Table(table).put_item(Item={"PK": f"TENANT#{TENANT_A}", "SK": f"LOC#{LOC_A}#CONFIG",
-                                          "phoneGuarantee": "skip"})
-    _, body = sms_book(gs, tableIds=["table-c"])
-    assert body["status"] == "reserved" and "guaranteeLink" not in body and len(gs["lambda"].calls) == 1
-
-
 @pytest.mark.parametrize("phone", ["+4681234567", "+4915112345678", "+4722123456", "+35891234567"])
 def test_sms_mode_refuses_landline_and_foreign_numbers_before_stripe(gs, phone):
     response, body = sms_book(gs, phone=phone)

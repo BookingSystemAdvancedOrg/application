@@ -26,6 +26,11 @@ Print table (PRINT_TABLE_NAME), one partition per location:
     its TICKET and st-/al- JOB rows carry no orderId; a station without
     printers may print on Kök's (fallback).
 
+An order for later today (pickupAt): its tickets and jobs are made when it
+is paid but wait for kitchenAt = pickupAt less prepMinutes (jobs: printAt,
+the first dueAt). ``release`` lets them go earlier when the kitchen starts
+early or prints by hand.
+
 Station tickets are made for every paid order (the kitchen display shows
 them); their printers print them when auto print is on. Jobs with a
 deviceId go to that printer only; older jobs without one (auto, cancel,
@@ -513,7 +518,8 @@ def device_view(device, now, server_url=None):
 
 # --- jobs ------------------------------------------------------------------------
 
-def _new_job(tenant_id, location_id, sk, kind, now, *, order_id=None, device_id=None, ticket_sk=None, copy=False):
+def _new_job(tenant_id, location_id, sk, kind, now, *, order_id=None, device_id=None, ticket_sk=None, copy=False,
+             print_at=None):
     item = {**_key(location_id, sk), "kind": kind, "status": PENDING, "attempts": 0, "tenantId": tenant_id,
             "locationId": location_id, "createdAt": iso(now), "queue": pk(location_id), "dueAt": iso(now),
             "ttl": int((now + timedelta(days=JOB_TTL_DAYS)).timestamp())}
@@ -525,6 +531,8 @@ def _new_job(tenant_id, location_id, sk, kind, now, *, order_id=None, device_id=
         item["ticketSk"] = ticket_sk
     if copy:
         item["copy"] = True
+    if print_at and print_at > item["dueAt"]:
+        item["dueAt"] = item["printAt"] = print_at
     return item
 
 
@@ -544,22 +552,41 @@ def sim_ids(location_id):
 
 def _put_job(item, sims):
     """_put_once; a job for a simulated printer is PRINTED at once (it never
-    polls) and gets a SIM row for the on-screen printer."""
-    if item.get("deviceId") not in sims:
+    polls) and gets a SIM row for the on-screen printer. One with a printAt
+    waits in the queue like any other (_print_due_sims)."""
+    if item.get("deviceId") not in sims or item.get("printAt"):
         return _put_once(item)
     now = parse_iso(item["createdAt"])
     item = {k: v for k, v in item.items() if k not in ("queue", "dueAt")}
     item.update(status=PRINTED, attempts=1, closedAt=item["createdAt"], simulated=True)
     if not _put_once(item):
         return False
-    _put_once({**_key(item["locationId"], f"SIM#{item['deviceId']}#{_ms(now)}#{job_token(item['SK'])}"),
-               "jobSk": item["SK"], "kind": item["kind"], "createdAt": item["createdAt"],
-               "ttl": int((now + timedelta(days=SIM_TTL_DAYS)).timestamp())})
+    _put_sim_row(item, now)
     return True
 
 
-def simulated(location_id, device_id):
+def _put_sim_row(job, at):
+    _put_once({**_key(job["locationId"], f"SIM#{job['deviceId']}#{_ms(at)}#{job_token(job['SK'])}"),
+               "jobSk": job["SK"], "kind": job["kind"], "createdAt": iso(at),
+               "ttl": int((at + timedelta(days=SIM_TTL_DAYS)).timestamp())})
+
+
+def _print_due_sims(jobs, sims, now):
+    """Waiting jobs of simulated printers whose time has come are "printed".
+    Returns the other jobs."""
+    rest = []
+    for job in jobs:
+        if job.get("deviceId") in sims and job.get("status") == PENDING and job["dueAt"] <= iso(now):
+            if close_job(job, PRINTED, now, expected=PENDING):
+                _put_sim_row(job, now)
+        else:
+            rest.append(job)
+    return rest
+
+
+def simulated(location_id, device_id, now):
     """The newest jobs a simulated printer "printed": [(sim row, job)]."""
+    _print_due_sims(queue(location_id, due_by=iso(now)), {device_id}, now)
     rows = _table().query(KeyConditionExpression=Key("PK").eq(pk(location_id))
                           & Key("SK").begins_with(f"SIM#{device_id}#"),
                           ScanIndexForward=False, Limit=SIM_FEED).get("Items") or []
@@ -572,7 +599,11 @@ def simulated(location_id, device_id):
 
 
 def order_header(order):
-    return {"orderId": order["orderId"], "number": order.get("number"), "mode": order.get("mode"),
+    """What every ticket of the order says. kitchenAt: an order for later
+    shows and prints from then (routing.list_tickets, ticket_jobs)."""
+    kitchen = o.kitchen_at(order)
+    return {"pickupAt": order.get("pickupAt"), "kitchenAt": iso(kitchen) if kitchen else None,
+            "orderId": order["orderId"], "number": order.get("number"), "mode": order.get("mode"),
             "tableLabel": order.get("tableLabel"), "placedAt": order.get("confirmedAt") or order.get("createdAt"),
             "readyEstimate": order.get("readyEstimate")}
 
@@ -609,7 +640,8 @@ def ticket_jobs(tenant_id, location_id, ticket, config, now, *, copy=False, sims
             kinds.append(("ra" if copy else "al", ALLERGY))
         for prefix, kind in kinds:
             item = _new_job(tenant_id, location_id, f"JOB#{source}#{prefix}-{sid}-{device_id}{suffix}", kind, now,
-                            order_id=ticket.get("orderId"), device_id=device_id, ticket_sk=ticket["SK"], copy=copy)
+                            order_id=ticket.get("orderId"), device_id=device_id, ticket_sk=ticket["SK"], copy=copy,
+                            print_at=None if copy else ticket.get("kitchenAt"))
             if _put_job(item, sims):
                 jobs.append(item)
     return jobs
@@ -647,6 +679,33 @@ def on_order_paid(order, now):
     _, jobs = dispatch(order.get("tenantId"), order["locationId"], order["orderId"], order_header(order),
                        order.get("lines"), order.get("notes"), now)
     return bool(jobs)
+
+
+def release(location_id, order_id, now, *, printing=True):
+    """An order for later goes to the kitchen now: its waiting tickets show
+    and print at once (``printing`` False: the waiting prints are dropped,
+    because the food is already made or is being printed by hand)."""
+    now_iso = iso(now)
+    for ticket in routing.source_tickets(location_id, order_id):
+        if (ticket.get("kitchenAt") or "") > now_iso:
+            _table().update_item(Key={"PK": ticket["PK"], "SK": ticket["SK"]},
+                                 UpdateExpression="SET kitchenAt = :now, updatedAt = :now",
+                                 ExpressionAttributeValues={":now": now_iso})
+    for job in order_jobs(location_id, order_id):
+        if job.get("status") != PENDING or (job.get("printAt") or "") <= now_iso:
+            continue
+        if not printing:
+            close_job(job, CANCELLED, now, expected=PENDING)
+            continue
+        try:
+            _table().update_item(Key={"PK": job["PK"], "SK": job["SK"]},
+                                 UpdateExpression="SET dueAt = :now, printAt = :now",
+                                 ConditionExpression="#s = :pending",
+                                 ExpressionAttributeNames={"#s": "status"},
+                                 ExpressionAttributeValues={":now": now_iso, ":pending": PENDING})
+        except ClientError as exc:
+            if not dynamo.conditional_failed(exc):
+                raise
 
 
 def order_jobs(location_id, order_id):
@@ -703,7 +762,9 @@ def on_order_cancelled(order, now):
 def reprint(tenant_id, location_id, order_id, now, station_id=None):
     """"Skriv ut igen": the order's tickets (or one station's) again on
     their printers; failed jobs of the order are superseded. An order from
-    before stations gets its tickets now."""
+    before stations gets its tickets now, and one for later is released to
+    the kitchen."""
+    release(location_id, order_id, now, printing=False)
     for job in order_jobs(location_id, order_id):
         if job.get("status") == FAILED:
             close_job(job, CANCELLED, now, expected=FAILED)
@@ -841,6 +902,11 @@ def _order_open(location_id, order_id):
         return False
 
 
+def _age(job, now):
+    """Seconds since the job was made, or since its time for one that waited."""
+    return (now - parse_iso(job.get("printAt") or job["createdAt"])).total_seconds()
+
+
 def _stale(job, settings, device_ids, now):
     """An open job that can never be useful: a test print that waited
     TEST_SECONDS or lost its device; an order job with no order printer; any
@@ -848,7 +914,7 @@ def _stale(job, settings, device_ids, now):
     (a cancellation slip's order never is); an unprinted automatic job whose
     order is no longer open, after DONE_GRACE_SECONDS (so a dead printer is
     still counted as stuck)."""
-    age = (now - parse_iso(job["createdAt"])).total_seconds()
+    age = _age(job, now)
     if job.get("kind") == TEST:
         return age > TEST_SECONDS or job.get("deviceId") not in device_ids
     if (job.get("deviceId") or settings.get("printerId")) not in device_ids:
@@ -882,7 +948,8 @@ def summary(location_id, settings, devices, now):
     """What the admin banner shows: printer reachable, unprinted and failed
     orders, and the state of each order that is not printed yet."""
     printer = next((d for d in devices if d.get("deviceId") == settings.get("printerId")), None)
-    jobs = [j for j in tidy(location_id, queue(location_id), settings, devices, now) if j.get("kind") != TEST]
+    jobs = [j for j in tidy(location_id, queue(location_id), settings, devices, now)
+            if j.get("kind") != TEST and (j.get("printAt") or "") <= iso(now)]
     orders = {}
     for job in sorted(jobs, key=lambda j: j.get("createdAt") or ""):
         if job.get("orderId") and job.get("kind") != CANCEL:
@@ -931,7 +998,9 @@ def sweep(now):
         by_location.setdefault(job["locationId"], []).append(job)
     items = []
     for location_id, jobs in by_location.items():
-        items += tidy(location_id, jobs, get_settings(location_id), list_devices(location_id), now)
+        devices = list_devices(location_id)
+        jobs = _print_due_sims(jobs, {d["deviceId"] for d in devices if is_sim(d)}, now)
+        items += tidy(location_id, jobs, get_settings(location_id), devices, now)
     stuck, failed, now_iso = 0, 0, iso(now)
     for job in items:
         status = job.get("status")
@@ -940,7 +1009,7 @@ def sweep(now):
                 status = FAILED
         if status == FAILED:
             failed += 1
-        elif status in (PENDING, PRINTING) and (now - parse_iso(job["createdAt"])).total_seconds() > STUCK_SECONDS:
+        elif status in (PENDING, PRINTING) and _age(job, now) > STUCK_SECONDS:
             stuck += 1
     metric("PrintStuckJobs", stuck)
     metric("PrintFailedJobs", failed)

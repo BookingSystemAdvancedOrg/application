@@ -10,7 +10,8 @@ TRIGGER:
          preparing | ready | completed | cancelled (see orders.TRANSITIONS).
          preparing ("Påbörja") sends the guest the confirmation SMS - the
          restaurant has started on it, ready around now + prepMinutes (the
-         estimate is set again from this moment); ready on a pickup order
+         estimate is set again from this moment; an order for later keeps
+         its pickupAt while it can be made in time); ready on a pickup order
          sends the "ready" SMS; cancelled refunds the whole order with
          Stripe and tells the guest. An order paid partly or fully with a
          gift card gets the card's part back through the gift-cards feature
@@ -214,12 +215,12 @@ def _set_status(event, location_id, ctx, order_id):
 
     if target == o.PREPARING:
         # The kitchen started: the guest's confirmation SMS, with a ready
-        # time counted from now (the order may have waited in "Nya").
-        prep = int(item.get("prepMinutes") or 20)
+        # time counted from now (the order may have waited in "Nya"), or the
+        # guest's chosen time when it can be kept.
         updated = _update_status(
             item, target, ctx, now, expected=current, notice_kind=o.NOTICE_STARTED,
             extra_sets=["readyEstimate = :ready"],
-            extra_values={":ready": o.iso(now + timedelta(minutes=prep))})
+            extra_values={":ready": o.ready_estimate(item, now)})
         return http.respond(200, o.staff_view(updated))
     notice_kind = o.NOTICE_READY if target == o.READY and item.get("mode") == o.PICKUP else None
     updated = _update_status(item, target, ctx, now, expected=current, notice_kind=notice_kind)

@@ -4,6 +4,9 @@ TRIGGER:
     * DynamoDB Stream, order table (filtered at the event source mapping,
       ReportBatchItemFailures, DLQ print-stream drained by dlq-replay):
         MODIFY pending_payment -> confirmed   the auto job (if auto print is on)
+        MODIFY confirmed -> preparing | ready | completed, with pickupAt
+                                               an order for later started early:
+                                               its waiting ticket goes now
         MODIFY * -> cancelled                  open jobs cancelled; "MAKULERAD"
                                                slip if a ticket may be printed
     * EventBridge Scheduler every 5 minutes, {"source": "sweep"}: jobs out of
@@ -91,6 +94,10 @@ def _record(record, now):
             return  # paid after its day (shared/order_payments.py): never cooked
         created = p.on_order_paid(new, now)
         logger.info(json.dumps({"print": "auto_job", "orderId": new["orderId"], "created": created}))
+    elif new.get("pickupAt") and old.get("status") == o.CONFIRMED and \
+            new.get("status") in (o.PREPARING, o.READY, o.COMPLETED):
+        p.release(new["locationId"], new["orderId"], now, printing=new["status"] == o.PREPARING)
+        logger.info(json.dumps({"print": "order_started", "orderId": new["orderId"]}))
     elif new.get("status") == o.CANCELLED and old.get("status") != o.CANCELLED:
         slip = p.on_order_cancelled(new, now)
         logger.info(json.dumps({"print": "order_cancelled", "orderId": new["orderId"], "slip": slip}))
@@ -171,7 +178,7 @@ def _simulated(location_id, device_id, ctx):
         raise p.NotFound
     width = p.get_settings(location_id)["paperWidth"]
     out = []
-    for row, job in p.simulated(location_id, device_id):
+    for row, job in p.simulated(location_id, device_id, p.now_utc()):
         kind = job.get("kind")
         try:
             if kind == p.TEST:

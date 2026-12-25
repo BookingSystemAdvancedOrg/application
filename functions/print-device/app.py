@@ -128,7 +128,8 @@ def _due_job(device, ctx, settings, now):
 
 def _still_wanted(job, ctx):
     """An automatic ticket prints only while its order is open and (for a
-    station ticket) the ticket was not cancelled."""
+    station ticket) the ticket was not cancelled. One that waited for its
+    time (printAt) is dropped when the food is already made."""
     if job.get("ticketSk"):
         ticket = p.get_job(ctx.location_id, job["ticketSk"])
         if not ticket or ticket.get("status") == routing.CANCELLED:
@@ -138,7 +139,8 @@ def _still_wanted(job, ctx):
     if not job.get("orderId"):
         return True
     try:
-        return o.load(ctx.location_id, job["orderId"]).get("status") in o.OPEN_STATUSES
+        status = o.load(ctx.location_id, job["orderId"]).get("status")
+        return status in ((o.CONFIRMED, o.PREPARING) if job.get("printAt") else o.OPEN_STATUSES)
     except o.NotFound:
         return False
 

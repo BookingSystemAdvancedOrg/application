@@ -16,6 +16,8 @@
              paid after the order's day (a webhook days late): recorded with
                       paidLate so the owner can refund it, but no receipt
                       and no kitchen ticket, and PAID_ORDER_LATE is logged
+             paid the same day but too late for the chosen pickupAt: cooked
+                      at once, ready estimate now + prepMinutes
              Every write is conditional on status pending_payment, so the
              webhook, the guest's status page and Stripe's retries can all
              try - the first wins and the rest are no-ops.
@@ -113,7 +115,6 @@ def settle_paid(item, session, now, actor, *, method="online"):
         if method == "online" else None
     late = not o.awaiting_payment(item, now) and o.local_now(item, now).date().isoformat() > item["date"]
     number = o.next_number(item["locationId"], item["date"])
-    prep = int(item.get("prepMinutes") or 20)
     entry = o.history_entry("paid", actor, now, status=o.CONFIRMED,
                             **({"paidWith": paid_with["method"]} if paid_with else {}),
                             **({"late": True} if late else {}))
@@ -130,7 +131,7 @@ def settle_paid(item, session, now, actor, *, method="online"):
         values[":late"] = True
     else:
         extra = "readyEstimate = :ready, notice = :notice, "
-        values[":ready"] = o.iso(now + timedelta(minutes=prep))
+        values[":ready"] = o.ready_estimate(item, now)
         values[":notice"] = o.notice(o.NOTICE_CONFIRMED, now)
     if paid_with:
         extra += "paidWith = :with, "

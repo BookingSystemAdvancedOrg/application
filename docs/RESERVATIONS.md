@@ -250,6 +250,7 @@ location's (or tenant's) Stripe account can take charges.
 | Guest cancels inside the cutoff | 409 `fee_applies` until `acceptFee: true`; then cancelled + late fee charged -> `cancelled_charged` / `cancelled_charge_failed` |
 | Staff marks no-show | tables freed, no-show fee charged (`chargeFee: false` waives) -> `no_show_charged` / `no_show_charge_failed` |
 | `POST .../payment {action: charge}` | retry; an interrupted attempt reuses its Stripe idempotency key (never charges twice), a declined one starts a new attempt |
+| Stripe does not answer for a fee | `payment.status` stays `pending`; `reservation-reminders` charges it again every 15 min with the same key (found by the FEE# marker row every charge writes before Stripe is asked, removed by the same job), after 23 h it is recorded as failed and the restaurant is told |
 | `POST .../payment {action: refund}` | owner only, partial or full; Dashboard refunds arrive via `charge.refunded` |
 
 **Methods:** card (Visa, Mastercard), Apple Pay and Google Pay (wallets

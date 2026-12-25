@@ -115,6 +115,8 @@ PURPOSE:
                          tenant's reply-to; sent even with staff e-mails off,
                          like fee_failed): a refund came back (refund.failed),
                          pay the guest back another way
+      order_gift_card_unreturned  the RESTAURANT only, the same way: a
+                         cancelled order's gift card is void, pay its part back
 
     Feature notices (CONTRACTS.md 9.4): a direct invoke (InvocationType
     Event, retries 0) with {"notice": {"version": 1, "kind":
@@ -664,15 +666,18 @@ def _fresh_notice(new, old, types):
     return notice, None
 
 
-def _order_refund_failed(new, tenant_row, location, source):
-    """The restaurant's e-mail about a refund that came back. A retryable
+_ORDER_STAFF_MAILS = {orders.NOTICE_REFUND_FAILED: order_messages.staff_refund_failed,
+                      orders.NOTICE_GIFT_CARD_UNRETURNED: order_messages.staff_gift_card_unreturned}
+
+
+def _order_staff_mail(kind, new, tenant_row, location, source):
+    """The restaurant's e-mail about money it has to pay back by hand. A retryable
     SES error retries the record (nothing else was sent for it)."""
     staff_to = location.get("email") or tenant_row.get("replyToEmail")
     if not staff_to:
         logger.error(json.dumps({"failed": "staff_email", "reason": "no_address", "orderId": new.get("orderId")}))
         return "no_address"
-    subject, text = order_messages.staff_refund_failed(new, tenant_row, location,
-                                                       os.environ.get("ADMIN_DASHBOARD_URL"))
+    subject, text = _ORDER_STAFF_MAILS[kind](new, tenant_row, location, os.environ.get("ADMIN_DASHBOARD_URL"))
     try:
         _send_email(staff_to, subject, text, None, source=source, reply_to=[],
                     tenant_id=tenant_row.get("tenantId"), location_id=new.get("locationId"))
@@ -680,7 +685,7 @@ def _order_refund_failed(new, tenant_row, location, source):
         if _retryable(exc):
             raise Retry from exc
         raise
-    logger.info(json.dumps({"notice": orders.NOTICE_REFUND_FAILED, "orderId": new.get("orderId"),
+    logger.info(json.dumps({"notice": kind, "orderId": new.get("orderId"),
                             "sent": ["staff_email"]}))
     return "sent"
 
@@ -698,8 +703,8 @@ def _order(record):
         return "inactive"
     tenant_row, location = context
     source = _from_address(tenant_row, location)
-    if kind == orders.NOTICE_REFUND_FAILED:
-        return _order_refund_failed(new, tenant_row, location, source)
+    if kind in _ORDER_STAFF_MAILS:
+        return _order_staff_mail(kind, new, tenant_row, location, source)
     base, slug = _site(tenant_id, tenant_row)
     link = orders.status_url(base, new, slug=slug)
     reply_to = _reply_to(tenant_row, location)

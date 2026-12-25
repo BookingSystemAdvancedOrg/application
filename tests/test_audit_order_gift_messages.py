@@ -68,3 +68,31 @@ def test_a_table_order_without_a_label_is_served_to_your_table():
     assert "Served at your table." in om.sms("order_started", {**item, "language": "en"}, TENANT, {})
     text, _ = _mail("order_confirmed", {**item, "tableLabel": "7"})
     assert "serveras till bord 7." in text
+
+
+# --- a gift card that took nothing back ----------------------------------------------------------
+
+def test_nothing_returned_to_the_card_is_never_told_as_returned():
+    item = {**BASE, "refund": {"amount": 10000}, "giftCard": {"last4": "4321", "debitedOre": 20000, "refundedOre": 0}}
+    text, _ = _mail("order_cancelled", item)
+    assert "100 kr" in text and "200 kr" not in text and "presentkort" not in text
+
+
+VOID = {"last4": "4321", "debitedOre": 20000, "refundedOre": 0, "unreturnedOre": 20000}
+
+
+def test_a_void_cards_part_is_paid_back_by_the_restaurant():
+    split = {**BASE, "refund": {"amount": 10000}, "giftCard": VOID}
+    text, html_body = _mail("order_cancelled", split)
+    assert "100 kr till ditt kort" in text and "200 kr av restaurangen direkt till dig" in text
+    assert "till ditt presentkort" not in text and "till ditt presentkort" not in html_body
+    english, _ = _mail("order_cancelled", {**split, "language": "en"})
+    assert "100 kr to your card" in english and "200 kr by the restaurant directly" in english
+    assert "to your gift card" not in english
+
+    whole = {**BASE, "giftCard": {**VOID, "debitedOre": 30000, "unreturnedOre": 30000}}
+    text, _ = _mail("order_cancelled", whole)
+    assert "Hela beloppet, 300 kr, betalas tillbaka av restaurangen direkt till dig" in text
+    assert "till ditt" not in text
+    assert "bankdagar" not in om.sms("order_cancelled", whole, TENANT, {})
+    assert "bankdagar" in om.sms("order_cancelled", BASE, TENANT, {})

@@ -211,19 +211,19 @@ def reverse_gift_card(item, now):
 def sync_from_stripe(item, now, actor):
     """The guest's status page asks while the order is still pending: look at
     the Checkout Session and settle it if Stripe already knows. Returns the
-    current item."""
+    current item and, while the guest can still pay it, the open session."""
     if item.get("status") != o.PENDING_PAYMENT or not item.get("checkoutSessionId") \
             or not item.get("stripeAccountId"):
-        return item
+        return item, None
     session = retrieve_session(item)
     if not session_matches(session, item):
-        return item
+        return item, None
     if session.get("payment_status") == "paid":
-        return settle_paid(item, session, now, actor) or o.load(item["locationId"], item["orderId"])
+        return settle_paid(item, session, now, actor) or o.load(item["locationId"], item["orderId"]), None
     if session.get("status") == "expired":
         return settle_failed(item, now, actor, "checkout_expired") or \
-            o.load(item["locationId"], item["orderId"])
-    return item
+            o.load(item["locationId"], item["orderId"]), None
+    return item, session if session.get("status") == "open" else None
 
 
 # --- refunds (shared/refunds.py rules) ---------------------------------------------------

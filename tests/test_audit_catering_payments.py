@@ -8,6 +8,7 @@ from types import SimpleNamespace
 
 from test_catering import (COMPANY, LOC_A, LOCATION_TABLE, NOW, OFFER, TENANT_A, body_of, c, env,  # noqa: F401
                            location_item, signed, staff, stream_record, webhook, guest, create)
+from shared import stripe_client
 from shared import tenant as shared_tenant
 
 
@@ -198,3 +199,63 @@ def test_company_offer_with_zero_terms_says_invoice(env):
     assert "Faktura" in html and "kort eller Swish" not in html
     private = env.m["document"].render_html({**doc, "customer": {"type": "private", "name": "Anna"}}, {})
     assert "kort eller Swish" in private
+
+
+# --- a checkout attempt that failed never blocks the next one -----------------------------------
+
+def _checkout_keys(env):
+    return [x["key"] for x in env.stripe.calls if x["path"] == "/v1/checkout/sessions"]
+
+
+def test_a_failed_checkout_call_is_followed_by_a_new_attempt_with_a_new_key(env):
+    rid, token = signed(env)
+    fake, down = env.stripe, {"left": 1}
+
+    def request(method, path, *args, **kwargs):
+        answer = fake(method, path, *args, **kwargs)
+        if path == "/v1/checkout/sessions" and down["left"]:
+            down["left"] -= 1
+            raise stripe_client.StripeUnavailable("timeout")  # it may exist at Stripe
+        return answer
+    env.monkeypatch.setattr(stripe_client, "request", request)
+    assert guest(env, "POST", "/checkout", rid, token)["statusCode"] == 503
+    item = c.load(LOC_A, rid)
+    assert item["checkoutAttempts"] == 1 and "checkoutSessionId" not in item and item["status"] == "signed"
+    assert guest(env, "POST", "/checkout", rid, token)["statusCode"] == 200
+    assert _checkout_keys(env) == [f"checkout-{rid}-1", f"checkout-{rid}-2"]
+    item = c.load(LOC_A, rid)
+    assert item["checkoutAttempts"] == 2 and item["checkoutSessionId"] == "cs_cat_2" and item["stripeAccountId"]
+    assert [h["action"] for h in c.history(rid)].count("checkout_started") == 1
+
+
+def _changed_during(env, rid, path):
+    """The request changes (version + 1) while the first call to `path` is at Stripe."""
+    fake, state = env.stripe, {"first": True}
+
+    def request(method, called, *args, **kwargs):
+        if called == path and state["first"]:
+            state["first"] = False
+            item = c.load(LOC_A, rid)
+            env.res.Table("test-catering-requests").update_item(
+                Key={"PK": item["PK"], "SK": item["SK"]}, UpdateExpression="SET version = version + :one",
+                ExpressionAttributeValues={":one": 1})
+        return fake(method, called, *args, **kwargs)
+    env.monkeypatch.setattr(stripe_client, "request", request)
+
+
+def test_a_session_that_could_not_be_stored_is_a_conflict_and_the_retry_a_new_attempt(env):
+    rid, token = signed(env)
+    _changed_during(env, rid, "/v1/checkout/sessions")
+    response = guest(env, "POST", "/checkout", rid, token)
+    assert response["statusCode"] == 409 and body_of(response)["error"] == "changed_retry"
+    assert "checkoutSessionId" not in c.load(LOC_A, rid)
+    assert guest(env, "POST", "/checkout", rid, token)["statusCode"] == 200
+    assert _checkout_keys(env) == [f"checkout-{rid}-1", f"checkout-{rid}-2"]
+
+
+def test_a_request_that_changed_before_the_attempt_was_reserved_makes_no_session(env):
+    rid, token = signed(env)
+    guest(env, "POST", "/checkout", rid, token)
+    _changed_during(env, rid, "/v1/checkout/sessions/cs_cat_1/expire")
+    assert guest(env, "POST", "/checkout", rid, token)["statusCode"] == 409
+    assert _checkout_keys(env) == [f"checkout-{rid}-1"]

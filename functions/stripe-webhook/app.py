@@ -23,7 +23,9 @@ PURPOSE:
                                      (shared/card_link.py)
       payment_intent.succeeded       a fee whose result was unknown
       payment_intent.payment_failed  (Stripe unreachable / processing) ->
-                                     *_charged / *_charge_failed
+                                     *_charged / *_charge_failed; succeeded
+                                     also repairs a fee recorded as failed
+                                     when metadata.attempt is its attempt
       charge.refunded                payment.refundedAmount brought up to
                                      Stripe's amount_refunded: completes an
                                      owner refund whose answer was lost (with
@@ -39,15 +41,16 @@ PURPOSE:
     are ignored.
 
     Gift cards and event tickets: the four event types above plus
-    charge.dispute.closed whose object carries metadata.kind = "giftcard"
-    (or "ticket") go to the gift-cards (or events-tickets) feature
+    charge.dispute.closed and refund.failed whose object carries
+    metadata.kind = "giftcard" (or "ticket") go to the gift-cards (or events-tickets) feature
     (stripe.event hook, shared/feature_hooks.py) with type, account and
     object, and its result is answered; a failing feature answers 500 so
     Stripe retries. Any other kind is handled as before. Nothing else
     changes. A Dispute has no metadata of its own: for charge.dispute.closed
     the PaymentIntent is read on the event's account (STRIPE_SECRET_ARN) and
     its metadata routes the event and travels on the object; without that
-    key the dispute is ignored as before.
+    key the dispute is ignored as before. The same for a refund.failed
+    without a kind (a refund made in the Stripe Dashboard).
 
     Answers 200 for anything handled or deliberately ignored, 400 for a bad
     signature, 500 for a transient failure (Stripe retries).
@@ -55,7 +58,7 @@ PURPOSE:
 ENV_VARS:
     ENVIRONMENT, TENANT_TABLE_NAME, LOCATION_TABLE_NAME, LOCATION_ID_INDEX_NAME,
     RESERVATION_TABLE_NAME, STRIPE_WEBHOOK_SECRET_ARN (whsec_..., plain string),
-    STRIPE_SECRET_ARN (optional: platform key, to read a disputed PaymentIntent)
+    STRIPE_SECRET_ARN (optional: platform key, to read the PaymentIntent of a dispute or Dashboard refund)
 """
 
 import base64
@@ -78,7 +81,7 @@ logger.setLevel(logging.INFO)
 
 _SECRET_CACHE_SECONDS = 300
 _FEATURE_EVENT_TYPES = ("payment_intent.succeeded", "payment_intent.payment_failed", "charge.refunded",
-                        "charge.dispute.closed")
+                        "charge.dispute.closed", "refund.failed")
 # metadata.kind -> the stripe.event target that owns those payments (CONTRACTS.md 9.2)
 _FEATURE_KINDS = {"giftcard": "gift-cards", "ticket": "events-tickets"}
 _secret = {"value": None, "at": 0.0}
@@ -157,9 +160,14 @@ def _payment_settled(obj, account, now, succeeded):
     kind = (obj.get("metadata") or {}).get("feeKind")
     if not item or kind not in (guarantee.KIND_NO_SHOW, guarantee.KIND_LATE_CANCEL) or payment.get("kind") != kind:
         return "ignored"
-    if payment.get("status") not in (guarantee.PAY_PENDING, guarantee.PAY_PROCESSING):
+    attempt = (obj.get("metadata") or {}).get("attempt")  # none on a charge from before it was sent
+    if payment.get("status") == guarantee.PAY_FAILED and succeeded and attempt:
+        if attempt != str(payment.get("attempt")):
+            return "other_attempt"
+    elif payment.get("status") not in (guarantee.PAY_PENDING, guarantee.PAY_PROCESSING):
         return "already_settled"
-    if payment.get("paymentIntentId") not in (None, obj.get("id")):
+    elif payment.get("paymentIntentId") not in (None, obj.get("id")) or \
+            attempt not in (None, str(payment.get("attempt"))):
         return "other_attempt"
     if succeeded:
         status, error = guarantee.PAY_SUCCEEDED, None
@@ -185,10 +193,11 @@ def _charge_refunded(obj, account, now):
 
 def _with_intent_metadata(obj, account):
     """A Dispute carries no metadata of its own (Stripe does not copy the
-    PaymentIntent's), so the PaymentIntent is read on the event's account and
-    its metadata (kind, tenantId, purchaseId/orderId) put on the object. The
-    object as it is when the platform key is not configured or the dispute
-    names no PaymentIntent; StripeUnavailable propagates (Stripe retries)."""
+    PaymentIntent's), nor does a refund made in the Stripe Dashboard, so the
+    PaymentIntent is read on the event's account and its metadata (kind,
+    tenantId, purchaseId/orderId) put on the object. The object as it is
+    when the platform key is not configured or it names no PaymentIntent;
+    StripeUnavailable propagates (Stripe retries)."""
     intent_id = obj.get("payment_intent")
     if isinstance(intent_id, dict):
         intent_id = intent_id.get("id")
@@ -197,7 +206,7 @@ def _with_intent_metadata(obj, account):
     try:
         intent = stripe.request("GET", f"/v1/payment_intents/{intent_id}", account=account)
     except stripe.StripeError:
-        logger.warning(json.dumps({"ignored": "dispute_intent_unreadable", "dispute": obj.get("id")}))
+        logger.warning(json.dumps({"ignored": "intent_unreadable", "object": obj.get("id")}))
         return obj
     return {**obj, "metadata": {**(obj.get("metadata") or {}), **((intent or {}).get("metadata") or {})}}
 
@@ -239,8 +248,9 @@ def handler(event, context):
     kind = stripe_event.get("type")
     now = r.now_utc()
     try:
-        if account and kind == "charge.dispute.closed" and \
-                (obj.get("metadata") or {}).get("kind") not in _FEATURE_KINDS:
+        payment_kind = (obj.get("metadata") or {}).get("kind")
+        if account and (kind == "charge.dispute.closed" and payment_kind not in _FEATURE_KINDS
+                        or kind == "refund.failed" and not payment_kind):
             obj = _with_intent_metadata(obj, account)
         if not account:
             result = "ignored:no_account"

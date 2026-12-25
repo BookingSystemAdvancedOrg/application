@@ -23,7 +23,8 @@ Stripe (Connect, direct charges on the restaurant's account):
     charge    PaymentIntent off_session + confirm, idempotency key
               <kind>-<reservationId>-<attempt>: a retried request never
               charges twice; a deliberate retry after a decline is a new
-              attempt
+              attempt. The attempt is in the metadata too, so the webhook can
+              repair a fee recorded as failed that Stripe did take
     refund    Owner refund of (part of) the fee's PaymentIntent, key
               refund-<reservationId>-<n> (shared/refunds.py: reserved,
               capped, recorded once, agrees with charge.refunded)
@@ -33,9 +34,11 @@ stripeCustomerId, setupIntentId, stripePaymentMethodId, payment = {kind,
 status, amount, attempt, paymentIntentId, error, chargedAt, refundedAmount}.
 """
 
+import time
 from datetime import timedelta
 from decimal import Decimal
 
+from boto3.dynamodb.conditions import Key
 from botocore.exceptions import ClientError
 
 from shared import dynamo, payment_methods, refunds, retention, sms
@@ -65,6 +68,13 @@ PHONE_LINK_MIN_LEAD = timedelta(minutes=15)
 # of the window are left.
 MAX_LINK_SMS = 3
 RESEND_MIN_MINUTES = 3
+# A fee Stripe could not answer for is sent again with the same idempotency
+# key for this long; Stripe forgets a key after 24 hours.
+FEE_RETRY = timedelta(hours=23)
+# A charge younger than this may still be running where it was started, and
+# retry_fees stops asking after this long: the job has other work to do.
+FEE_RUNNING = timedelta(minutes=2)
+FEE_RETRY_SECONDS = 5
 
 # payment.status
 PAY_PENDING = "pending"          # charge started / outcome unknown - retry is safe
@@ -652,10 +662,15 @@ def charge(item, kind):
             "confirm": True,
             "description": f"{label} - bordsbokning {item['date']} {item['startTime']}",
             "metadata": {"reservationId": rid, "locationId": item["locationId"],
-                         "tenantId": item["tenantId"], "date": item["date"], "feeKind": kind},
+                         "tenantId": item["tenantId"], "date": item["date"], "feeKind": kind,
+                         "attempt": str(int(payment.get("attempt") or 1))},
         }, account=item["stripeAccountId"],
             idempotency_key=f"{kind}-{rid}-{int(payment.get('attempt') or 1)}")
     except stripe.StripeError as exc:
+        if exc.type == "idempotency_error":
+            # The key is already used with other parameters (a charge started by an older
+            # release): that charge exists, its outcome comes with the webhook.
+            raise stripe.StripeUnavailable("idempotency key already used") from None
         intent_id = exc.payment_intent.get("id") if isinstance(exc.payment_intent, dict) else None
         return PAY_FAILED, intent_id, exc.decline_code or exc.code or exc.type or "card_error"
     status, error = _outcome_from_intent(intent)
@@ -684,7 +699,7 @@ def begin_charge_update(item, kind, now, actor, amount=None):
     if amount <= 0:
         raise r.InvalidState("no_fee")
     payment = {"kind": kind, "status": PAY_PENDING, "amount": amount, "attempt": max(attempt, 1),
-               "startedAt": r.iso(now), "startedBy": actor}
+               "startedAt": (previous.get("startedAt") if unsettled else None) or r.iso(now), "startedBy": actor}
     if unsettled and previous.get("paymentIntentId"):
         payment["paymentIntentId"] = previous["paymentIntentId"]
     allowed = [_BASE_STATUS[kind], _FINAL_STATUS[(kind, False)]]
@@ -703,13 +718,15 @@ def begin_charge_update(item, kind, now, actor, amount=None):
 def record_outcome(item, kind, pay_status, intent_id, error, now, actor):
     """Store the charge result; a final result moves the status to
     *_charged / *_charge_failed and notifies (guest receipt / restaurant).
-    Guarded on the attempt, so a late webhook for an old attempt is a no-op."""
+    Guarded on the attempt, so a late webhook for an old attempt is a no-op,
+    and on the money: a fee already taken (or refunded) is never overwritten."""
     payment = dict(item["payment"])
     payment.update({"status": pay_status, "paymentIntentId": intent_id, "error": error,
                     "settledAt": r.iso(now)})
     payment = {k: v for k, v in payment.items() if v is not None}
-    names = {"#pa": "attempt"}
-    values = {":p": payment, ":now": r.iso(now), ":by": actor, ":attempt": payment["attempt"]}
+    names = {"#pa": "attempt", "#ps": "status"}
+    values = {":p": payment, ":now": r.iso(now), ":by": actor, ":attempt": payment["attempt"],
+              ":taken": PAY_SUCCEEDED, ":refunded": PAY_REFUNDED}
     expression = "SET payment = :p, updatedAt = :now, updatedBy = :by"
     new_status = item["status"]
     if pay_status in (PAY_SUCCEEDED, PAY_FAILED):
@@ -725,7 +742,7 @@ def record_outcome(item, kind, pay_status, intent_id, error, now, actor):
     dynamo.table(r.reservation_table()).update_item(
         Key=_key(item),
         UpdateExpression=expression,
-        ConditionExpression="payment.#pa = :attempt",
+        ConditionExpression="payment.#pa = :attempt AND NOT payment.#ps IN (:taken, :refunded)",
         ExpressionAttributeNames=names,
         ExpressionAttributeValues=values,
     )
@@ -754,13 +771,73 @@ def _keep_receipt(item):
 
 def run_charge(item, kind, now, actor, amount=None):
     """begin -> Stripe -> record. A Stripe outage leaves payment.status
-    pending (staff can retry; the same attempt key can't double-charge)."""
-    item = begin_charge_update(item, kind, now, actor, amount)
+    pending (retry_fees tries again every 15 minutes, staff can too; the same
+    attempt key can't double-charge). When someone else settled the fee
+    meanwhile (another member of staff, the webhook) the booking as it is
+    now is returned."""
+    try:
+        item = begin_charge_update(item, kind, now, actor, amount)
+    except ClientError as exc:
+        fresh = r.load(item["locationId"], item["reservationId"]) if dynamo.conditional_failed(exc) else {}
+        if (fresh.get("payment") or {}).get("status") not in (PAY_SUCCEEDED, PAY_REFUNDED):
+            raise
+        return fresh
+    # Before Stripe is asked, so that a function stopped in the middle of the
+    # call leaves its fee to retry_fees too (which also removes the row).
+    dynamo.table(r.reservation_table()).put_item(Item={
+        "PK": r.location_pk(item["locationId"]), "SK": f"FEE#{item['reservationId']}",
+        "reservationId": item["reservationId"], "tenantId": item["tenantId"], "startedAt": r.iso(now),
+        "ttl": int((now + timedelta(days=7)).timestamp())})
+    return _charge_and_record(item, kind, now, actor)
+
+
+def _charge_and_record(item, kind, now, actor):
     try:
         pay_status, intent_id, error = charge(item, kind)
     except stripe.StripeUnavailable:
         return item
-    return record_outcome(item, kind, pay_status, intent_id, error, now, actor)
+    try:
+        return record_outcome(item, kind, pay_status, intent_id, error, now, actor)
+    except ClientError as exc:
+        if not dynamo.conditional_failed(exc):
+            raise
+        return r.load(item["locationId"], item["reservationId"])
+
+
+def retry_fees(location_id, now):
+    """Charges the location's fees that Stripe could not answer for (found by
+    their FEE# marker rows), called by reservation-reminders. After FEE_RETRY
+    the fee is recorded as failed: the restaurant is told and can charge
+    again. The rows of settled fees are removed."""
+    table = dynamo.table(r.reservation_table())
+    markers = table.query(KeyConditionExpression=Key("PK").eq(r.location_pk(location_id))
+                          & Key("SK").begins_with("FEE#")).get("Items") or []
+    stop_at = time.monotonic() + FEE_RETRY_SECONDS
+    for marker in markers:
+        if now - r.parse_iso(marker["startedAt"]) < FEE_RUNNING:
+            continue
+        try:
+            item = r.load(location_id, marker["reservationId"])
+        except r.NotFound:
+            item = {}
+        payment = item.get("payment") or {}
+        kind = payment.get("kind")
+        # A guest who came after all (arrived) is not charged.
+        if payment.get("status") == PAY_PENDING and item["status"] in (
+                _BASE_STATUS[kind], _FINAL_STATUS[(kind, False)]):
+            if now - r.parse_iso(payment["startedAt"]) < FEE_RETRY:
+                if time.monotonic() >= stop_at:
+                    return  # Stripe is slow: the next run goes on
+                if _charge_and_record(item, kind, now, "system")["payment"]["status"] == PAY_PENDING:
+                    continue  # still no answer for this one: the next run asks again
+            else:
+                try:
+                    record_outcome(item, kind, PAY_FAILED, payment.get("paymentIntentId"),
+                                   "stripe_unavailable", now, "system")
+                except ClientError as exc:
+                    if not dynamo.conditional_failed(exc):
+                        raise  # else settled in the same instant: its own write wins
+        table.delete_item(Key={"PK": marker["PK"], "SK": marker["SK"]})
 
 
 # --- refunds (shared/refunds.py rules) -------------------------------------------------------

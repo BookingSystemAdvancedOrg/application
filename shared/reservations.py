@@ -27,12 +27,13 @@ Manual blocks (block-table) take the same lock.
 import os
 import re
 import uuid
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, time, timedelta, timezone
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from boto3.dynamodb.types import TypeDeserializer, TypeSerializer
 from botocore.exceptions import ClientError
 
-from shared import dynamo, email_address, table_names
+from shared import booking_rules, dynamo, email_address, table_names, tenant
 
 # --- status ------------------------------------------------------------------
 
@@ -155,6 +156,17 @@ def notice(kind, at):
 
 def can_be_notified(item):
     return bool(item.get("customerEmail") or item.get("customerPhone"))
+
+
+_ASSISTANT_TEXTS = frozenset({NOTICE_CONFIRMED, NOTICE_CHANGED, NOTICE_CANCELLED_BY_GUEST})
+
+
+def always_texted(item, kind):
+    """The guest of a booking the phone assistant made hears about it by SMS
+    whatever the restaurant's SMS setting says: without an e-mail address it
+    is the only way."""
+    return (kind in _ASSISTANT_TEXTS and tenant.is_system_sub(item.get("createdBy"))
+            and not item.get("customerEmail"))
 
 
 def notify_flag(data):
@@ -621,6 +633,30 @@ def booking_rule(item):
         return out
     minutes = int((parse_iso(item["endsAt"]) - parse_iso(item["bookedFor"])).total_seconds() // 60)
     return {"durationMinutes": minutes, "extensionAllowed": False, "maxExtensionMinutes": 0}
+
+
+DAY_END = "23:59"  # a booking ends on the date it starts
+STAY_UNTIL_LATEST = 6 * 60  # table_orders.LATE_NIGHT_UNTIL_HOUR: then the night is over
+
+
+def stay_ends_at(item, location, ends_at):
+    """When a seated guest's stay is over: the booking's end (``ends_at``),
+    or closing time when the end was only cut at midnight on an evening whose
+    opening hours run past it."""
+    if item.get("endTime") != DAY_END:
+        return ends_at
+    try:
+        zone = ZoneInfo(location.get("timezone") or "Europe/Stockholm")
+        next_date = date.fromisoformat(item["date"]) + timedelta(days=1)
+        spans = booking_rules.date_spans(location["businessHours"],
+                                         booking_rules.special_days_by_date(location.get("specialDays")), next_date)
+    except (KeyError, TypeError, ValueError, AttributeError, ZoneInfoNotFoundError):
+        return ends_at
+    closes = [min(closes, STAY_UNTIL_LATEST) for opens, closes in spans if opens < 0]
+    if not closes:
+        return ends_at
+    # Wall clock, then UTC: a night when the clocks change still ends at closing time.
+    return (datetime.combine(next_date, time(), zone) + timedelta(minutes=max(closes))).astimezone(timezone.utc)
 
 
 def staff_view(item):

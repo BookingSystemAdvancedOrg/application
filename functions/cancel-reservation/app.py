@@ -17,7 +17,8 @@ PURPOSE:
     booking is cancelled (tables freed, receipt sent) and then the fee is
     charged off-session (shared/guarantee.py): status cancelled_charged or
     cancelled_charge_failed. If Stripe is unreachable the booking stays
-    cancelled_no_charge with payment.status "pending" for staff to retry.
+    cancelled_no_charge with payment.status "pending", retried by
+    reservation-reminders.
     Pending bookings (card never confirmed) cancel for free.
 
     Multi-tenant: the location decides the tenant; a wrong token, another

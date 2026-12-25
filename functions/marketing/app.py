@@ -26,7 +26,7 @@ TRIGGER:
     PUT    /marketing/offer                            save the settings
     GET    /marketing/subscribers?status=&cursor=      status "suppressed" = bounced + complained
     GET    /marketing/subscribers?email=               one subscriber by address (exact, any case)
-    GET    /marketing/subscribers/export               CSV
+    GET    /marketing/subscribers/export               CSV (the owner only)
     (unsubscribe and erase: guest-privacy, /privacy/consents/withdraw and /privacy/guests/erase)
 
 PURPOSE:
@@ -706,6 +706,8 @@ def _subscribers(ctx, method, rest, event):
         return _ok(200, {"subscribers": [_sub_view(i) for i in items],
                          "cursor": last["SK"].split("#", 1)[1] if last else None})
     if rest == ["export"] and method == "GET":
+        if not ctx.is_owner or ctx.super:
+            return http.error(403, "owner_only")
         rows = _query_all(table, KeyConditionExpression=Key("PK").eq(m.sub_pk(ctx.tenant_id)))
         out = io.StringIO()
         writer = csv.writer(out)
@@ -714,6 +716,8 @@ def _subscribers(ctx, method, rest, event):
             writer.writerow([_csv_cell(v) for v in (r.get("email"), r.get("name"), r.get("status"), r.get("consentAt"),
                                                      r.get("consentSource"), m.last_visit(r, m.now_iso()[:10]),
                                                      r.get("unsubscribedAt") or "")])
+        logger.info(json.dumps({"marketing": "subscribers_exported", "tenantId": ctx.tenant_id, "sub": ctx.sub,
+                                "rows": len(rows)}))
         return {"statusCode": 200, "headers": {"Content-Type": "text/csv; charset=utf-8", "Cache-Control": "no-store",
                                                "Content-Disposition": 'attachment; filename="mottagare.csv"'},
                 "body": out.getvalue()}

@@ -37,6 +37,7 @@ ADD), so a redelivered event never double counts.
 import json
 import logging
 import os
+import random
 import time
 from datetime import datetime, timezone
 from decimal import ROUND_HALF_UP, Decimal
@@ -48,6 +49,8 @@ from shared import finance
 from shared import stripe_client as stripe
 
 logger = logging.getLogger(__name__)
+
+_BOOK_ATTEMPTS = 5
 
 
 def _tenant_table():
@@ -318,29 +321,38 @@ def ledger_status(tenant_id, invoice):
 
 def _book(row_key, flag, tenant_id, day, field, amount):
     """One ADD on the day row, fenced by a flag on the ledger row: the same
-    revenue is never booked twice."""
+    revenue is never booked twice. False = booked already. Another booking
+    on the same rows in the same instant (TransactionConflict) is tried
+    again; still in conflict raises, so the webhook answers 500 and Stripe
+    redelivers the event."""
     if not amount:
         return False
     table = os.environ["FINANCE_TABLE_NAME"]
-    try:
-        dynamo.client().transact_write_items(TransactItems=[
-            {"Update": {"TableName": table,
-                        "Key": {"PK": {"S": row_key["PK"]}, "SK": {"S": row_key["SK"]}},
-                        "UpdateExpression": "SET #f = :d",
-                        "ConditionExpression": "attribute_exists(PK) AND attribute_not_exists(#f)",
-                        "ExpressionAttributeNames": {"#f": flag},
-                        "ExpressionAttributeValues": {":d": {"S": day}}}},
-            {"Update": {"TableName": table,
-                        "Key": {"PK": {"S": finance.tenant_pk(tenant_id)}, "SK": {"S": finance.day_sk(day)}},
-                        "UpdateExpression": "ADD #a :a SET bookedAt = :now",
-                        "ExpressionAttributeNames": {"#a": field},
-                        "ExpressionAttributeValues": {":a": {"N": str(amount)}, ":now": {"S": now_iso()}}}},
-        ])
-    except ClientError as exc:
-        if exc.response.get("Error", {}).get("Code") == "TransactionCanceledException":
-            return False
-        raise
-    return True
+    items = [
+        {"Update": {"TableName": table,
+                    "Key": {"PK": {"S": row_key["PK"]}, "SK": {"S": row_key["SK"]}},
+                    "UpdateExpression": "SET #f = :d",
+                    "ConditionExpression": "attribute_exists(PK) AND attribute_not_exists(#f)",
+                    "ExpressionAttributeNames": {"#f": flag},
+                    "ExpressionAttributeValues": {":d": {"S": day}}}},
+        {"Update": {"TableName": table,
+                    "Key": {"PK": {"S": finance.tenant_pk(tenant_id)}, "SK": {"S": finance.day_sk(day)}},
+                    "UpdateExpression": "ADD #a :a SET bookedAt = :now",
+                    "ExpressionAttributeNames": {"#a": field},
+                    "ExpressionAttributeValues": {":a": {"N": str(amount)}, ":now": {"S": now_iso()}}}},
+    ]
+    for attempt in range(1, _BOOK_ATTEMPTS + 1):
+        try:
+            dynamo.client().transact_write_items(TransactItems=items)
+            return True
+        except ClientError as exc:
+            reasons = [reason.get("Code") for reason in exc.response.get("CancellationReasons") or []]
+            if reasons and reasons[0] == "ConditionalCheckFailed":
+                return False
+            conflict = "TransactionConflict" in reasons and set(reasons) <= {"TransactionConflict", "None"}
+            if not conflict or attempt == _BOOK_ATTEMPTS:
+                raise
+        time.sleep(random.uniform(0, 0.05 * 2 ** attempt))
 
 
 def record_invoice(tenant_id, invoice, event_created):

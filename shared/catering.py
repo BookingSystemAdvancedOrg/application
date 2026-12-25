@@ -1160,10 +1160,11 @@ def load(location_id, request_id):
     return item
 
 
-def list_requests(location_id):
+def list_requests(location_id, *, consistent=True):
+    """consistent=False reads at half the price and may miss the last second."""
     tbl = dynamo.table(requests_table())
     request = {"KeyConditionExpression": Key("PK").eq(location_pk(location_id))
-               & Key("SK").begins_with("REQUEST#"), "ConsistentRead": True}
+               & Key("SK").begins_with("REQUEST#"), "ConsistentRead": consistent}
     items = []
     while True:
         page = tbl.query(**request)

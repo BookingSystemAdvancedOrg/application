@@ -839,7 +839,7 @@ A missing state item, a state item with no pending transition, or a different au
 ## Auth & Users
 
 ### 16. `manage-auth`
-**Trigger:** API Gateway - `ANY /auth/{proxy+}` - Auth: `NONE`
+**Trigger:** API Gateway - `ANY /auth/{proxy+}`, `POST /auth/login` and `POST /auth/refresh` (the explicit routes carry no `proxy`; the route key says which) - Auth: `NONE`
 **Purpose:** Handles the staff login flow itself (sign-in, MFA/challenge responses, token refresh - whatever sub-paths the front-end needs) and "forgot password". Necessarily `NONE`-auth: you can't require a valid JWT to obtain one. Only staff/owner accounts exist in Cognito - customers never authenticate.
 
 **Forgot password:** `POST /auth/forgot-password {username}` runs Cognito `ForgotPassword` and always answers `202 {"status": "sent"}` - also for an address without an account, an account still on its invitation's temporary password, a disabled account or one without a verified email - so the form can't reveal which addresses have accounts (the reason is logged, never the address). Cognito emails a 6-digit code; when the user pool sends through SES its custom message trigger (infrastructure `compute/lambda/cognito-custom-message`) turns it into a link to the admin app's `/aterstall-losenord#code=…&email=…`. `POST /auth/reset-password {username, code, newPassword}` runs `ConfirmForgotPassword`: `200 {"status": "reset"}`, or `400` `invalid code` / `code expired` / `password does not meet requirements`, `403 account_disabled`, `429 too many attempts`. A broken reset email (trigger or SES error) is a `502`, never hidden. Per IP address: 5 reset emails and 10 new-password attempts per 15 minutes (`shared/request_guard.py`, `429` with `Retry-After`), on top of Cognito's per-account limits.
@@ -891,6 +891,8 @@ The managed Cognito group names are `staff_user`, `owner_user`, and `super_user`
 | `DELETE` | `<cognitoSub>` | No body | `204` with an empty body |
 | `PUT` | `<cognitoSub>/group` | `group`, plus conditional `locationId` | `200` with the updated logical user |
 
+**Self-service for every role (`/users/me/guide`, the caller's own row only):** `GET` returns `{completed, completedAt, phoneApps?}`. `PUT` without a body (or `{}`) finishes the intro guide; `PUT` with `{"phoneApp": "ios" | "android"}` notes that the app is installed on that kind of phone and changes nothing else. Each keeps its first time (`guideCompletedAt`, `iosAppAt`, `androidAppAt`), so repeats are harmless; `phoneApps` is left out when there are none. Any other body is `400`; a caller without a profile row in the token's tenant gets `404`, and no row is ever created.
+
 The invitation and an email change both set `email_verified=true` (in the same Cognito call): the owner vouches for the address, the reset link of "forgot password" only goes to a verified email, and Cognito doesn't send a verification code nobody can enter.
 
 `PUT /users/<cognitoSub>` is intentionally a partial update even though it uses `PUT`: the infrastructure's CORS configuration does not permit `PATCH`. At least one supported field is required. Server-controlled fields (`PK`, `SK`, `cognitoSub`, `role`, `status`, `createdBy`, and `createdAt`) and unknown fields are rejected. A group change uses the same location rule as creation: a target `staff_user` needs a non-empty `locationId`; privileged targets get an empty location.
@@ -903,7 +905,7 @@ For a DynamoDB `5xx`, timeout, or transport error, a single-item write may alrea
 
 Malformed paths, JSON, or fields return `400`; missing targets and unknown proxy paths return `404`; recognized paths with the wrong method return `405` with `Allow`; inconsistent directory mirrors, duplicate identities, or conditional conflicts return `409`; throttling returns `429`; and malformed AWS responses or unexpected Cognito/DynamoDB/transport failures return a sanitized `503`. Raw AWS error messages are never returned.
 
-The function has no Location-table access, so it validates the shape of an assignment but cannot prove that a supplied `locationId` exists. Cognito disable/group changes also do not revoke an access token already accepted by API Gateway; with the current one-hour access-token lifetime and no `AdminUserGlobalSignOut` permission, old claims can remain usable until token expiry.
+The function has no Location-table access, so it validates the shape of an assignment but cannot prove that a supplied `locationId` exists. Cognito disable/group changes do not revoke an access token already accepted by API Gateway, so deactivate, delete and a role or location change first write `revokedSubs.<cognitoSub>` = now (epoch seconds) on the tenant PROFILE row (`shared/tenant.py` `revoke_tokens`; entries older than two hours are dropped). `tenant.for_jwt` answers `401 account_disabled` to a token issued at or before that moment. The PROFILE row is cached for 60 seconds, so access ends within about a minute on every tenant route; a new sign-in or refresh gives a working token. The write comes before the Cognito call: when Cognito fails the answer is an error and the old tokens stay refused. Super users have their own session check, and `manage-auth` and `site-repo` (direct invoke only) read no tenant claims.
 
 **Environment variables:**
 | Name | Meaning |
@@ -915,6 +917,7 @@ The function has no Location-table access, so it validates the shape of an assig
 
 **AWS resource access:**
 - Full `dynamodb:*` on the User table.
+- `dynamodb:UpdateItem` on the tenant table (`revokedSubs` on the PROFILE row).
 - Cognito, scoped to this specific action set on the user pool (not a wildcard): `AdminCreateUser`, `AdminDeleteUser`, `AdminDisableUser`, `AdminEnableUser`, `AdminUpdateUserAttributes`, `AdminAddUserToGroup`, `AdminRemoveUserFromGroup`, `AdminGetUser`, `AdminListGroupsForUser`.
 
 **Infrastructure routing note:** keep `ANY /users/{proxy+}` and add an explicit `GET /list-users` route integrated with this Lambda, with the JWT authorizer and matching Lambda invoke permission. The dedicated route invokes the list action without a `proxy` path parameter. No new environment variable or AWS permission is needed for these reads because the existing role already has full access to the User table.
@@ -1211,7 +1214,7 @@ code. Staff: their own location only, no amounts; `PROFILE.insights.staffAccess`
 | 13 | `list-layout-version` | API GW `GET /locations/{locationId}/layout/versions`; `DELETE /locations/{locationId}/layout/versions/{versionId}`; `GET /locations/{locationId}/layout/active` | JWT on versions/archive; NONE on active |
 | 14 | `activate-layout-version` | API GW `POST /locations/{locationId}/layout/versions/{versionId}/activate`; `PUT`/`DELETE /locations/{locationId}/layout/pending-activation` | JWT |
 | 15 | `expire-layout-version` | EventBridge Scheduler (one-time, per-version cutover) | n/a |
-| 16 | `manage-auth` | API GW `ANY /auth/{proxy+}` | NONE |
+| 16 | `manage-auth` | API GW `ANY /auth/{proxy+}`; `POST /auth/login`; `POST /auth/refresh` | NONE |
 | 17 | `manage-user` | API GW `GET /list-users`; `ANY /users/{proxy+}` | JWT |
 | 18 | `stripe-webhook` | API GW `POST /webhooks/stripe/reservation` | Stripe signature, not JWT |
 | 19 | `no-show-check` | EventBridge Scheduler (one-time, per-reservation) | n/a |

@@ -103,8 +103,10 @@ NOTICE_READY = "order_ready"           # SMS (email if no SMS possible) - pickup
 NOTICE_CANCELLED = "order_cancelled"   # SMS + email, refund
 NOTICE_REFUNDED = "order_refunded"     # email: the restaurant refunded (part of) the order
 NOTICE_REFUND_FAILED = "order_refund_failed"  # email to the RESTAURANT: a refund came back (refund.failed)
+# email to the RESTAURANT: a cancelled order's gift card is void, its part is paid back by hand
+NOTICE_GIFT_CARD_UNRETURNED = "order_gift_card_unreturned"
 NOTICE_TYPES = (NOTICE_CONFIRMED, NOTICE_STARTED, NOTICE_READY, NOTICE_CANCELLED, NOTICE_REFUNDED,
-                NOTICE_REFUND_FAILED)
+                NOTICE_REFUND_FAILED, NOTICE_GIFT_CARD_UNRETURNED)
 
 VAT_ALCOHOL = 25
 VAT_RESTAURANT = 12
@@ -673,9 +675,10 @@ def guest_view(item, location=None):
         "language": item.get("language", "sv"),
         # How it was paid (Swish, Klarna, Apple Pay, "Visa ****4242"...).
         "paidWith": payment_methods.view(item.get("paidWith")),
-        # A refund came back to the restaurant (refund.failed): the site then
-        # says the restaurant pays back another way, never a method promise.
-        "refundIssue": True if item.get("refundFailed") else None,
+        # A refund came back to the restaurant (refund.failed), or the gift card
+        # of a cancelled order is void: the site then says the restaurant pays
+        # back another way, never a method promise.
+        "refundIssue": True if item.get("refundFailed") or (item.get("giftCard") or {}).get("unreturnedOre") else None,
         # Paid after the order's day: never cooked, the restaurant refunds it.
         "paidLate": True if item.get("paidLate") else None,
     }
@@ -698,7 +701,7 @@ def _refund_view(record):
 def _gift_view(gift):
     if not isinstance(gift, dict):
         return None
-    return {k: gift[k] for k in ("last4", "debitedOre", "refundedOre", "refundedAt") if k in gift}
+    return {k: gift[k] for k in ("last4", "debitedOre", "refundedOre", "refundedAt", "unreturnedOre") if k in gift}
 
 
 def staff_view(item):

@@ -14,6 +14,7 @@ from shared import print_ticket as t
 from shared import printing as p
 from shared import routing as r
 from shared import tab_tickets as tt
+from shared import table_orders as t_orders
 from test_printing import LOC_A, NOW, TENANT_A, api, env  # noqa: F401 - env is a fixture
 from test_ticket_routing import add, drain, star_print
 
@@ -362,3 +363,79 @@ def test_simulated_printer_shows_tab_ticket(env):
     assert status == 200 and paper["tickets"]
     rows = [row["text"] for x in paper["tickets"] for row in x["lines"]]
     assert "BORD 3" in rows and not any(GUEST in row for row in rows)
+
+
+# --- served ------------------------------------------------------------------------------
+
+def _ready_ticket(env, *, minutes_ago=0):
+    """A sent mains ticket the kitchen marked Klar; -> (source, ticket path)."""
+    kitchen_only_printer(env)
+    items = [item("i2", "Toast Skagen", "starters")]
+    tt.dispatch_round(TENANT_A, LOC_A, tab(items), round_(1, "order", ["i2"], courses=["starters"]), NOW)
+    path = f"tickets/{TAB_ID}r1/kok"
+    env["clock"]["now"] = NOW - timedelta(minutes=minutes_ago)
+    assert api(env, "PUT", path, {"status": "ready"})[0] == 200
+    env["clock"]["now"] = NOW
+    return items, path
+
+
+def _view(items, rounds, now=NOW, **extra):
+    state = tab(items, rounds=rounds, **extra)
+    return t_orders.tab_view(state, tt.round_ticket_states(LOC_A, TAB_ID), now)["rounds"][0]["tickets"][0]
+
+
+def test_served_is_stored_and_every_poll_agrees(env):
+    items, path = _ready_ticket(env)
+    rounds = [round_(1, "order", ["i2"], courses=["starters"])]
+    waiting = _view(items, rounds)
+    assert waiting["status"] == "ready" and waiting["readyAt"] and "servedAt" not in waiting
+    status, body = api(env, "PUT", path, {"status": "served"}, role="staff_user")
+    assert status == 200 and body["status"] == "ready" and body["servedAt"]
+    env["clock"]["now"] = NOW + timedelta(minutes=1)
+    assert api(env, "PUT", path, {"status": "served"})[1]["servedAt"] == body["servedAt"]
+    assert _view(items, rounds)["servedAt"] == body["servedAt"]
+    # Back to Tillagas and Klar again: it waits again.
+    assert "servedAt" not in api(env, "PUT", path, {"status": "preparing"})[1]
+    again = api(env, "PUT", path, {"status": "ready"})[1]
+    assert again["readyAt"] > body["readyAt"] and "servedAt" not in again
+
+
+def test_served_needs_a_ready_table_ticket(env):
+    kitchen_only_printer(env)
+    items = [item("i2", "Toast Skagen", "starters")]
+    tt.dispatch_round(TENANT_A, LOC_A, tab(items), round_(1, "order", ["i2"]), NOW)
+    assert api(env, "PUT", f"tickets/{TAB_ID}r1/kok", {"status": "served"}) == (409, {"error": "not_ready"})
+    assert api(env, "PUT", f"tickets/{TAB_ID}r9/kok", {"status": "served"})[0] == 404
+    assert api(env, "PUT", "tickets/0123456789ab/kok", {"status": "served"})[0] == 400
+    assert "readyAt" not in _view(items, [round_(1, "order", ["i2"])])
+
+
+def test_ready_clears_by_itself(env):
+    items, _ = _ready_ticket(env, minutes_ago=5)
+    first = round_(1, "order", ["i2"], courses=["starters"], at="2026-07-08T16:00:00Z")
+    ready_at = tt.round_ticket_states(LOC_A, TAB_ID)[1][0]["readyAt"]
+    later = p.iso(p.parse_iso(ready_at) + timedelta(minutes=2))
+    assert "servedAt" not in _view(items, [first])
+    # A later drinks round says nothing about the food; the mains do.
+    assert "servedAt" not in _view(items, [first, round_(2, "order", [], courses=["drinks"], at=later)])
+    assert _view(items, [first, round_(2, "fire", [], courses=["mains"], at=later)])["servedAt"] == later
+    # Paid or closed.
+    assert _view(items, [first], status="closed", closedAt=later)["servedAt"] == later
+    # 15 minutes after ready.
+    limit = p.parse_iso(ready_at) + timedelta(minutes=15)
+    assert "servedAt" not in _view(items, [first], limit - timedelta(seconds=1))
+    assert _view(items, [first], limit)["servedAt"] == p.iso(limit)
+
+
+@pytest.mark.parametrize("kind", ["void", "move"])
+def test_a_slip_without_food_never_waits_on_the_pass(env, kind):
+    items, _ = _ready_ticket(env)
+    slip = _view(items, [round_(1, kind, ["i2"], courses=[])])
+    assert slip["status"] == "ready" and slip["servedAt"] == slip["readyAt"]
+
+
+def test_a_ticket_marked_ready_before_readyat_uses_its_last_change(env):
+    items, _ = _ready_ticket(env)
+    env["res"].Table("test-print").update_item(
+        Key={"PK": p.pk(LOC_A), "SK": f"TICKET#{TAB_ID}r1#kok"}, UpdateExpression="REMOVE readyAt")
+    assert _view(items, [round_(1, "order", ["i2"])])["readyAt"]

@@ -106,9 +106,12 @@ Guests get email when they have an address; SMS too when the tenant turned
 `notifications.sms` on (sender = `senderName`), and always for the
 confirmation of a booking made with a card link by SMS (`guaranteeLink` on
 the item: the link SMS promised it; Nordic numbers only). `notifications.reminderHours`
-(default 24, 0 = off) sets the reminder; bookings made inside that window
-get none (the confirmation was just sent), and nothing within 1 h of the
-start. A reminder is claimed with one conditional update (`reminderSentAt`),
+(default 24, 0 = off) sets the reminder; bookings made or moved to a new time
+(`timeChangedAt`) inside that window get none (the guest was just told), and
+nothing within 1 h of the start. Reminders go out 09:00-21:00 local time: one
+due in the night waits until 09:00, or goes before 21:00 the evening before
+when the booking starts before 10:00 (not when the guest was told after that
+evening's last run began). A reminder is claimed with one conditional update (`reminderSentAt`),
 so overlapping runs never send twice; a move clears it. Restaurant emails go
 to the location's email unless `notifications.staffEmails` is false.
 
@@ -126,9 +129,10 @@ Reservation table:
 
 | Key | Item |
 |---|---|
-| `LOCATION#<l>` / `RESERVATION#<date>#<id>` | the booking: times (`bookedFor`/`endsAt` UTC, local `date`/`startTime`/`endTime`, `timezone`), `tableIds`, `tableLabels` (Table names), `seats`, `partySize`, `layoutVersion`, guest fields, `source` (online/phone/walk_in/staff), `status`, `linkVersion` (`manageTokenHash` on older bookings), `notice`, `reminderSentAt`, `termsAcceptedAt`, `history[]`, `version`, `tenantId`, `ttl`; a phone booking with a card link also `guaranteeLink` {url, page, by, sends, textedAt} (Phone bookings) |
+| `LOCATION#<l>` / `RESERVATION#<date>#<id>` | the booking: times (`bookedFor`/`endsAt` UTC, local `date`/`startTime`/`endTime`, `timezone`), `tableIds`, `tableLabels` (Table names), `seats`, `partySize`, `layoutVersion`, guest fields, `source` (online/phone/walk_in/staff), `status`, `linkVersion` (`manageTokenHash` on older bookings), `notice`, `reminderSentAt`, `timeChangedAt`, `termsAcceptedAt`, `history[]`, `version`, `tenantId`, `ttl`; a phone booking with a card link also `guaranteeLink` {url, page, by, sends, textedAt} (Phone bookings) |
 | `LOCATION#<l>` / `RID#<id>` | pointer: id -> `date` (read a booking by id; moves update it) |
 | (booking) | also `cardNeeded`, `cardLink` {code, url, sessionId, expiresAt, partySize, sends, textedAt, smsFailed?, smsUnconfirmed?, doneAt?, earlier?}, `cardLinkSends`, `changeHold` {holdId, expiresAt} |
+| `LOCATION#<l>` / `REQUEST#<requestId>` | a staff post seen once: `reservationId`, `bodyHash`, `ttl` 24 h (the same post again answers with that booking; another body `409 request_reused`) |
 | `LOCATION#<l>` / `RESERVATION#<date>#<hold>` | a change hold (`held`, `changeOf`, `baseVersion`, `claimedTableIds`, `cardRequired`, `appliedAt` once applied) |
 
 Slot Occupancy table:
@@ -197,6 +201,7 @@ extension can never both commit for overlapping times.
 | `reserved` | `no_show` | staff | after start + `gracePeriodHours`; frees the tables |
 | `no_show` | `arrived` | staff | the guest came late after all |
 | `reserved`/`pending` | `cancelled_no_charge` | guest | before the start; frees the tables |
+| `reserved`/`pending` | `cancelled_no_charge` | phone assistant | `cancelledBy: "guest"`, before the end; the guest's receipt, no automatic fee |
 | `reserved`/`pending` | `cancelled_by_restaurant` | staff | before the end; frees the tables |
 
 Charged outcomes (`cancelled_charged`, `no_show_charged`, ...) are written by
@@ -245,6 +250,7 @@ location's (or tenant's) Stripe account can take charges.
 | Guest cancels inside the cutoff | 409 `fee_applies` until `acceptFee: true`; then cancelled + late fee charged -> `cancelled_charged` / `cancelled_charge_failed` |
 | Staff marks no-show | tables freed, no-show fee charged (`chargeFee: false` waives) -> `no_show_charged` / `no_show_charge_failed` |
 | `POST .../payment {action: charge}` | retry; an interrupted attempt reuses its Stripe idempotency key (never charges twice), a declined one starts a new attempt |
+| Stripe does not answer for a fee | `payment.status` stays `pending`; `reservation-reminders` charges it again every 15 min with the same key (found by the FEE# marker row every charge writes before Stripe is asked, removed by the same job), after 23 h it is recorded as failed and the restaurant is told |
 | `POST .../payment {action: refund}` | owner only, partial or full; Dashboard refunds arrive via `charge.refunded` |
 
 **Methods:** card (Visa, Mastercard), Apple Pay and Google Pay (wallets
@@ -490,6 +496,14 @@ answers a Swedish page with the restaurant's name and phone number
 restaurant as guests know it (`messages.restaurant_name`: never a tenant
 name ending in a company form such as AB, so "Restaurant 1", not
 "RADIN DJ AB Restaurant 1").
+The "Avboka" link of the booking SMS is a short link too, so the message
+fits one part: notification writes `LINK#<code>` with purpose `manage`
+{target = the manage page without its token, linkVersion, expiresAt and ttl =
+a day after the visit's end}; the code is derived from the booking
+(`manage_link.short_code`), so sending again reuses it. `GET /k/{code}`
+adds the token when the row's linkVersion still is the booking's. The link is on
+the restaurant's own site, or on `SHORT_LINK_BASE` when that saves an SMS part. When the
+row cannot be written the SMS carries the long link.
 A move never texts a pending booking's link: any party change of a booking
 waiting for its card is a callback (a reserved booking that grows into a
 card size gets the card link above). The phone
@@ -507,7 +521,8 @@ retry a failed charge, refund (owner), and new phone / walk-in bookings.
 
 Bookings start on the clock's half hours (14:00, 14:30 - never 14:02),
 every 30 minutes inside opening hours, with the whole booking before
-closing and no start later than `lastSeatingMinutes` before it (`shared/availability.py`, `SLOT_STEP_MINUTES`). A booking must
+closing (a booking that runs to midnight is stored as ending 23:59, one
+minute under its rule: 22:00 with two hours is 22:00-23:59) and no start later than `lastSeatingMinutes` before it (`shared/availability.py`, `SLOT_STEP_MINUTES`). A booking must
 start at least 30 minutes from now (`LEAD_TIME`) - online, by phone and
 when staff move a booking to another time. At 13:32 the first bookable
 start is 14:30. Exceptions, all staff-only:
@@ -525,9 +540,13 @@ start is 14:30. Exceptions, all staff-only:
   it may still change tables and party, keeping its own time even outside
   opening hours (`own_time_context`), or move to a half-hour start today
   from `?walkIn=running`, the older list (running and imminent slots) that
-  the waitlist table picker and offers also use. Seating a waiting party
-  (waitlist `seat`) books the walk-in slot above. A walk-in is always booked for today
+  the waitlist table picker also uses. Seating a waiting party (waitlist
+  `seat`) books the walk-in slot above; while the restaurant is open the
+  waitlist's suggestions and an offer for now use it too (before opening,
+  and for an offer later today, the half-hour grid). A walk-in is always booked for today
   in the location's timezone and is never moved to another day;
+- a seated guest of any source may change tables (`tableIds`), never date or
+  time (`409 not_movable`);
 - editing a booking that keeps its own date and time (new tables, more
   guests) works right up to and during the visit, even when that time
   predates the grid (a booking made under an older schedule).
@@ -559,7 +578,7 @@ the admin's Inställningar > Profil "Bokningstid"):
   the party keeps the booking's own end; a move to another time takes the
   rule of that time.
 - **Extension (staff only).** `PATCH .../reservations/{r}` `{endTime,
-  overrideRule?}` for `reserved`/`arrived`: 15-minute steps, at least 15
+  overrideRule?}` for `reserved`/`arrived`: 15-minute steps (or 23:59), at least 15
   minutes long, never past closing (`after_closing`; a walk-in or a party seated from
   the waitlist may pass it, and its quarters may also count from its own start), free on every table
   of the booking (`table_taken`). Longer than the rule needs the rule to
@@ -577,7 +596,7 @@ the admin's Inställningar > Profil "Bokningstid"):
 - `gracePeriodHours` must stay shorter than the shortest booking length.
 - Availability slots carry `durationMinutes`, `extendable` and `ruleName`;
   so do the hold and the guest view. Manual blocks (block-table) take the
-  same length as a booking starting then.
+  same length as a booking starting then, to midnight stored as 23:59 too.
 
 ## Online table rules
 

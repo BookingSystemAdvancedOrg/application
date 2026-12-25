@@ -163,6 +163,10 @@ SAY = {
     "guaranteeLinkFailed": ("The text message with the card link could not be sent. Apologise, say: \"" +
                             copy.GUARANTEE_CALLBACK["en"] + "\" If yes, call request_callback with topic "
                             "guarantee."),
+    # The caller cancelled: their own receipt, never the restaurant's apology. A late fee is the staff's call.
+    "cancelled": ("Confirm it like a receipt, in the caller's language (in Swedish: \"Din bokning är avbokad. "
+                  "Hoppas vi ses en annan gång!\"). Never apologise, never say the restaurant cancelled it, and "
+                  "never mention a fee or a charge."),
     "notConfirmed": "Read back the day, time, number of guests and name, and wait for a clear yes first.",
     # The caller has not yet heard a read-back of this: the table, the booking or the new day was only
     # looked up in this reply (a change, or a yes to something else). The check stays valid.
@@ -244,6 +248,13 @@ MOVE_NEXT = ("If the caller wants to move the booking found by find_reservations
 # (a guest route that needs the manage-link token).
 FUNCTIONS = ("tenant-site-config", "get-availability", "create-pending-reservation", "get-reservation",
              "mark-arrived", "get-menu", "list-layout-version")
+
+
+def _texts_to(phone) -> bool:
+    """An SMS goes to this number (Nordic, as the notification Lambda sends)."""
+    raw = os.environ.get("SMS_ALLOWED_PREFIXES") or ",".join(SMS_PREFIXES)
+    prefixes = tuple(p.strip() for p in raw.split(",") if p.strip().startswith("+"))
+    return str(phone or "").startswith(prefixes)
 
 
 def function_name(name) -> str:
@@ -556,10 +567,8 @@ class Executor:
 
     @property
     def sms_reachable(self) -> bool:
-        """The caller ID is a number an SMS goes to (Nordic, as the notification Lambda sends)."""
-        raw = os.environ.get("SMS_ALLOWED_PREFIXES") or ",".join(SMS_PREFIXES)
-        prefixes = tuple(p.strip() for p in raw.split(",") if p.strip().startswith("+"))
-        return self.caller_known and self.caller_phone.startswith(prefixes)
+        """The caller ID is a number an SMS goes to."""
+        return self.caller_known and _texts_to(self.caller_phone)
 
     def _guarantee_mode(self, party):
         """How a card guarantee the location asks for this party is taken by
@@ -1402,7 +1411,7 @@ class Executor:
                            "accepted": self._accepted(proposal)})
         return {"reservationId": reservation_id, "booked": True, "date": proposal["date"],
                 "weekday": _weekday(proposal["date"]), "time": proposal["time"], "partySize": proposal["partySize"],
-                "confirmationBy": "sms" if phone else None}
+                "confirmationBy": "sms" if _texts_to(phone) else None}
 
     def _booking_language(self):
         """sv for the Nordic languages, en for every other (the confirmation templates)."""
@@ -1662,12 +1671,13 @@ class Executor:
             status, _ = self._call("mark-arrived", "POST",
                                    "/locations/{locationId}/reservations/{reservationId}/status",
                                    {"reservationId": args["reservationId"]},
-                                   body={"status": "cancelled", "reason": "Avbokad via telefonassistenten"},
+                                   body={"status": "cancelled", "reason": "Avbokad via telefonassistenten",
+                                         "cancelledBy": "guest"},
                                    staff=True)
             if status not in (200, 201):
                 return {"ok": False, "code": "cancel_refused"}
         self.state.update({"outcome": "cancelled", "reservationId": args["reservationId"]})
-        return {"ok": True, "cancelled": True}
+        return {"ok": True, "cancelled": True, "say": SAY["cancelled"]}
 
     def get_menu(self, args):
         status, body = self._call("get-menu", "GET", "/locations/{locationId}/menu")

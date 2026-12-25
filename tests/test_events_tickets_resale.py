@@ -640,3 +640,22 @@ def test_cancellation_email_states_what_this_refund_gave_back(env):
     text = [c for c in env.mail.calls if c["notice"]["kind"] == "events-tickets.cancelled"][0]["notice"]["text"]
     assert env.api._kr(89500) in text and env.api._kr(179000) not in text
     assert order_row(env, SELLER)["refundedOre"] == 179000
+
+
+def test_the_webhook_issues_a_resale_while_the_sweep_reads_the_same_payment(env, monkeypatch):
+    """The sweep has read the pending order and asks Stripe; the webhook issues it meanwhile. The buyer
+    keeps the ticket, so the payment must not go back too."""
+    t1, _ = sold_with_resale(env)
+    assert list_ticket(env, t1)[0] == 201 and buy_listed(env, [LISTING])[0] == 200
+    env.stripe.intents[order_row(env, BUYER)["paymentIntentId"]] = {"status": "succeeded", "amount": 89500}
+    env.clock.value = env.clock.value + timedelta(minutes=16)
+    real = env.api._stop_payment
+
+    def webhook_first(order):
+        intent = real(order)
+        assert pay(env, order_id=BUYER)["result"] == "issued"
+        return intent
+    monkeypatch.setattr(env.api, "_stop_payment", webhook_first)
+    assert env.api.handler({"job": "sweep"}, FakeContext(120_000))["failed"] == 0
+    assert [c["key"] for c in env.stripe.refunds()] == [f"ticket-resale-{LISTING}"]  # the seller's money only
+    assert order_row(env, BUYER)["status"] == "paid" and "lateRefundAt" not in order_row(env, BUYER)

@@ -70,7 +70,7 @@ def _self_name(agent_name):
 
 
 def system_prompt(lang, agent_name, restaurant, today: date, tone="formal", *, last_day=None, disclose_now=False,
-                  phone_known=True, unsupported=None, resume=False, switched=False, asked=None,
+                  phone_known=True, texts=True, unsupported=None, resume=False, switched=False, asked=None,
                   locked=False) -> str:
     """The instruction prompt for one turn in `lang` (copy.SYSTEM_PROMPT).
 
@@ -88,7 +88,7 @@ def system_prompt(lang, agent_name, restaurant, today: date, tone="formal", *, l
         agent=_self_name(agent_name),
         restaurant=" ".join(str(restaurant or "restaurangen").split()),
         language_name=name, register=register, openers=copy.OPENERS.get(lang) or copy.OPENERS_OTHER,
-        phone_known=copy.PHONE_KNOWN if phone_known else copy.PHONE_HIDDEN,
+        phone_known=copy.PHONE_HIDDEN if not phone_known else copy.PHONE_KNOWN if texts else copy.PHONE_NO_TEXT,
         horizon_last=f"{last_day.isoformat()} ({_WEEKDAYS[last_day.weekday()]})",
         calendar=calendar(today, last_day))
     notes = "".join((

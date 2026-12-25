@@ -612,12 +612,14 @@ paths:
     get:
       tags:
         - Users
-      summary: Has the caller finished the admin intro guide?
+      summary: The caller's intro guide and installed phone apps
       operationId: getGuideState
       description: |
-        Self-service for every role (owner_user and staff_user). Reads one
-        field on the caller's own profile; the admin app starts the intro
-        guide only while `completed` is false - once per user, on any device.
+        Self-service for every role (owner_user and staff_user). Reads the
+        caller's own profile; the admin app starts the intro guide only while
+        `completed` is false - once per user, on any device. `phoneApps` says
+        on which kinds of phone the user has the app installed, so a browser
+        on the same kind of phone stops offering to install it.
       security:
         - bearerAuth: []
       x-required-groups:
@@ -642,19 +644,34 @@ paths:
     put:
       tags:
         - Users
-      summary: Mark the caller's intro guide as done
+      summary: Mark the intro guide as done, or note an installed phone app
       operationId: completeGuide
       description: |
-        Sets `guideCompletedAt` on the caller's own profile (first time
-        kept). Never creates a profile: callers without one get 404.
+        Without a body (or with `{}`): sets `guideCompletedAt` on the caller's
+        own profile (first time kept). With `phoneApp`: adds that kind of
+        phone to `phoneApps` and changes nothing else (the guide is not marked
+        as done). Sent by the app when it first runs as an installed app on a
+        phone. Both are safe to repeat. Never creates a profile: callers
+        without one get 404.
       security:
         - bearerAuth: []
       x-required-groups:
         - staff_user
         - owner_user
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              properties:
+                phoneApp:
+                  type: string
+                  enum: [ios, android]
       responses:
         '200':
-          description: Guide marked as done.
+          description: The caller's state after the write.
           headers:
             Cache-Control:
               $ref: '#/components/headers/CacheControlNoStore'
@@ -662,6 +679,8 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/GuideState'
+        '400':
+          $ref: '#/components/responses/NoStoreBadRequest'
         '401':
           $ref: '#/components/responses/GatewayUnauthorized'
         '403':
@@ -698,6 +717,45 @@ paths:
           $ref: '#/components/responses/NoStoreForbidden'
         '404':
           $ref: '#/components/responses/UserNotFound'
+        '503':
+          $ref: '#/components/responses/UserServiceUnavailable'
+
+  /users/{cognitoSub}/resend-invite:
+    parameters:
+      - $ref: '#/components/parameters/CognitoSub'
+    post:
+      tags:
+        - Users
+      summary: Send the invitation email again
+      operationId: resendUserInvite
+      description: |
+        Sends a new temporary password to a user who has never logged in
+        (Cognito `MessageAction: RESEND`). Same tenant, role and location
+        rules as the other user routes: owners may resend to staff, staff
+        granted Personal only to staff of their own location, and another
+        tenant's user is 404. At most one resend per user every five minutes.
+      security:
+        - bearerAuth: []
+      x-required-groups:
+        - owner_user
+      responses:
+        '204':
+          description: Sent.
+          headers:
+            Cache-Control:
+              $ref: '#/components/headers/CacheControlNoStore'
+        '400':
+          $ref: '#/components/responses/NoStoreBadRequest'
+        '401':
+          $ref: '#/components/responses/GatewayUnauthorized'
+        '403':
+          $ref: '#/components/responses/NoStoreForbidden'
+        '404':
+          $ref: '#/components/responses/UserNotFound'
+        '409':
+          $ref: '#/components/responses/NoStoreConflict'
+        '429':
+          $ref: '#/components/responses/NoStoreTooManyRequests'
         '503':
           $ref: '#/components/responses/UserServiceUnavailable'
 
@@ -3502,7 +3560,9 @@ paths:
         - name: compare
           in: query
           required: false
-          description: The equally long period before, the same days a year earlier, or none.
+          description: 'previous: both dates back ceil(days/7) weeks, so weekdays match. year: 364 days back for
+            periods up to 14 days, else the same calendar dates (29 February becomes 28). none. The answer''s
+            compare.from and compare.to are the dates used.'
           schema:
             type: string
             enum: [previous, year, none]
@@ -3734,21 +3794,23 @@ paths:
     get:
       tags:
         - Account
-      summary: Booqy's unpaid invoices to the restaurant
+      summary: Booqy's invoices to the restaurant
       operationId: getTenantBilling
       description: |
         Owner only. The restaurant as Booqy's customer (the platform Stripe
         account, never the restaurant's own connected account): the billing
         summary and the unpaid invoices (open, or uncollectible after
         Stripe's last card attempt), oldest due first, each with its
-        Stripe payment page. 503 when Stripe cannot be reached.
+        Stripe payment page; `paid` is the latest 12 paid ones, newest
+        first, with their Stripe receipt page. 503 when Stripe cannot be
+        reached.
       security:
         - bearerAuth: []
       x-required-groups:
         - owner_user
       responses:
         '200':
-          description: The summary and the unpaid invoices.
+          description: The summary, the unpaid and the latest paid invoices.
           headers:
             Cache-Control:
               $ref: '#/components/headers/CacheControlNoStore'
@@ -3757,10 +3819,22 @@ paths:
               schema:
                 type: object
                 additionalProperties: false
-                required: [billing, invoices]
+                required: [billing, invoices, paid]
                 properties:
                   billing:
                     $ref: '#/components/schemas/TenantBillingSummary'
+                  paid:
+                    type: array
+                    maxItems: 12
+                    items:
+                      type: object
+                      additionalProperties: false
+                      properties:
+                        number: {type: string, nullable: true}
+                        amountSek: {type: number, description: The invoice total incl. VAT.}
+                        date: {type: string, format: date, nullable: true, description: The day it was paid.}
+                        url: {type: string, nullable: true}
+                        description: {type: string, nullable: true}
                   invoices:
                     type: array
                     items:
@@ -4230,7 +4304,8 @@ paths:
         be on the half-hour grid and at least 30 minutes ahead, except for a
         walk-in (running and imminent slots allowed, same day only). Keeping
         the booking's own date and time (new tables, more guests) works up to
-        and during the visit.
+        and during the visit. A seated guest may change tables only (any
+        source); a new date or time is 409 `not_movable`, except for a walk-in.
 
         A changed `partySize` also settles the card guarantee in the SAME
         version-guarded write (a concurrent edit or a charge starting loses
@@ -4354,7 +4429,8 @@ paths:
         read from the request. Code: 10 letters or digits. The card link of a reserved booking that grew past the
         card threshold redirects to its Stripe page while the card is still needed and the code is the booking's
         newest; "Kortet är tillagt" (200) once the card is in or the page was completed; the booking keeps its
-        table either way.
+        table either way. The cancel link of a booking SMS redirects to the booking's manage page (the manage
+        token is added in the redirect, never stored) until a day after the visit.
       security: []
       parameters:
         - name: code
@@ -5217,7 +5293,9 @@ paths:
         Public, with the `X-Order-Token` (from POST /order or the link in
         the guest's SMS/e-mail); a wrong token answers 404. A pending order
         is checked with Stripe, so the page right after payment already
-        shows `confirmed`.
+        shows `confirmed`. While its payment is still open (the guest left
+        it, for example a cancelled Swish payment) `payment` lets the site
+        show the payment form again: same order, same session.
       security: []
       x-required-groups: []
       responses:
@@ -5229,7 +5307,26 @@ paths:
           content:
             application/json:
               schema:
-                $ref: '#/components/schemas/GuestOrder'
+                allOf:
+                  - $ref: '#/components/schemas/GuestOrder'
+                  - type: object
+                    properties:
+                      payment:
+                        type: object
+                        description: |
+                          Only while the order is pending_payment and its
+                          embedded Checkout Session is open.
+                        required: [clientSecret, stripeAccount, chargedAmount]
+                        properties:
+                          clientSecret: {type: string}
+                          stripeAccount: {type: string}
+                          chargedAmount: {type: integer, description: What the guest pays by card (öre).}
+                          methods:
+                            type: array
+                            description: As in OrderCreated; absent when Stripe did not say.
+                            items:
+                              type: string
+                              enum: [card, swish, klarna]
         '404':
           $ref: '#/components/responses/OrderNotFound'
         '503':
@@ -6194,7 +6291,9 @@ paths:
       summary: Move the tab to another table (Flytta)
       operationId: moveTableOrder
       description: The target must be free (409 `table_has_open_order`) and no other party may be seated there (409
-        `table_taken`). A parked (Ej betald) tab may move back to a table. Open tickets are relabelled and the
+        `table_taken`). The seated party's booking moves along (its tables, not its time), unless it already has
+        the target; a booking on the target before the party's end is 409 `table_taken` with its time in the
+        message. A parked (Ej betald) tab may move back to a table. Open tickets are relabelled and the
         stations get a moved slip.
       security:
       - bearerAuth: []
@@ -7453,7 +7552,7 @@ paths:
         - Catering
       summary: List catering requests
       operationId: listCateringRequests
-      description: 'Newest first; ?status= filters (comma separated, e.g. requested,change_requested,customer_signed). Rows carry customerSignedAt, countersignBy, invoiceDueDate and signOrder (customer_first; absent = legacy) when set.'
+      description: 'Newest first; ?status= filters (comma separated, e.g. requested,change_requested,customer_signed). Rows carry expiresAt (answer the request by then, the same value as the detail), customerSignedAt, countersignBy, invoiceDueDate and signOrder (customer_first; absent = legacy) when set.'
       security:
         - bearerAuth: []
       x-required-groups: [staff_user, owner_user]
@@ -8679,15 +8778,23 @@ paths:
               additionalProperties: false
               required: [status]
               properties:
-                status: {type: string, enum: [sent, preparing, ready]}
+                status:
+                  type: string
+                  enum: [sent, preparing, ready, served]
+                  description: served (table order tickets only) stores servedAt; the status stays ready.
+                    sent and preparing take readyAt and servedAt away.
       responses:
         '200':
           description: The ticket.
           content:
             application/json:
               schema: {$ref: '#/components/schemas/StationTicket'}
+        '400':
+          description: Unknown status, or served on a ticket that is not a table order's.
         '404':
           description: Unknown or cancelled ticket.
+        '409':
+          description: not_ready (served before the ticket is ready).
 
   /locations/{locationId}/print/tickets/{sourceId}/{stationId}/print:
     parameters:
@@ -9203,6 +9310,16 @@ components:
                 - preparing
                 - ready
                 - cancelled
+              readyAt:
+                type: string
+                format: date-time
+                description: Only on ready tickets.
+              servedAt:
+                type: string
+                format: date-time
+                description: 'A ready ticket that no longer waits on the pass: marked served, or (worked out
+                  when read) a later course was sent, the tab was paid or closed, or 15 minutes passed since
+                  readyAt. Food waits while status is ready and servedAt is missing.'
         reason:
           type: string
         note:
@@ -9442,6 +9559,8 @@ components:
                 type: array
                 items:
                   type: string
+              allergensNone:
+                type: boolean
               options:
                 type: array
                 items:
@@ -9587,6 +9706,8 @@ components:
         stationId: {type: string}
         stationName: {type: string}
         status: {type: string, enum: [sent, preparing, ready, cancelled]}
+        readyAt: {type: string, format: date-time, description: When it was first marked ready.}
+        servedAt: {type: string, format: date-time, description: When a waiter marked a table order ticket served.}
         allergy: {type: boolean}
         notes: {type: string}
         orderId: {type: string}
@@ -10017,6 +10138,13 @@ components:
           type: string
           format: date-time
           nullable: true
+        phoneApps:
+          type: array
+          description: Kinds of phone the caller has the app on. Left out when there are none.
+          uniqueItems: true
+          items:
+            type: string
+            enum: [ios, android]
     SiteConfig:
       type: object
       required: [tenant, legal, locations, stripe]
@@ -10261,6 +10389,13 @@ components:
             only where the function is configured with PHONE_AGENT_TABLE_NAME (and read access to that
             table); without it the card the policy asks for is asked.
             `waived`: book without the card the policy asks for (staff decision, history guarantee_waived).
+        requestId:
+          type: string
+          pattern: '^[0-9a-f]{32}$'
+          description: >-
+            Optional, one per booking form. The same post again within 24 hours answers 201 with the booking
+            the first one made (no second message or card link); the same id with another body is 409
+            `request_reused`. After 502 `sms_failed` the id is free again.
 
     PartyChange:
       type: object
@@ -10362,7 +10497,7 @@ components:
           pattern: '^(?:[01]\d|2[0-3]):[0-5]\d$'
           description: |
             Extend or shorten a reserved/arrived booking (on its own, with
-            no other change). 15-minute steps, at least 15 minutes, never
+            no other change). 15-minute steps (or 23:59), at least 15 minutes, never
             past closing, free on every table. Longer than the rule needs the
             rule to allow it, within its maxExtensionMinutes and not into a
             window without extension; otherwise 409 `not_extendable`,
@@ -10395,6 +10530,13 @@ components:
         notifyGuest:
           type: boolean
           description: For `cancelled` - send the guest a cancellation notice (default true).
+        cancelledBy:
+          type: string
+          enum: [guest]
+          description: >-
+            For `cancelled` by the phone assistant's system principal only (anyone else: 400): the guest
+            cancelled on the phone. Status `cancelled_no_charge` and the guest's receipt instead of the
+            restaurant's apology; no fee is charged, staff may charge a late one afterwards.
 
     Reservation:
       type: object
@@ -10879,6 +11021,9 @@ components:
       type: object
       additionalProperties: false
       properties:
+        priceSek:
+          type: integer
+          description: Monthly price in SEK ex VAT, the customer's own or the plan's. Absent on Free or when unknown.
         customer:
           type: boolean
           description: Booqy has created the billing customer (the agreement has started).
@@ -11752,7 +11897,8 @@ components:
         refundIssue:
           type: boolean
           description: >-
-            A refund came back to the restaurant (refund.failed); the
+            A refund came back to the restaurant (refund.failed), or the
+            gift card of a cancelled order is void; the
             restaurant pays the guest back another way. No amounts.
         paidLate:
           type: boolean
@@ -11816,6 +11962,16 @@ components:
               description: What an owner refund can still give back (card part, öre).
             giftCard:
               type: object
+              properties:
+                last4: {type: string}
+                debitedOre: {type: integer}
+                refundedOre: {type: integer}
+                refundedAt: {type: string, format: date-time}
+                unreturnedOre:
+                  type: integer
+                  description: >-
+                    The order was cancelled but its gift card is void: the
+                    restaurant pays this part (öre) back by hand.
             refundFailed:
               type: array
               items:
@@ -12298,6 +12454,12 @@ components:
             One-hour presigned link to the user's optional profile picture
             (256x256 WebP), or null (show initials). Only on GET /list-users
             and GET /users/{cognitoSub}.
+        invited:
+          type: boolean
+          description: >-
+            true while the invited person has not logged in yet. Only on GET
+            /list-users; absent after the first login or when it cannot be
+            looked up.
 
     UserList:
       type: object
@@ -13303,6 +13465,14 @@ components:
         enum: [gluten, crustaceans, eggs, fish, peanuts, soy, milk, nuts, celery, mustard, sesame, sulphites,
                lupin, molluscs]
 
+    MenuAllergensNone:
+      type: boolean
+      nullable: true
+      description: |
+        true = the restaurant answered "none of the 14 allergens". Returned only then; a dish with neither
+        this nor allergens has not been answered. true together with allergens is 400; saving allergens
+        clears it; false or null clears it.
+
     MenuOptionGroups:
       type: array
       maxItems: 10
@@ -13404,6 +13574,8 @@ components:
           $ref: '#/components/schemas/MenuImageFocus'
         allergens:
           $ref: '#/components/schemas/MenuAllergens'
+        allergensNone:
+          $ref: '#/components/schemas/MenuAllergensNone'
         options:
           $ref: '#/components/schemas/MenuOptionGroups'
         expectedUpdatedAt:
@@ -13572,6 +13744,8 @@ components:
           type: boolean
         allergens:
           $ref: '#/components/schemas/MenuAllergens'
+        allergensNone:
+          $ref: '#/components/schemas/MenuAllergensNone'
         options:
           $ref: '#/components/schemas/MenuOptionGroups'
         alcohol:
@@ -13643,6 +13817,8 @@ components:
             returned unchanged.
         allergens:
           $ref: '#/components/schemas/MenuAllergens'
+        allergensNone:
+          $ref: '#/components/schemas/MenuAllergensNone'
         options:
           $ref: '#/components/schemas/MenuOptionGroups'
         alcohol:

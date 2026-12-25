@@ -60,6 +60,11 @@ def _outbox_bucket():
     return os.environ.get("MAIL_OUTBOX_BUCKET_NAME") or None
 
 
+def send_quota():
+    """The account's SES quota: Max24HourSend (-1: no cap) and SentLast24Hours."""
+    return _client("ses").get_send_quota()
+
+
 def build_mime(*, to, subject, text, html_body, sender, reply_to, unsubscribe_url):
     msg = MIMEMultipart("alternative")
     msg["Subject"] = str(Header(subject, "utf-8"))

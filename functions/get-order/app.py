@@ -12,7 +12,9 @@ TRIGGER:
         link in the guest's SMS/e-mail). The order as the guest sees it.
         While it is still pending_payment the Checkout Session is checked
         with Stripe, so the page right after payment shows "confirmed"
-        even if the webhook is a few seconds behind.
+        even if the webhook is a few seconds behind. A payment the guest
+        left (a cancelled Swish payment) is still open: `payment` carries
+        what the site needs to show it again (clientSecret: never logged).
 
 PURPOSE:
     The guest's side of ordering: open/closed before ordering, and the
@@ -29,7 +31,7 @@ import logging
 
 from botocore.exceptions import BotoCoreError, ClientError
 
-from shared import http, manage_link, order_payments, tenant
+from shared import http, manage_link, order_payments, payment_methods, tenant
 from shared import orders as o
 from shared import stripe_client as stripe
 
@@ -59,12 +61,20 @@ def _status(event):
     if item.get("tenantId") != ctx.tenant_id or \
             not o.token_matches(item, http.header(event, "x-order-token")):
         raise o.NotFound
+    session = None
     if item.get("status") == o.PENDING_PAYMENT:
         try:
-            item = order_payments.sync_from_stripe(item, o.now_utc(), "guest")
+            item, session = order_payments.sync_from_stripe(item, o.now_utc(), "guest")
         except (stripe.StripeError, stripe.StripeUnavailable):
             logger.warning("checkout session lookup failed for %s", item["orderId"])
-    return http.respond(200, o.guest_view(item, ctx.location))
+    view = o.guest_view(item, ctx.location)
+    if session and session.get("client_secret"):
+        view["payment"] = {"clientSecret": session["client_secret"], "stripeAccount": item["stripeAccountId"],
+                           "chargedAmount": order_payments.charged_amount(item)}
+        methods = payment_methods.offered(session)
+        if methods is not None:
+            view["payment"]["methods"] = methods
+    return http.respond(200, view)
 
 
 def handler(event, context):

@@ -252,14 +252,18 @@ def _checkout(event):
     join = "&" if slug else "?"
     attempt = int(item.get("checkoutAttempts") or 0) + 1
     _expire_previous(item)
+    # The attempt is reserved before Stripe is asked: a call that failed, or a session
+    # that could not be stored, leaves a gap in the numbers, never a used key.
+    c.transact([c.head_update(item, sets=["checkoutAttempts = :a", "updatedAt = :now"],
+                              values={":a": attempt, ":now": c.iso(now)})])
+    item = {**item, "checkoutAttempts": attempt, "version": int(item.get("version") or 0) + 1}
     if embedded:
         payment_domains.ensure(account, lambda: site.hosts(ctx.tenant_id, ctx.tenant))
     session = cs.checkout(item, offer, account, f"{page}{join}betalning=klar", f"{page}{join}betalning=avbruten",
                           now, attempt, embedded=embedded)
     c.transact([
-        c.head_update(item, sets=["checkoutSessionId = :s", "checkoutAttempts = :a", "updatedAt = :now",
-                                  "stripeAccountId = :acct"],
-                      values={":s": session["id"], ":a": attempt, ":now": c.iso(now), ":acct": account}),
+        c.head_update(item, sets=["checkoutSessionId = :s", "updatedAt = :now", "stripeAccountId = :acct"],
+                      values={":s": session["id"], ":now": c.iso(now), ":acct": account}),
         c.audit_put(item["requestId"], "checkout_started", "guest", now, session=session["id"]),
     ])
     out = {"clientSecret": session["client_secret"], "stripeAccount": account} if embedded \

@@ -522,6 +522,55 @@ def test_charge_refunded_voids_only_a_full_refund(env):
     assert refunded(env, 50000)["result"] == "already_void"
 
 
+@pytest.mark.parametrize("delta,kind", [(-10000, "redeem"), (10000, "reverse")])
+def test_a_card_that_changes_while_it_is_voided_ends_empty(env, monkeypatch, delta, kind):
+    _, card_id = issue(env)
+    real, between = gc.change_balance, [1]
+
+    def change(*args, **kwargs):
+        if between and args[4] == "void":
+            between.pop()
+            real(TENANT_A, card_id, "01BETWEENAAAAAAAAAAAAAAAAA", delta, kind, "online", LOC_A)
+        return real(*args, **kwargs)
+    monkeypatch.setattr(gc, "change_balance", change)
+    assert refunded(env, 50000)["result"] == "voided"
+    card = gc.get_card(TENANT_A, card_id)
+    assert int(card["balanceOre"]) == 0 and card["status"] == "void"
+    voids = [t for t in gc.transactions(TENANT_A, card_id) if t["kind"] == "void"]
+    assert [(t["txId"], int(t["amountOre"])) for t in voids] == [("void-ch_1", -50000 - delta)]
+    assert refunded(env, 50000)["result"] == "already_void"
+
+
+def test_a_card_that_keeps_changing_fails_the_hook_so_stripe_sends_it_again(env, monkeypatch):
+    _, card_id = issue(env)
+    real, n = gc.change_balance, []
+
+    def change(*args, **kwargs):
+        if args[4] == "void":
+            n.append(1)
+            real(TENANT_A, card_id, f"01BETWEEN{len(n)}AAAAAAAAAAAAAAAA", -1000, "redeem", "online", LOC_A)
+        return real(*args, **kwargs)
+    monkeypatch.setattr(gc, "change_balance", change)
+    with pytest.raises(RuntimeError):
+        refunded(env, 50000)
+    assert len(n) == 3
+    monkeypatch.setattr(gc, "change_balance", real)
+    assert refunded(env, 50000)["result"] == "voided" and int(gc.get_card(TENANT_A, card_id)["balanceOre"]) == 0
+
+
+def test_a_card_voided_by_another_delivery_meanwhile_is_already_void(env, monkeypatch):
+    _, card_id = issue(env)
+    real, first = gc.change_balance, [1]
+
+    def change(*args, **kwargs):
+        if first:
+            first.pop()
+            real(*args, **kwargs)
+        return real(*args, **kwargs)
+    monkeypatch.setattr(gc, "change_balance", change)
+    assert refunded(env, 50000)["result"] == "already_void"
+
+
 def test_code_email_resent_on_replay_when_the_first_send_failed(env):
     enable(env)
     assert buy(env)[0] == 200
@@ -921,6 +970,90 @@ def test_full_dashboard_refund_finishes_a_pending_refund(env):
     assert refunded(env, 50000)["result"] == "refund_finished"
     assert detail(env, card_id)["refundPending"] is False
     assert refunded(env, 50000)["result"] == "already_void"
+
+
+def test_a_payment_without_its_purchase_is_alarmed(env, caplog):
+    enable(env)
+    assert buy(env)[0] == 200
+    assert succeed(env, amount=100)["result"] == "ignored:mismatch"
+    env.res.Table(TABLE).delete_item(Key=gc.purchase_key(TENANT_A, P1))
+    assert succeed(env)["result"] == "ignored:unknown_purchase"
+    lines = [json.loads(r.getMessage()) for r in caplog.records if "PAID_GIFT_CARD_MISSING" in r.getMessage()]
+    assert [(ln["reason"], ln["orderId"], ln["tenantId"], ln["amount"]) for ln in lines] == [
+        ("mismatch", P1, TENANT_A, 100), ("no_purchase", P1, TENANT_A, 50000)]
+    assert all(ln["paymentIntent"].startswith("pi_") for ln in lines)
+
+
+def refund_failed(e, refund_id, account=ACCT_A, created=NOW, **meta):
+    return e.api.handler({"hook": "stripe.event", "hookVersion": 1, "tenantId": TENANT_A, "type": "refund.failed",
+                          "account": account, "object": {
+                              "id": refund_id, "amount": 50000, "status": "failed",
+                              "created": int(created.timestamp()),
+                              "metadata": {"kind": "giftcard", "tenantId": TENANT_A, **meta}}})
+
+
+def failure_mails(e):
+    return [c["notice"] for c in e.mail.calls if c["notice"]["kind"] == "gift-cards.refund-failed"]
+
+
+def location_mail():
+    env_table = boto3.resource("dynamodb", region_name=REGION).Table("test-location")
+    env_table.put_item(Item=location_row(TENANT_A, LOC_A, timezone="Europe/Stockholm", email="kassan@resta.example"))
+    shared_tenant.reset_caches()
+
+
+def test_a_refund_that_came_back_is_flagged_and_mailed_once(env, caplog):
+    location_mail()
+    _, card_id = issue(env)
+    assert refund_card(env, card_id)[0] == 200 and "refundFailed" not in detail(env, card_id)
+    refund_id = gc.get_tx(TENANT_A, card_id, R1)["stripeRefundId"]
+    meta = {"cardId": card_id, "txId": R1}
+    assert refund_failed(env, refund_id, account=ACCT_B, **meta)["result"] == "ignored:account_mismatch"
+    assert refund_failed(env, refund_id, **meta)["result"] == "flagged:refund_failed"
+    assert refund_failed(env, refund_id, **meta)["result"] == "already_flagged"
+    (mail,) = failure_mails(env)
+    assert mail["to"] == "kassan@resta.example" and "500 kr" in mail["text"] and "Swish" in mail["text"]
+    card = detail(env, card_id)
+    assert card["refundFailed"] == {"refundId": refund_id, "amountOre": 50000, "at": gc.iso(NOW)}
+    assert card["status"] == "void" and card["balanceOre"] == 0  # never credited again
+    assert any(r.levelname == "ERROR" and "giftcard.refund_failed" in r.getMessage() for r in caplog.records)
+
+
+def test_a_dashboard_refund_that_came_back_is_found_by_the_purchase(env):
+    location_mail()
+    _, card_id = issue(env)
+    refunded(env, 50000)
+    assert refund_failed(env, "re_dash", purchaseId=P1)["result"] == "flagged:refund_failed"
+    assert len(failure_mails(env)) == 1 and detail(env, card_id)["refundFailed"]["refundId"] == "re_dash"
+    assert refund_failed(env, "re_x", purchaseId=P2)["result"] == "ignored:unknown_card"
+
+
+def test_a_refund_stripe_answers_as_failed_stays_owed_and_is_not_mailed(env, monkeypatch):
+    location_mail()
+    _, card_id = issue(env)
+    monkeypatch.setattr(stripe, "request", lambda *a, **kw: {**env.stripe(*a, **kw), "id": "re_no", "status": "failed"})
+    assert refund_card(env, card_id)[0] == 502
+    assert refund_failed(env, "re_no", cardId=card_id, txId=R1)["result"] == "ignored:still_owed"
+    monkeypatch.setattr(stripe, "request", env.stripe)
+    assert detail(env, card_id)["refundPending"] is True and failure_mails(env) == []
+    assert refund_card(env, card_id, R2)[0] == 200
+    assert [key for _, key in money(env)] == [f"giftcard-refund-{R1}", f"giftcard-refund-{R1}-r1"]
+    assert refund_failed(env, "re_older", cardId=card_id, txId=R1)["result"] == "ignored:replaced"
+
+
+def test_a_refund_that_fails_before_we_recorded_it_is_delivered_again(env):
+    _, card_id = issue(env)
+    env.stripe.fail = True
+    refund_card(env, card_id)
+    with pytest.raises(RuntimeError):
+        refund_failed(env, "re_fast", cardId=card_id, txId=R1)
+    env.clock.value = NOW + timedelta(hours=1)  # the answer was lost: the owner still sees refundPending
+    assert refund_failed(env, "re_fast", cardId=card_id, txId=R1)["result"] == "ignored:still_owed"
+    assert refund_failed(env, "re_fast", cardId=card_id, txId=R1)["result"] == "ignored:still_owed"
+    # the old key would repeat Stripe's first answer ("pending") for a refund that has failed since
+    env.stripe.fail = False
+    assert refund_card(env, card_id, R2)[0] == 200
+    assert [key for _, key in money(env)][-1] == f"giftcard-refund-{R1}-r1"
 
 
 # --- the same purchaseId with other content ---------------------------------------------------------

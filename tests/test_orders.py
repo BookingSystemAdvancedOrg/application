@@ -659,6 +659,41 @@ def test_status_page_settles_a_paid_order_before_the_webhook(env):
     assert stored(env, created["orderId"])["paymentIntentId"] == "pi_9"
 
 
+def _status(env, created, token=None):
+    return env["m"]["get"].handler(status_event(created["orderId"], token or created["statusToken"]), None)
+
+
+def test_a_guest_who_left_the_payment_gets_the_open_payment_back(env, caplog):
+    env["stripe"].offers = ["card", "swish"]
+    created = body_of(post_order(env, embedded=True))
+    before = len(env["stripe"].calls)
+    response = _status(env, created)
+    body = body_of(response)
+    assert body["status"] == "pending_payment" and response["headers"]["Cache-Control"] == "no-store"
+    assert body["payment"] == {"clientSecret": created["clientSecret"], "stripeAccount": ACCOUNT,
+                               "methods": ["card", "swish"], "chargedAmount": created["totalAmount"]}
+    assert [c["method"] for c in env["stripe"].calls[before:]] == ["GET"]  # one Stripe call, no new session
+    assert created["clientSecret"] not in caplog.text
+
+    for token in ("wrong", " "):
+        refused = _status(env, created, token)
+        assert refused["statusCode"] == 404 and created["clientSecret"] not in refused["body"]
+
+
+@pytest.mark.parametrize("session, status", [
+    ({"status": "complete"}, "pending_payment"),  # Swish or Klarna still settling: never pay twice
+    ({"status": "complete", "payment_status": "paid", "payment_intent": "pi_9"}, "confirmed"),
+    ({"status": "expired"}, "failed"),
+    ({"client_secret": None}, "pending_payment"),  # the hosted page: nothing to show on the site
+    ({"amount_total": 1}, "pending_payment"),
+])
+def test_no_payment_is_offered_unless_it_is_open(env, session, status):
+    created = body_of(post_order(env, embedded=True))
+    env["stripe"].session.update(session)
+    body = body_of(_status(env, created))
+    assert body["status"] == status and "payment" not in body
+
+
 def test_ordering_follows_hours_past_midnight(env):
     # NOW is Tuesday 14:00 in Stockholm. Monday 20:00-16:00 is still open
     # (it closes Tuesday 16:00); Tuesday's own 23:00-03:00 has not opened.

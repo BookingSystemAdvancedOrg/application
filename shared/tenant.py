@@ -21,12 +21,14 @@ Rules (docs/handoff/BACKEND.md in the infrastructure repo):
 3. Only `active` tenants are served, and only plan features they have.
 
 The tenant row is cached per container for TENANT_CACHE_SECONDS (default 60)
-so a suspension takes effect within a minute; the location -> tenant mapping
+so a suspension, or a user's revoked access (revoke_tokens), takes effect
+within a minute; the location -> tenant mapping
 never changes, so it is cached for the container's lifetime.
 """
 
 from __future__ import annotations
 
+import json
 import logging
 import os
 import time
@@ -34,6 +36,7 @@ from dataclasses import dataclass, field
 from typing import Callable, Optional, Union
 
 from boto3.dynamodb.conditions import Key
+from botocore.exceptions import ClientError
 
 from shared import contracts, dpa, dynamo, staff_access, super_access, super_context
 from shared.responses import json_response
@@ -165,6 +168,53 @@ def get_tenant(tenant_id: str, *, fresh: bool = False) -> Optional[dict]:
 def invalidate(tenant_id: str) -> None:
     """Forget the cached tenant row - call after writing it."""
     _tenant_cache.pop(tenant_id, None)
+
+
+# Access tokens live one hour, so an older entry stops nothing.
+REVOKED_KEEP_SECONDS = 2 * 60 * 60
+
+
+def revoke_tokens(tenant_id: str, sub: str) -> None:
+    """Refuse the access tokens this user already holds: `revokedSubs.<sub>`
+    = now on the PROFILE row, which for_jwt compares with the token's issue
+    time. Works within TENANT_CACHE_SECONDS; a new sign-in is not affected."""
+    tbl = dynamo.table(os.environ["TENANT_TABLE_NAME"])
+    key = {"PK": tenant_pk(tenant_id), "SK": "PROFILE"}
+    now = int(time.time())
+    revoked = (get_tenant(tenant_id, fresh=True) or {}).get("revokedSubs")
+    if revoked is None:
+        tbl.update_item(Key=key, UpdateExpression="SET revokedSubs = if_not_exists(revokedSubs, :empty)",
+                        ConditionExpression="attribute_exists(PK)", ExpressionAttributeValues={":empty": {}})
+    tbl.update_item(Key=key, UpdateExpression="SET revokedSubs.#sub = :now",
+                    ConditionExpression="attribute_exists(PK)",
+                    ExpressionAttributeNames={"#sub": sub}, ExpressionAttributeValues={":now": now})
+    invalidate(tenant_id)
+    old = [(s, at) for s, at in (revoked or {}).items() if s != sub and at < now - REVOKED_KEEP_SECONDS][:25]
+    if not old:
+        return
+    try:
+        tbl.update_item(
+            Key=key,
+            UpdateExpression="REMOVE " + ", ".join(f"revokedSubs.#s{i}" for i in range(len(old))),
+            # Unchanged since the read: a user revoked again meanwhile stays revoked.
+            ConditionExpression=" AND ".join(f"revokedSubs.#s{i} = :at{i}" for i in range(len(old))),
+            ExpressionAttributeNames={f"#s{i}": s for i, (s, _) in enumerate(old)},
+            ExpressionAttributeValues={f":at{i}": at for i, (_, at) in enumerate(old)})
+    except ClientError as exc:
+        if not dynamo.conditional_failed(exc):
+            raise
+
+
+def _is_revoked(tenant_row: dict, sub: str, claims: dict) -> bool:
+    at = (tenant_row.get("revokedSubs") or {}).get(sub)
+    if at is None:
+        return False
+    try:
+        # float first: a number passed on as text can read "1.7e9".
+        return int(float(claims.get("iat"))) <= at
+    except (TypeError, ValueError, OverflowError):
+        logging.getLogger(__name__).error(json.dumps({"revoked": "iat unreadable", "sub": sub}))
+        return False
 
 
 def get_location(tenant_id: str, location_id: str, *, consistent: bool = True) -> Optional[dict]:
@@ -383,6 +433,8 @@ def for_jwt(
     tenant_row = get_tenant(tenant_id)
     if not tenant_row or tenant_row.get("status") != "active":
         raise TenantError(403, "tenant_inactive")
+    if not as_super and _is_revoked(tenant_row, sub, claims):
+        raise TenantError(401, "account_disabled")
     tenant_row = _with_feature(tenant_id, tenant_row, feature)
     if tenant_row.get("status") != "active":
         raise TenantError(403, "tenant_inactive")

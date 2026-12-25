@@ -1,7 +1,8 @@
 """manage-auth
 
 TRIGGER:
-    API Gateway -- ANY /auth/{proxy+} -- Auth: NONE
+    API Gateway -- ANY /auth/{proxy+}, POST /auth/login and
+                   POST /auth/refresh -- Auth: NONE
 
 PURPOSE:
     Handles the staff login flow itself (sign-in, challenge responses, token
@@ -441,6 +442,8 @@ def _cognito_auth_response(response, challenge_username=None, cookie_mode=False)
 _ROUTES = frozenset(
     {"login", "challenge", "refresh", "logout", "forgot-password", "reset-password"}
 )
+# Routes with their own limits in API Gateway: they carry no {proxy+}.
+_EXPLICIT_ROUTES = frozenset({"POST /auth/login", "POST /auth/refresh"})
 
 
 def handler(event, context):
@@ -449,6 +452,8 @@ def handler(event, context):
 
     path_parameters = event.get("pathParameters") or {}
     proxy_path = path_parameters.get("proxy", "").strip("/")
+    if not proxy_path and event.get("routeKey") in _EXPLICIT_ROUTES:
+        proxy_path = event["routeKey"].rsplit("/", 1)[1]
 
     if proxy_path not in _ROUTES:
         return error_response(404, "not found")

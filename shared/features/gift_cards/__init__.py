@@ -350,7 +350,8 @@ def card_summary(card) -> dict:
             "status": shown_status(card), "expiresAt": card["expiresAt"],
             "soldAtLocationId": card.get("soldAtLocationId"), "purchasedAt": card.get("purchasedAt"),
             **({"buyerEmail": card["buyerEmail"]} if card.get("buyerEmail") else {}),
-            **({"recipientName": card["recipientName"]} if card.get("recipientName") else {})}
+            **({"recipientName": card["recipientName"]} if card.get("recipientName") else {}),
+            **({"refundFailed": plain(card["refundFailed"])} if card.get("refundFailed") else {})}
 
 
 def pending_refund(card, txs) -> Optional[dict]:

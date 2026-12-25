@@ -6,7 +6,7 @@ Table `<prefix>events-tickets` (EVENTS_TICKETS_TABLE_NAME), partition `TENANT#<t
                                     version
     EVENT#<e>#OCC#<start>           one dated occurrence: capacity, sold, held, checkedIn, revenueOre, sales window
     EVENT#<e>#TYPE#<typeId>         ticket type: priceOre (incl. VAT), vatRate, capacity?, sold, held, tier?
-    ORDER#<orderId>                 checkout; pending (ttl 15 min, GSI1 HOLD row) -> paid (GSI1 row per event)
+    ORDER#<orderId>                 checkout; pending (15 min hold, ttl 7 days after it, GSI1 HOLD row) -> paid (GSI1 row per event)
                                     | expired | refunded
     TICKET#<ticketId>               one ticket (GSI1 byOccurrence = the guest list). No code is stored: the
                                     QR is <ticketId>.<sig>, verified with the occurrence's scan key.
@@ -73,12 +73,15 @@ MAX_TYPES = 20
 MAX_PER_ORDER = 20
 TITLE_MAX, DESCRIPTION_MAX, NAME_MAX, INCLUDES_MAX, POLICY_MAX, MESSAGE_MAX = 120, 4000, 80, 300, 1000, 500
 HOLD_MINUTES = 15
+PROCESSING_MINUTES = 60  # how long past the hold a payment Stripe still processes keeps its seats
+HOLD_TTL_DAYS = 7  # an unpaid order's row outlives its hold: Stripe repeats a webhook for three days
 TRANSFER_CLOSE_HOURS = 2
 TRANSFERS_PER_TICKET_DAY = 5  # gift emails one ticket can cause per day (K20 request guard)
 REFUND_RETRY_HOURS = 24  # Stripe forgets idempotency keys after a day: older refunds are looked up first
 SERIES_MAX_DAYS = 366
 CONTACT_MONTHS = 24
 BOOKKEEPING_YEARS = 7
+LATE_REFUND_TTL_DAYS = 60  # a refunded late order stays this long: its refund can still fail (Swish, a closed card)
 JOB_TTL_DAYS = 7
 PAGE = 50
 
@@ -87,11 +90,12 @@ _DAY = re.compile(r"\d{4}-\d{2}-\d{2}")
 
 
 class EventsError(Exception):
-    def __init__(self, status: int, code: str, field: Optional[str] = None):
+    def __init__(self, status: int, code: str, field: Optional[str] = None, message: Optional[str] = None):
         super().__init__(code)
         self.status = status
         self.code = code
         self.field = field
+        self.message = message  # a Swedish text for the guest, when the code alone does not say what to do
 
 
 def table():
@@ -217,6 +221,24 @@ def plain(value):
 
 def cancelled_txn(exc: ClientError) -> bool:
     return exc.response.get("Error", {}).get("Code") == "TransactionCanceledException"
+
+
+class Busy(ClientError):
+    """The transaction kept colliding with other writes of the same rows
+    (TransactionConflict) and none of its conditions failed: nothing is
+    known to be sold out or changed, the same call works a moment later.
+    `cancelled_txn` does not match it."""
+
+    def __init__(self, exc: ClientError):
+        super().__init__({**exc.response, "Error": {"Code": "TransactionConflict",
+                                                    "Message": "still colliding with other writes"}},
+                         exc.operation_name)
+
+
+def only_conflicts(exc: ClientError) -> bool:
+    """Cancelled only because another write held one of the rows."""
+    codes = {(r or {}).get("Code") or "None" for r in exc.response.get("CancellationReasons") or []}
+    return cancelled_txn(exc) and "TransactionConflict" in codes and codes <= {"TransactionConflict", "None"}
 
 
 def ser(item) -> dict:

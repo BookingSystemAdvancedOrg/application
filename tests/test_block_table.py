@@ -2809,6 +2809,20 @@ def test_blocks_any_half_hour_start(app_and_tables):
 
 
 
+@pytest.mark.parametrize("closes", ["00:00", "02:00"])
+def test_the_last_start_before_midnight_can_be_blocked(app_and_tables, closes):
+    # 22:00 with 2 h is a start guests and staff book (shared/availability.py): stored to 23:59.
+    app, tables = app_and_tables
+    put_prerequisites(tables, location=location_item(business_hours=all_day_business_hours("18:00", closes)))
+
+    response = app.handler(make_event(body=valid_body(startTime="22:00")), None)
+
+    assert response["statusCode"] == 201, response
+    assert response_body(response)["endTime"] == "23:59"
+    late = app.handler(make_event(body=valid_body(startTime="22:30")), None)
+    assert response_body(late) == err("requested slot is outside the booking schedule")
+
+
 def test_a_closed_special_day_has_nothing_to_block(app_and_tables):
     app, tables = app_and_tables
     put_prerequisites(tables, location=location_item(

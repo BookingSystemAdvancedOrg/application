@@ -134,6 +134,11 @@ a request: they come back as `warnings` (`station_no_printer`,
   `STATE.version`: a screen that polls with `?version=N` must also load the
   full list now and then (about every 15 seconds while a tab has tickets
   that are not ready), or it never sees "Klar".
+- A ready ticket waits on the pass (status `ready`, no `servedAt`) until a
+  waiter sends `{"status": "served"}` to `PUT print/tickets/<source>/<station>`,
+  a later course is sent, the tab is paid or closed, or 15 minutes pass. The
+  last three are worked out when the tab is read, so every device agrees. A
+  MAKULERAD or FLYTTAD slip carries no food and never waits.
 - Tickets are made after the write. If that fails the round stays "not
   dispatched"; "Skicka igen" or a replay of the request sends it.
 
@@ -168,6 +173,12 @@ nothing is released until that one is closed too. Reopening the order within
 order reopens and the booking stays ended. A seated guest without an order
 leaves with `POST /guests/{reservationId}/left`.
 
+Moving the order (`POST /{tabId}/move`) moves the seated booking's table hold
+in the same transaction (`departure.move_table`): same start and end, the old
+table free, the new one taken. The new table must be free from now to the
+booking's end (`409 table_taken` with the time it is taken from). A table
+another open order of the party stands on is kept.
+
 ## Stay over: tables free themselves
 
 A seated party's stay ends at its booking's `endsAt`: the booking length set
@@ -176,6 +187,11 @@ staff give from the table (Förläng, mark-arrived `endTime`, never into the
 next booking on the table, `nextStartsAt`, with 15 minutes of air). The admin
 map counts down to it. Every 15 minutes reservation-reminders runs
 `shared/table_auto_free.py` for each location:
+
+A booking cannot pass midnight in the data (it ends 23:59). On an evening open
+past midnight such a booking's guests stay until closing (06:00 at the latest,
+`reservations.stay_ends_at`): the hold still ends at 23:59, but the sweep and
+the guest list go by the closing time.
 
 * an arrived booking past its end without an open order is marked as left;
 * an open order past its booking's end (or, without a booking, opened before

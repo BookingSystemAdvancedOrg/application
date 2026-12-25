@@ -263,6 +263,16 @@ def test_sms_carries_one_cancel_link_the_email_keeps_the_plain_manage_link(env):
     assert "steg=avboka" not in email["Message"]["Body"]["Text"]["Data"]
 
 
+def test_the_email_says_change_or_cancel_and_the_sms_stays_as_short(env):
+    module, ses, sns = env
+    run(module, record(booking(), event_name="INSERT"))
+    email = next(c for c in ses.calls if c["Destination"]["ToAddresses"] == ["anna@example.se"])
+    assert "Ändra eller avboka din bokning:\nhttps://" in email["Message"]["Body"]["Text"]["Data"]
+    assert "Ändra eller avboka din bokning</a>" in email["Message"]["Body"]["Html"]["Data"]
+    # The SMS link opens the cancel step: its wording and length are unchanged.
+    assert " Avboka: https://" in sns.calls[0]["Message"] and "Ändra" not in sns.calls[0]["Message"]
+
+
 def test_english_sms_says_cancel_with_the_same_link(env):
     module, ses, sns = env
     run(module, record(booking(language="en"), event_name="INSERT"))
@@ -906,3 +916,74 @@ def test_a_plain_bug_that_stops_a_record_keeps_its_traceback(env, caplog, monkey
         result = run(module, record(booking(), event_name="INSERT", seq="8"))
     assert result == {"batchItemFailures": [{"itemIdentifier": "8"}]}
     assert "Traceback" in caplog.text and "KeyError" in caplog.text
+
+
+def test_an_odd_letter_in_the_name_is_texted_in_gsm_and_mailed_as_typed(env):
+    module, ses, sns = env
+    run(module, record(booking(customerName="Zoë Łuk"), event_name="INSERT"))
+    assert "Hej Zoe!" in sns.calls[0]["Message"]
+    assert module.sms.is_gsm(sns.calls[0]["Message"])
+    assert "Zoë" in ses.calls[0]["Message"]["Body"]["Text"]["Data"]
+
+
+# --- the restaurant's own e-mail ---
+
+def _failed_fee():
+    return record(booking(status="no_show_charge_failed", payment={"kind": "no_show", "amount": 60000, "attempt": 1},
+                          notice={"id": "e" * 32, "type": "fee_failed", "at": NOW.isoformat()}), old=booking(), seq="9")
+
+
+def test_a_throttled_restaurant_email_is_retried_when_nothing_else_went_out(env):
+    module, ses, _ = env
+    ses.fail = ["Throttling"]
+    assert run(module, _failed_fee()) == {"batchItemFailures": [{"itemIdentifier": "9"}]}
+    assert run(module, _failed_fee()) == {"batchItemFailures": []}
+    assert [c["Destination"]["ToAddresses"] for c in ses.calls] == [["soder@roma.se"]]
+
+
+def test_a_refused_restaurant_email_is_logged_not_retried(env, caplog):
+    module, ses, _ = env
+    ses.fail = ["MessageRejected"]
+    assert run(module, _failed_fee()) == {"batchItemFailures": []}
+    assert '"failed": "staff_email"' in caplog.text
+
+
+def test_a_throttled_restaurant_email_after_the_guests_is_only_logged(env, caplog):
+    module, ses, sns = env
+    ses.fail = [None, "Throttling"]
+    assert run(module, record(booking(), event_name="INSERT")) == {"batchItemFailures": []}
+    assert [c["Destination"]["ToAddresses"] for c in ses.calls] == [["anna@example.se"]]
+    assert '"failed": "staff_email"' in caplog.text
+
+
+# --- bookings by the phone assistant ---
+
+def _prod_sms_off(monkeypatch):
+    monkeypatch.setenv("ENVIRONMENT", "prod")
+    _sms_off()
+
+
+@pytest.mark.parametrize("kind", ["confirmed", "changed", "cancelled_by_guest"])
+def test_an_assistant_booking_without_email_is_texted_with_sms_off(env, monkeypatch, kind):
+    """The guest only has the call: without the SMS nothing in writing ever reaches them."""
+    module, _, sns = env
+    _prod_sms_off(monkeypatch)
+    item = booking(customerEmail=None, source="phone", createdBy=f"agent:{LOC_A}",
+                   notice={"id": "p" * 32, "type": kind, "at": NOW.isoformat()})
+    run(module, record(item, event_name="INSERT"))
+    assert len(sns.calls) == 1
+
+
+@pytest.mark.parametrize("extra", [
+    {"createdBy": "staff-sub", "customerEmail": None},                       # staff: the restaurant's setting
+    {"createdBy": f"agent:{LOC_A}"},                                         # has an e-mail
+    {"createdBy": f"agent:{LOC_A}", "customerEmail": None, "kind": "reminder"},
+])
+def test_other_phone_bookings_follow_the_sms_setting(env, monkeypatch, extra):
+    module, _, sns = env
+    _prod_sms_off(monkeypatch)
+    kind = extra.get("kind", "confirmed")
+    item = booking(source="phone", notice={"id": "p" * 32, "type": kind, "at": NOW.isoformat()},
+                   **{"customerEmail": "anna@example.se", **{k: v for k, v in extra.items() if k != "kind"}})
+    run(module, record(item, event_name="INSERT"))
+    assert sns.calls == []

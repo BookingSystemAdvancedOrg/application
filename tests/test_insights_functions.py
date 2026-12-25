@@ -261,11 +261,33 @@ def test_location_of_another_tenant_is_not_found(rollup, api):
     assert response["statusCode"] == 404
 
 
-def test_compare_with_the_previous_period(rollup, api):
+def test_compare_with_the_previous_period(rollup, api, env):
+    env.Table(TABLES["RESERVATION_TABLE_NAME"]).put_item(
+        Item=booking(LOC_A, "2026-10-14", "r0", party=2, status="no_show"))
     rollup.handler({}, None)
     out = body(api.handler(event({"from": "2026-10-21", "to": "2026-10-21", "locationId": LOC_A}), None))
-    assert out["compare"] == {"mode": "previous", "from": "2026-10-20", "to": "2026-10-20"}
+    assert out["compare"] == {"mode": "previous", "from": "2026-10-14", "to": "2026-10-14"}
     assert out["previous"]["noShows"] == 1 and out["current"]["guests"] == 3
+
+
+@pytest.mark.parametrize("first, last, mode, expected", [
+    # A Wednesday, and Monday to Wednesday: the same weekdays a week before.
+    ("2026-10-21", "2026-10-21", "previous", ("2026-10-14", "2026-10-14")),
+    ("2026-10-19", "2026-10-21", "previous", ("2026-10-12", "2026-10-14")),
+    ("2026-10-15", "2026-10-21", "previous", ("2026-10-08", "2026-10-14")),
+    # 30 days go back five weeks.
+    ("2026-09-22", "2026-10-21", "previous", ("2026-08-18", "2026-09-16")),
+    ("2026-10-21", "2026-10-21", "year", ("2025-10-22", "2025-10-22")),
+    ("2026-10-08", "2026-10-21", "year", ("2025-10-09", "2025-10-22")),
+    # Longer periods keep the calendar dates: November against November.
+    ("2026-11-01", "2026-11-30", "year", ("2025-11-01", "2025-11-30")),
+    ("2028-02-01", "2028-02-29", "year", ("2027-02-01", "2027-02-28")),
+    ("2028-02-29", "2028-02-29", "year", ("2027-03-02", "2027-03-02")),
+    ("2028-02-29", "2028-02-29", "previous", ("2028-02-22", "2028-02-22")),
+    ("2026-10-21", "2026-10-21", "none", None),
+])
+def test_compare_range_matches_weekdays(api, first, last, mode, expected):
+    assert api.compare_range(first, last, mode) == expected
 
 
 def test_staff_see_their_location_without_amounts(rollup, api):

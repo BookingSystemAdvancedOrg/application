@@ -690,13 +690,39 @@ def _seated_at(location_id, ctx, table, now):
     return None
 
 
+def _booking_move_ops(location_id, ctx, original, target, tables, now):
+    """Flytta takes the seated party's booking along, so the table they left
+    can be booked and the one they sit at cannot."""
+    item = _booking(location_id, original.get("reservationId"))
+    if not item or item.get("status") != reservations.ARRIVED or departure.has_left(item):
+        return []
+    held = item.get("tableIds") or []
+    if target["tableId"] in held:
+        return []
+    # The order may stand on a table the booking never had (moved before the booking followed along).
+    left = original["tableId"] if original["tableId"] in held else held[0] if len(held) == 1 else None
+    if any(x.get("reservationId") == item["reservationId"] and x["tabId"] != original["tabId"]
+           and x["tableId"] == left for x in t.load_by_locks(location_id, t.open_locks(location_id, now))):
+        left = None  # the rest of the party still orders there
+    keep = {*held, target["tableId"]} - {left}
+    by_id = {x["tableId"]: x for x in tables}
+    # A held table that is no longer in the floor plan keeps its id and counts no seats.
+    after = [by_id.get(x) or {"tableId": x, "label": x, "seats": 0} for x in sorted(keep)]
+    try:
+        return departure.move_table(item, left, after, ctx.sub, now, ctx.location)
+    except departure.TableBooked as exc:
+        raise t.TabError("table_taken", message=f"{t.table_title(target['label'])} är upptaget från {exc.clock}. "
+                                                "Välj ett annat bord.") from None
+
+
 def _move(event, location_id, ctx, tab_id):
     data, request_id, now, existing = _start(event, location_id, ctx, {"expectedVersion", "tableId"}, tab_id,
                                              "move")
     if existing:
         return _replay(ctx, location_id, existing, now)
     expected = _expected(data)
-    target = _table(_tables_or_error(location_id, ctx), t.table_id_value(data.get("tableId")))
+    tables = _tables_or_error(location_id, ctx)
+    target = _table(tables, t.table_id_value(data.get("tableId")))
     actor = _actor(ctx)
 
     def apply(tab):
@@ -712,10 +738,11 @@ def _move(event, location_id, ctx, tab_id):
         return number
 
     def locks(original, tab):
+        booking = _booking_move_ops(location_id, ctx, original, target, tables, now)
         if original.get("parkedAt"):
-            return [t.parked_delete_op(location_id, tab["tabId"]), t.lock_put_op(location_id, tab, now)]
+            return [t.parked_delete_op(location_id, tab["tabId"]), t.lock_put_op(location_id, tab, now), *booking]
         return [t.lock_delete_op(location_id, original["tableId"], tab["tabId"]),
-                t.lock_put_op(location_id, tab, now)]
+                t.lock_put_op(location_id, tab, now), *booking]
     try:
         outcome = _mutate(location_id, ctx, tab_id, request_id, "move", apply, now, expected=expected,
                           extra_ops=locks)
@@ -771,7 +798,7 @@ def _return_ops(location_id, ctx, tab, now):
     if not item or item.get("status") != reservations.ARRIVED or not item.get(departure.LEFT_BY_TAB):
         return []
     try:
-        return departure.come_back(item, ctx.tenant_id, ctx.sub, now)[0]
+        return departure.come_back(item, ctx.sub, now, ctx.location)[0]
     except (reservations.Conflict, reservations.InvalidState,
             availability.AvailabilityConflict, availability.AvailabilityServiceFailure):
         logger.warning(json.dumps({"tableOrder": "reopen_without_guest", "tabId": tab["tabId"]}), exc_info=True)
@@ -794,7 +821,7 @@ def _guest_move(event, location_id, ctx, reservation_id, action):
         if leaving:
             ops = departure.leave(item, ctx.sub, now)[0]
         else:
-            ops = departure.come_back(item, ctx.tenant_id, ctx.sub, now)[0]
+            ops = departure.come_back(item, ctx.sub, now, ctx.location)[0]
         reservations.transact([*ops, t.state_op(location_id)])
     except reservations.InvalidState:
         raise t.TabError("table_not_seated") from None

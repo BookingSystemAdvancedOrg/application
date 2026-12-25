@@ -386,6 +386,7 @@ def _new_booking(ctx, item, hold_item, now, intent):
     if not same_time:
         new.update({"bookingRule": hold_item["bookingRule"], "extendedMinutes": 0})
         new.pop("reminderSentAt", None)
+        new["timeChangedAt"] = r.iso(now)
     old = int(item.get("partySize") or 0)
     log = {"previousDate": item["date"], "previousStartTime": item["startTime"], "previousPartySize": old,
            "previousTableIds": list(item.get("tableIds") or []), "date": new["date"],

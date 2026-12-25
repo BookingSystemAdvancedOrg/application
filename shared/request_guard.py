@@ -1,8 +1,8 @@
 """Per-client limits on public writes (online bookings).
 
-Each limit counts one client's attempts - an IP address, a phone number or
-an e-mail address - in a fixed time window, in a small DynamoDB table of
-counters. Past the limit the request is refused (429) until the window
+Each limit counts one client's attempts - an IP address (IPv6: its /64
+network), a phone number or an e-mail address - in a fixed time window, in
+a small DynamoDB table of counters. Past the limit the request is refused (429) until the window
 ends. The identifiers are stored only as hashes, and the counters expire
 with their window (TTL).
 
@@ -18,6 +18,7 @@ ENV_VARS:
 """
 
 import hashlib
+import ipaddress
 import json
 import logging
 import os
@@ -39,8 +40,23 @@ class Limited(Exception):
         self.retry_after = max(1, int(retry_after))
 
 
+def client(value):
+    """What counts as one client: an IPv6 caller owns a whole /64, so its
+    address becomes that network; IPv4 written as IPv6 is the IPv4 address.
+    Anything that is not an IP address stays as it is."""
+    try:
+        address = ipaddress.ip_address(str(value))
+        if address.version == 4:
+            return value
+        if address.ipv4_mapped:
+            return str(address.ipv4_mapped)
+        return str(ipaddress.ip_network(f"{address}/64", strict=False))
+    except ValueError:
+        return value
+
+
 def _key(kind, value, window, bucket):
-    digest = hashlib.sha256(f"{kind}:{value}".encode("utf-8")).hexdigest()[:40]
+    digest = hashlib.sha256(f"{kind}:{client(value)}".encode("utf-8")).hexdigest()[:40]
     return f"{kind}#{digest}#{window}#{bucket}"
 
 

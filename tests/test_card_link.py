@@ -366,7 +366,7 @@ def test_the_card_added_texts(cl):
     item = {**stored(cl, rid), "stripePaymentMethodId": "pm_cn",
             "guarantee": card_link.snapshot_of(stored(cl, rid)["cardNeeded"])}
     tenant, location = tenant_row(TENANT_A), location_item(TENANT_A, LOC_A)
-    assert "Kortet är tillagt för din bokning" in messages.guest_sms("card_added", item, tenant, location, None)
+    assert "Kort tillagt för " in messages.guest_sms("card_added", item, tenant, location, None)
     _, text, _html = messages.guest_email("card_added", item, tenant, location, "https://x.se/b")
     assert "Kortet är sparat som garanti" in text and "Uteblivet besök: 200 kr/person (800 kr för 4 personer)." in text
     assert shared_r.NOTICE_CARD_ADDED in shared_r.NOTICE_TYPES

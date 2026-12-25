@@ -16,6 +16,8 @@ TRIGGER:
          gift card gets the card's part back through the gift-cards feature
          (checkout.giftcard op refund, once: giftCard.refundedAt) and only
          the charged part from Stripe (nothing when the card covered it).
+         A card voided meanwhile takes nothing back: giftCard.unreturnedOre
+         is what the restaurant pays the guest by hand, told once by e-mail.
     POST /locations/{locationId}/orders/{orderId}/refund
          {"amount": öre (optional = what is left), "reason", "notifyGuest"}
          Owner only: (part of) the card payment back without cancelling, on
@@ -134,12 +136,17 @@ def _refund_gift_card(item, now):
         "orderId": item["orderId"]}, targets=["gift-cards"]).get("gift-cards")
     if answer is None or not answer["ok"]:
         raise feature_hooks.HookFailed("gift-cards")
+    sets = "SET giftCard.refundedAt = :now, giftCard.refundedOre = :ore"
+    values = {":now": o.iso(now), ":ore": int(answer.get("reversedOre") or 0)}
+    if answer.get("code") == "card_void":
+        sets += ", giftCard.unreturnedOre = giftCard.debitedOre, notice = :notice"
+        values[":notice"] = o.notice(o.NOTICE_GIFT_CARD_UNRETURNED, now)
     try:
         result = dynamo.table(o.order_table()).update_item(
             Key=o.order_key(item["locationId"], item["date"], item["orderId"]),
-            UpdateExpression="SET giftCard.refundedAt = :now, giftCard.refundedOre = :ore",
+            UpdateExpression=sets,
             ConditionExpression="attribute_exists(giftCard) AND attribute_not_exists(giftCard.refundedAt)",
-            ExpressionAttributeValues={":now": o.iso(now), ":ore": int(answer.get("reversedOre") or 0)},
+            ExpressionAttributeValues=values,
             ReturnValues="ALL_NEW")
     except ClientError as exc:
         if not dynamo.conditional_failed(exc):

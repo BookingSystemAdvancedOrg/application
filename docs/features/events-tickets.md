@@ -34,7 +34,11 @@ ADR: `infrastructure/docs/adr/ADR-K-events-tickets.md`. Contract:
   the `stripe.event` hook for the order's own `stripeAccountId`; free
   tickets are issued at checkout. A payment that arrives after the hold
   expired is issued if seats are still free, otherwise refunded in full
-  (key `ticket-late-<orderId>`).
+  (key `ticket-late-<orderId>`). Before the sweep releases a hold it cancels
+  the PaymentIntent; one that is already paid is issued there (a lost webhook
+  costs nobody a ticket) and one still `processing` keeps its seats 60 minutes
+  more. An unpaid order's row stays 7 days; a payment without its order, or
+  with another amount, logs `PAID_TICKET_MISSING` (alarmed).
 - QR: `<ticketId>.<sig>`, `sig` from a per-occurrence scan key (tenant and
   occurrence bound) that the door scanner downloads with the guest list, so
   scans verify offline; the server verifies again on sync. Nothing of the
@@ -74,6 +78,21 @@ ADR: `infrastructure/docs/adr/ADR-K-events-tickets.md`. Contract:
   first time, an error log line `{"event": "ticket.refund", "stripe":
   "stuck"}` is written for the alarm (Booqy acts). Attempt counts are
   approximate: K9 inline and the sweep may count the same try twice.
+- `refund.failed` (Stripe took a refund and could not carry it out): the
+  order gets `refundFailed` and the restaurant one e-mail per refund id
+  (`events-tickets.refund-failed`): it pays the guest another way. A refund
+  Stripe answers as `failed` or `canceled` at once is still owed instead:
+  the next try has a new key (`-r<n>`), and its event is ignored
+  (`refusedRefundIds`).
+- A late payment's refund reads the order again first (webhook and sweep can
+  meet: an issued order is never refunded), counts `charge_already_refunded`
+  as done, and logs the same `stuck` line once after 6 refusals.
+- A transaction that only collides with other writes (`TransactionConflict`)
+  is sent up to 5 times; then checkout answers 409 `changed_retry` and the
+  webhook fails so Stripe delivers again, never a refund.
+- `replacesOrderId` at checkout: the guest's own held order is cancelled and
+  its seats are free before the new choice is checked; a paid one is 409
+  `previous_order_paid`.
 - Checkout: the hold is conditional on `seatsLeft` and the price at
   checkout, never on the type's `version`, so an owner's rename during a
   checkout is harmless (a price change gives 409 `changed_retry`).

@@ -29,17 +29,23 @@ ROUTES:
     PUT    /users/{cognitoSub}
     POST   /users/{cognitoSub}/deactivate
     POST   /users/{cognitoSub}/reactivate
+    POST   /users/{cognitoSub}/resend-invite  -- the invitation again, until
+                                           the first login (409 after it)
     PUT    /users/{cognitoSub}/group
     DELETE /users/{cognitoSub}
     DELETE /users/{cognitoSub}/avatar   -- remove a user's optional profile
                                            picture (owner, own tenant only)
-    GET    /users/me/guide   -- any role: has the caller finished the intro guide?
-    PUT    /users/me/guide   -- any role: mark the caller's intro guide as done
+    GET    /users/me/guide   -- any role: has the caller finished the intro guide,
+                                and on which kinds of phone is the app installed?
+    PUT    /users/me/guide   -- any role: mark the caller's intro guide as done,
+                                or ({"phoneApp": "ios" | "android"}) note that
+                                the caller has the app on that kind of phone
 
     The /users/me/guide routes are the only ones open to staff_user: they
-    read/write one field (guideCompletedAt) on the caller's OWN profile row
-    and nothing else, so the admin app shows the guide once per user - not
-    once per browser.
+    read/write three fields (guideCompletedAt, iosAppAt, androidAppAt) on the
+    caller's OWN profile row and nothing else, so the admin app shows the guide
+    once per user - not once per browser - and stops asking a phone's browser
+    to install the app once the user has it on that kind of phone.
 
 ENV_VARS:
     ENVIRONMENT -- "dev" or "prod"
@@ -54,7 +60,8 @@ ENV_VARS:
         (PK USER#<tenantId>#<sub>); empty = skipped
 
 AWS RESOURCE ACCESS:
-    Full dynamodb:* on the User table. Cognito AdminCreateUser,
+    Full dynamodb:* on the User table. UpdateItem on the tenant table
+    (revokedSubs on the PROFILE row). Cognito AdminCreateUser,
     AdminDeleteUser, AdminDisableUser, AdminEnableUser,
     AdminUpdateUserAttributes, AdminAddUserToGroup,
     AdminRemoveUserFromGroup, AdminGetUser, and AdminListGroupsForUser on the
@@ -73,6 +80,10 @@ NOTES:
     completed Cognito steps when a later step fails where the available API
     actions permit a safe rollback.
 
+    Deactivate, delete and a role or location change first refuse the access
+    tokens the user already holds (tenant.revoke_tokens), so a failure in
+    Cognito leaves access closed, not open.
+
 Full details: docs/LAMBDA_REFERENCE.md
 """
 
@@ -83,7 +94,8 @@ import json
 import logging
 import os
 import re
-from datetime import datetime, timezone
+import time
+from datetime import datetime, timedelta, timezone
 from http import HTTPStatus
 
 import boto3
@@ -122,6 +134,10 @@ _ROLE_TO_GROUP = {role: group for group, role in _GROUP_TO_ROLE.items()}
 # Profiles written by Booqy Console / the spec use the group name as the role.
 _ROLE_TO_GROUP["staff_user"] = "staff_user"
 _MANAGED_GROUPS = frozenset(_GROUP_TO_ROLE)
+# Cognito's status until the invited person has chosen their own password.
+_INVITE_PENDING = "FORCE_CHANGE_PASSWORD"
+_RESEND_WAIT = timedelta(minutes=5)
+_INVITED_LOOKUP_SECONDS = 5  # the user list never waits longer for Cognito
 
 _INVITE_FIELDS = {"name", "email", "phone", "group", "locationId"}
 _PROFILE_FIELDS = {"name", "email", "phone", "locationId"}
@@ -175,6 +191,11 @@ _COGNITO_ERROR_MAPPING = {
     "TooManyRequestsException": (
         HTTPStatus.TOO_MANY_REQUESTS.value,
         "too many user-management requests",
+    ),
+    # RESEND for someone who logged in a moment ago.
+    "UnsupportedUserStateException": (
+        HTTPStatus.CONFLICT.value,
+        "user has already logged in",
     ),
     "LimitExceededException": (
         HTTPStatus.TOO_MANY_REQUESTS.value,
@@ -501,6 +522,8 @@ def _match_route(proxy_path):
             return "group", target_sub, ("PUT",)
         if suffix == "avatar":
             return "avatar", target_sub, ("DELETE",)
+        if suffix == "resend-invite":
+            return "resend", target_sub, ("POST",)
 
     return None
 
@@ -626,6 +649,7 @@ def _list_users(caller_sub, caller_groups):
         "KeyConditionExpression": Key("tenantId").eq(_TENANT_ID.get()),
     }
     users = []
+    confirmed = set()
     seen_last_keys = []
     is_super_user = _is_super_user(caller_groups)
 
@@ -653,6 +677,8 @@ def _list_users(caller_sub, caller_groups):
                 and (own_location is None or public_user.get("locationId") == own_location)
             ):
                 users.append(public_user)
+                if item.get("inviteConfirmed") is True:
+                    confirmed.add(public_user["cognitoSub"])
 
         last_key = response.get("LastEvaluatedKey")
         if last_key is None:
@@ -665,7 +691,7 @@ def _list_users(caller_sub, caller_groups):
             avatars = _avatar_urls([user["cognitoSub"] for user in users])
             return _user_response(
                 HTTPStatus.OK.value,
-                {"items": [_with_avatar(user, avatars) for user in users]},
+                {"items": _with_invited([_with_avatar(user, avatars) for user in users], confirmed)},
             )
 
         if (
@@ -681,6 +707,111 @@ def _list_users(caller_sub, caller_groups):
 
         seen_last_keys.append(last_key)
         request["ExclusiveStartKey"] = last_key
+
+
+def _mark_confirmed(target_sub):
+    """Best effort: later lists skip the Cognito lookup for this user."""
+    try:
+        table(USER_TABLE_NAME).update_item(
+            Key={"PK": f"USER#{target_sub}", "SK": "PROFILE"},
+            UpdateExpression="SET inviteConfirmed = :yes",
+            ConditionExpression="attribute_exists(PK)",
+            ExpressionAttributeValues={":yes": True},
+        )
+    except (BotoCoreError, ClientError):
+        _logger.warning("invite state not stored")
+
+
+def _cognito_status(target_sub):
+    """(UserStatus, email) of the account; raises when Cognito can't say."""
+    response = _get_cognito_client().admin_get_user(
+        UserPoolId=COGNITO_USER_POOL_ID,
+        Username=target_sub,
+    )
+    status = response.get("UserStatus") if isinstance(response, dict) else None
+    if not isinstance(status, str):
+        raise _UserServiceFailure
+    email = next((a.get("Value") for a in response.get("UserAttributes") or []
+                  if a.get("Name") == "email"), None)
+    return status, email
+
+
+def _with_invited(users, confirmed):
+    """``invited``: true until the first login; absent when confirmed or when
+    Cognito could not be asked. The list matters more than the flag: after a
+    failing call or _INVITED_LOOKUP_SECONDS the rest is left out (the next
+    list goes on, as confirmed users are stored)."""
+    out = []
+    give_up_at = time.monotonic() + _INVITED_LOOKUP_SECONDS
+    asking = True
+    for user in users:
+        out.append(user)
+        if user["cognitoSub"] in confirmed or not asking or time.monotonic() > give_up_at:
+            continue
+        try:
+            status, _ = _cognito_status(user["cognitoSub"])
+        except (BotoCoreError, ClientError, _UserServiceFailure) as exc:
+            _logger.warning("invite state unavailable")
+            # An account missing in Cognito says nothing about the others.
+            asking = (isinstance(exc, ClientError)
+                      and exc.response.get("Error", {}).get("Code") == "UserNotFoundException")
+            continue
+        if status == _INVITE_PENDING:
+            out[-1] = {**user, "invited": True}
+        else:
+            _mark_confirmed(user["cognitoSub"])
+    return out
+
+
+def _resend_invite(caller_sub, caller_groups, target_sub):
+    target = _load_user(target_sub)
+    if target is None:
+        return _user_error(HTTPStatus.NOT_FOUND.value, "user not found")
+    _authorize_target(caller_sub, caller_groups, target, action="resend")
+    if target["status"] != "active":
+        return _user_error(HTTPStatus.CONFLICT.value, "user is disabled")
+    status, email = _cognito_status(target_sub)
+    if status != _INVITE_PENDING:
+        _mark_confirmed(target_sub)
+        return _user_error(HTTPStatus.CONFLICT.value, "user has already logged in")
+    if not email:
+        raise _UserServiceFailure
+
+    # One resend per person per _RESEND_WAIT, claimed before the mail goes.
+    now = datetime.fromisoformat(_utc_now().replace("Z", "+00:00"))
+    key = {"PK": f"USER#{target_sub}", "SK": "PROFILE"}
+    try:
+        table(USER_TABLE_NAME).update_item(
+            Key=key,
+            UpdateExpression="SET inviteResentAt = :now",
+            ConditionExpression="attribute_exists(PK) AND "
+                                "(attribute_not_exists(inviteResentAt) OR inviteResentAt <= :before)",
+            ExpressionAttributeValues={":now": int(now.timestamp()),
+                                       ":before": int((now - _RESEND_WAIT).timestamp())},
+        )
+    except ClientError as exc:
+        if not dynamo.conditional_failed(exc):
+            raise
+        return _user_response(
+            HTTPStatus.TOO_MANY_REQUESTS.value,
+            {"error": "invitation was just sent"},
+            headers={"Retry-After": str(int(_RESEND_WAIT.total_seconds()))},
+        )
+    try:
+        _get_cognito_client().admin_create_user(
+            UserPoolId=COGNITO_USER_POOL_ID,
+            Username=email,
+            MessageAction="RESEND",
+            DesiredDeliveryMediums=["EMAIL"],
+        )
+    except (BotoCoreError, ClientError):
+        try:  # nothing was sent: allow another try
+            table(USER_TABLE_NAME).update_item(Key=key, UpdateExpression="REMOVE inviteResentAt",
+                                               ConditionExpression="attribute_exists(PK)")
+        except (BotoCoreError, ClientError):
+            _logger.warning("resend limit not released")
+        raise
+    return _empty_response(HTTPStatus.NO_CONTENT.value)
 
 
 def _expected_item_condition(expected):
@@ -1141,6 +1272,8 @@ def _update_profile(event, caller_sub, caller_groups, target_sub):
         reason = "own_email_locked" if target_sub == caller_sub else "email_owner_only"
         return _user_response(HTTPStatus.FORBIDDEN.value,
                               {"error": "forbidden", "field": "email", "reason": reason})
+    if "locationId" in changed_fields:
+        tenant.revoke_tokens(_TENANT_ID.get(), target_sub)
 
     cognito_fields = changed_fields & {"name", "email", "phone"}
     rollback_attributes = None
@@ -1190,6 +1323,8 @@ def _set_user_status(
         target,
         action=action,
     )
+    if not enabled:
+        tenant.revoke_tokens(_TENANT_ID.get(), target_sub)
 
     was_enabled, _ = _admin_user_snapshot(target_sub)
     cognito_changed = was_enabled != enabled
@@ -1237,6 +1372,7 @@ def _delete_user(caller_sub, caller_groups, target_sub):
         action="delete",
     )
 
+    tenant.revoke_tokens(_TENANT_ID.get(), target_sub)
     _delete_backdrop(target_sub)
 
     try:
@@ -1323,6 +1459,14 @@ def _change_group(event, caller_sub, caller_groups, target_sub):
     if not _is_super_user(caller_groups) and old_groups != {"staff_user"}:
         raise _ForbiddenAction
 
+    updated = {
+        **target,
+        "role": _GROUP_TO_ROLE[group],
+        "locationId": location_id,
+    }
+    if updated != target or old_groups != {group}:
+        tenant.revoke_tokens(_TENANT_ID.get(), target_sub)
+
     cognito = _get_cognito_client()
     added_group = None
     removed_groups = []
@@ -1351,11 +1495,6 @@ def _change_group(event, caller_sub, caller_groups, target_sub):
         )
         raise
 
-    updated = {
-        **target,
-        "role": _GROUP_TO_ROLE[group],
-        "locationId": location_id,
-    }
     if updated == target:
         return _user_response(HTTPStatus.OK.value, _public_user(target))
 
@@ -1393,13 +1532,43 @@ def _client_error_response(exc):
 
 
 _GUIDE_PATH = "me/guide"
+# phoneApp value -> the profile field holding when the app was first opened as
+# an installed app on that kind of phone.
+_PHONE_APP_FIELDS = {"ios": "iosAppAt", "android": "androidAppAt"}
+
+
+def _guide_field(event):
+    """The profile field a PUT sets. No body (or {}) finishes the intro guide;
+    {"phoneApp": ...} notes the installed app and leaves the guide alone."""
+    raw = event.get("body")
+    if raw is None or (isinstance(raw, str) and not raw.strip()):
+        return "guideCompletedAt"
+    body = _parse_json_body(event)
+    _validate_fields(body, {"phoneApp"})
+    if not body:
+        return "guideCompletedAt"
+    value = body["phoneApp"]
+    if not isinstance(value, str) or value not in _PHONE_APP_FIELDS:
+        raise ValueError("phoneApp must be ios or android")
+    return _PHONE_APP_FIELDS[value]
+
+
+def _guide_state(item):
+    completed_at = item.get("guideCompletedAt")
+    done = isinstance(completed_at, str)
+    state = {"completed": done, "completedAt": completed_at if done else None}
+    phone_apps = [kind for kind, field in _PHONE_APP_FIELDS.items() if item.get(field)]
+    if phone_apps:  # missing means none
+        state["phoneApps"] = phone_apps
+    return state
 
 
 def _guide(event, caller_sub, method):
     """GET/PUT /users/me/guide for any role of an active tenant.
 
     Only the caller's own profile row is touched, and only if it belongs to
-    the token's tenant. PUT keeps the first completion time (idempotent).
+    the token's tenant. PUT sets one field and keeps its first time
+    (idempotent).
     """
     try:
         ctx = tenant.for_jwt(event)
@@ -1412,15 +1581,17 @@ def _guide(event, caller_sub, method):
     try:
         if method == "GET":
             item = table(USER_TABLE_NAME).get_item(Key=key, ConsistentRead=True).get("Item") or {}
-            done = item.get("tenantId") == ctx.tenant_id and isinstance(item.get("guideCompletedAt"), str)
-            return _user_response(
-                HTTPStatus.OK.value,
-                {"completed": done, "completedAt": item.get("guideCompletedAt") if done else None},
-            )
+            own = item if item.get("tenantId") == ctx.tenant_id else {}
+            return _user_response(HTTPStatus.OK.value, _guide_state(own))
+        try:
+            field = _guide_field(event)
+        except ValueError as exc:
+            return _user_error(HTTPStatus.BAD_REQUEST.value, str(exc))
         result = table(USER_TABLE_NAME).update_item(
             Key=key,
-            UpdateExpression="SET guideCompletedAt = if_not_exists(guideCompletedAt, :now)",
+            UpdateExpression="SET #field = if_not_exists(#field, :now)",
             ConditionExpression="attribute_exists(PK) AND tenantId = :tenant",
+            ExpressionAttributeNames={"#field": field},
             ExpressionAttributeValues={":now": _utc_now(), ":tenant": ctx.tenant_id},
             ReturnValues="ALL_NEW",
         )
@@ -1432,10 +1603,7 @@ def _guide(event, caller_sub, method):
     except BotoCoreError:
         _logger.exception("guide state failed")
         return _user_error(HTTPStatus.SERVICE_UNAVAILABLE.value, "user service unavailable")
-    return _user_response(
-        HTTPStatus.OK.value,
-        {"completed": True, "completedAt": result["Attributes"]["guideCompletedAt"]},
-    )
+    return _user_response(HTTPStatus.OK.value, _guide_state(result["Attributes"]))
 
 
 @super_access.guard
@@ -1536,6 +1704,8 @@ def handler(event, context):
             )
         if route_name == "user" and method == "DELETE":
             return _delete_user(caller_sub, caller_groups, target_sub)
+        if route_name == "resend":
+            return _resend_invite(caller_sub, caller_groups, target_sub)
         if route_name == "avatar":
             return _delete_avatar(caller_sub, caller_groups, target_sub)
         if route_name == "deactivate":

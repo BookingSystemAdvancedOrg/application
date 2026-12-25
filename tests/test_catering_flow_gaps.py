@@ -7,7 +7,7 @@ reminder. Both sign orders."""
 
 import json
 import logging
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 
 import pytest
@@ -243,6 +243,27 @@ def test_a_transient_guest_failure_after_the_owner_is_retried_without_resending(
     # a later replay of the whole record sends nothing
     assert module.handler({"Records": [record]}, None) == {"batchItemFailures": []}
     assert len(flaky.calls) == 2 and len(sns.calls) == 1
+
+
+def test_a_run_killed_in_a_step_is_taken_over_when_its_lease_ends(guarded, notify, monkeypatch):
+    class Killed(BaseException):
+        pass
+
+    def killed(**_kw):
+        raise Killed
+    module, ses, sns = notify
+    rid = body_of(create(guarded))["requestId"]
+    record = stream_record(c.load(LOC_A, rid), old={})
+    with monkeypatch.context() as m, pytest.raises(Killed):
+        m.setattr(sns, "publish", killed)
+        module.handler({"Records": [record]}, None)
+    monkeypatch.setattr(module.time, "sleep", lambda _seconds: None)
+    assert module.handler({"Records": [record]}, None)["batchItemFailures"]  # the lease still runs
+    module._now = lambda: NOW + timedelta(seconds=40)
+    assert module.handler({"Records": [record]}, None) == {"batchItemFailures": []}
+    # the owner's e-mail was done, the owner's SMS and the guest's e-mail were not
+    assert [x["Destination"]["ToAddresses"] for x in ses.calls] == [["agare@roma.se"], ["anna@example.se"]]
+    assert len(sns.calls) == 1
 
 
 def test_every_owner_contact_sent_raises_no_alert(env, notify, caplog):  # noqa: F811

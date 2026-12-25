@@ -584,6 +584,9 @@ def test_move_to_a_free_table_and_not_to_an_occupied_one(env):
     status, listing = call(env, "GET")
     by_table = {x["tableId"]: x["tabId"] for x in listing["tables"]}
     assert by_table["t1"] is None and by_table["t3"] == tab["tabId"]
+    # The guest went along with the order: t1 is empty until the next party sits down.
+    not_seated(open_tab(env, table="t1", items=[]))
+    put_booking(env.res, "c" * 32, "t1")
     assert open_tab(env, table="t1", items=[])[0] == 201
 
 

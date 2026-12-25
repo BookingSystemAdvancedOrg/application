@@ -130,6 +130,18 @@ export books the balance coming back (`refund_failure`) to the OBS account
 with the same advice. A Dashboard refund has no order metadata: the
 webhook reads the PaymentIntent's.
 
+**A void gift card:** cancelling an order paid with a gift card that was
+voided meanwhile puts nothing back on the card (`giftCard.refundedOre` 0).
+`giftCard.unreturnedOre` is what the restaurant pays the guest by hand: the
+`order_gift_card_unreturned` notice e-mails the restaurant once, the guest's
+messages say the restaurant pays it back, and the status page gets
+`refundIssue: true`.
+
+**A payment the guest left** (a cancelled Swish payment): while the
+Checkout Session is open, `GET .../order-status/{orderId}` answers
+`payment` {clientSecret, stripeAccount, methods?, chargedAmount} so the site
+can show the same payment again. Never a second session or order.
+
 ## Flow
 
 1. **Open?** `GET /locations/{id}/ordering` - the owner's policy is on, the

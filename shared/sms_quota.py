@@ -22,12 +22,23 @@ gives its slot back (release()). Only SMS to guests (and the restaurant's own
 staff notices) are counted; Booqy's own operator alerts never pass through
 here.
 
+The platform counter guards AWS's own monthly SMS spend limit, shared by every
+restaurant (past it SNS drops messages without an error):
+
+    PLATFORM / SMSMONTH#<yyyy-mm>   used, countedAt
+
+`used` is parts (what AWS bills), the month is UTC like the AWS bill.
+claim_platform(parts) refuses when the parts would pass
+SMS_PLATFORM_PARTS_PER_MONTH; release_platform() gives them back.
+
 Counting is best effort like shared/finance.py: without FINANCE_TABLE_NAME or
 when DynamoDB cannot be reached the SMS is allowed (a booking confirmation
 must not be lost because a statistic could not be written), and logged.
 
 ENV_VARS:
     FINANCE_TABLE_NAME -- the finance table. Unset: no limit is enforced.
+    SMS_PLATFORM_PARTS_PER_MONTH -- parts all restaurants may send per month.
+        Unset or empty: no platform cap (and nothing counted).
 """
 
 import logging
@@ -45,6 +56,7 @@ logger = logging.getLogger(__name__)
 LIMIT_KEY = "smsPerMonth"
 SORT_PREFIX = "SMSMONTH#"
 ZONE = ZoneInfo("Europe/Stockholm")
+PLATFORM_PK = "PLATFORM"
 
 
 def month_key(when=None):
@@ -114,6 +126,53 @@ def release(tenant_id, month):
             ExpressionAttributeNames={"#used": "used"}, ExpressionAttributeValues={":minus": Decimal(-1)})
     except (BotoCoreError, ClientError):
         logger.warning("sms allowance slot not released for %s", tenant_id, exc_info=True)
+
+
+def _platform_cap():
+    raw = (os.environ.get("SMS_PLATFORM_PARTS_PER_MONTH") or "").strip()
+    if raw and not raw.isdigit():
+        logger.error("SMS_PLATFORM_PARTS_PER_MONTH is not a number: no platform cap")
+        return None
+    return int(raw) if raw else None
+
+
+def claim_platform(parts, when=None):
+    """Takes `parts` of the platform's month. Returns (allowed, month): month is
+    None when nothing was counted (no cap, no table, or DynamoDB unreachable:
+    then the SMS is allowed)."""
+    cap, name = _platform_cap(), _table_name()
+    if cap is None or not name:
+        return True, None
+    if parts > cap:
+        return False, None
+    month = (when or datetime.now(timezone.utc)).astimezone(timezone.utc).strftime("%Y-%m")
+    try:
+        dynamo.table(name).update_item(
+            Key={"PK": PLATFORM_PK, "SK": f"{SORT_PREFIX}{month}"},
+            UpdateExpression="ADD #used :parts SET countedAt = :now",
+            ConditionExpression="attribute_not_exists(#used) OR #used <= :room",
+            ExpressionAttributeNames={"#used": "used"},
+            ExpressionAttributeValues={":parts": Decimal(parts), ":room": Decimal(cap - parts), ":now": _now_iso()})
+        return True, month
+    except ClientError as exc:
+        if dynamo.conditional_failed(exc):
+            return False, None
+        logger.warning("platform sms cap not checked", exc_info=True)
+    except BotoCoreError:
+        logger.warning("platform sms cap not checked", exc_info=True)
+    return True, None
+
+
+def release_platform(parts, month):
+    """Gives claimed parts back (the SMS could not be sent). Best effort."""
+    if not month:
+        return
+    try:
+        dynamo.table(_table_name()).update_item(
+            Key={"PK": PLATFORM_PK, "SK": f"{SORT_PREFIX}{month}"}, UpdateExpression="ADD #used :minus",
+            ExpressionAttributeNames={"#used": "used"}, ExpressionAttributeValues={":minus": Decimal(-parts)})
+    except (BotoCoreError, ClientError):
+        logger.warning("platform sms parts not released", exc_info=True)
 
 
 def record_fallback(tenant_id, month=None):

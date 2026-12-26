@@ -32,6 +32,10 @@ PURPOSE:
                                      its guest notice) and records Dashboard
                                      refunds; never counts one twice
                                      (shared/refunds.py)
+      refund.failed                  a refund of a fee that came back: listed
+                                     on the booking once per refund id and
+                                     mailed to the restaurant, who pays the
+                                     guest another way (as for orders)
 
     Every event is matched to its reservation by metadata (reservationId,
     locationId) AND the event's connected account must be the booking's
@@ -67,6 +71,7 @@ import logging
 import os
 import re
 import time
+from datetime import datetime, timezone
 
 import boto3
 from botocore.exceptions import BotoCoreError, ClientError
@@ -183,12 +188,24 @@ def _payment_settled(obj, account, now, succeeded):
     return "recorded"
 
 
-def _charge_refunded(obj, account, now):
+def _charge_refunded(obj, account, now, sent):
     item = _booking(obj, account)
     payment = (item or {}).get("payment") or {}
     if not item or payment.get("paymentIntentId") != obj.get("payment_intent"):
         return "ignored"
-    return guarantee.record_stripe_refund(item, obj.get("amount_refunded"), now)
+    return guarantee.record_stripe_refund(item, obj.get("amount_refunded"), now, sent)
+
+
+def _refund_failed(obj, account, now, sent):
+    item = _booking(obj, account)
+    intent = obj.get("payment_intent")
+    if not item or not intent or (item.get("payment") or {}).get("paymentIntentId") != intent:
+        return "ignored"
+    result = guarantee.record_refund_failure(item, obj, now, sent)
+    if result == "refund_failed":
+        logger.error(json.dumps({"refundFailed": item["reservationId"], "locationId": item["locationId"],
+                                 "refundId": obj["id"], "reason": obj.get("failure_reason")}))
+    return result
 
 
 def _with_intent_metadata(obj, account):
@@ -247,6 +264,8 @@ def handler(event, context):
     obj = ((stripe_event.get("data") or {}).get("object")) or {}
     kind = stripe_event.get("type")
     now = r.now_utc()
+    created = stripe_event.get("created")
+    sent = datetime.fromtimestamp(created, timezone.utc) if isinstance(created, int) else now  # when it happened
     try:
         payment_kind = (obj.get("metadata") or {}).get("kind")
         if account and (kind == "charge.dispute.closed" and payment_kind not in _FEATURE_KINDS
@@ -263,7 +282,9 @@ def handler(event, context):
         elif kind == "payment_intent.payment_failed":
             result = _payment_settled(obj, account, now, False)
         elif kind == "charge.refunded":
-            result = _charge_refunded(obj, account, now)
+            result = _charge_refunded(obj, account, now, sent)
+        elif kind == "refund.failed":
+            result = _refund_failed(obj, account, now, sent)
         else:
             result = "ignored:type"
     except (BotoCoreError, ClientError, stripe.StripeUnavailable, r.Conflict, feature_hooks.HookFailed,

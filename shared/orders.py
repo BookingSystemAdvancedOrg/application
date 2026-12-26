@@ -15,6 +15,7 @@ Order record (order table, one partition per location):
     PK LOCATION#<locationId>   SK ORDER#<date>#<orderId>       the order
     PK LOCATION#<locationId>   SK OID#<orderId>                 pointer -> date
     PK LOCATION#<locationId>   SK COUNTER#<date>                daily order number
+    PK LOCATION#<locationId>   SK SLOTS#<date>                  orders per pickup time (a number per slot)
 
 Lifecycle:
     status         pending_payment -> confirmed -> preparing -> ready -> completed
@@ -38,6 +39,7 @@ Location policy (location item, ``ordering``, edited by the owner):
     (a stored or sent ``table`` flag from before 2026-11-17 is accepted and ignored)
     prepMinutes      5-180  estimate shown to the guest
     lastOrderMinutes 0-120  stop taking orders this long before closing
+    maxPerSlot       1-500  most orders per 15 minute pickup time (absent = no limit)
 Staff can pause ordering for a while (``orderingPausedUntil`` on the
 location) when the kitchen is full.
 
@@ -45,6 +47,12 @@ Pickup later the same day (``pickupAt`` on the order, optional): one of
 ``pickup_times``. The kitchen starts at ``kitchen_at`` (pickupAt less
 prepMinutes): until then the order waits. Without pickupAt an order is for
 as soon as possible.
+
+Orders per pickup time (``slotAt`` on the order: the 15 minutes it is ready
+in, pickupAt or now + prepMinutes): counted in the transaction that writes
+the order, given back in the one that fails or cancels it, so the count is
+always the orders that exist. Counted without a limit too: one that is
+turned on mid-service is right at once.
 """
 
 import base64
@@ -52,20 +60,23 @@ import hashlib
 import hmac
 import json
 import os
+import random
 import re
+import time
 import uuid
 from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal, ROUND_HALF_UP
 from zoneinfo import ZoneInfo
 
-from boto3.dynamodb.conditions import Key
-from boto3.dynamodb.types import TypeDeserializer
+from boto3.dynamodb.conditions import Attr, Key
+from boto3.dynamodb.types import TypeDeserializer, TypeSerializer
 from botocore.exceptions import ClientError
 
 from shared import booking_rules, dynamo, http, manage_link, menu, safe_compare
 from shared import payment_methods
 
 _deserializer = TypeDeserializer()
+_serializer = TypeSerializer()
 
 CURRENCY = "sek"
 MAX_QUANTITY = 20
@@ -77,6 +88,8 @@ CHECKOUT_MINUTES = 30
 PENDING_TTL_MINUTES = 4 * 24 * 60
 MAX_PAUSE_MINUTES = 240
 PICKUP_STEP_MINUTES = 15
+MAX_PER_SLOT = 500
+_SLOT_ROW_DAYS = 7  # past every write that can still give a place back (PENDING_TTL_MINUTES)
 # The guest fills in the form and pays, and the kitchen presses "Påbörja", a few minutes after the time
 # was offered or the ticket came: the chosen time still holds this much later.
 PICKUP_GRACE = timedelta(minutes=10)
@@ -210,10 +223,10 @@ def counter_key(location_id, date_str):
     return {"PK": location_pk(location_id), "SK": f"COUNTER#{date_str}"}
 
 
-def notice(kind, at):
+def notice(kind, at, **extra):
     if kind not in NOTICE_TYPES:
         raise ValueError(f"unknown notice type {kind}")
-    return {"id": new_id(), "type": kind, "at": iso(at)}
+    return {"id": new_id(), "type": kind, "at": iso(at), **{k: v for k, v in extra.items() if v}}
 
 
 def history_entry(action, actor, at, **extra):
@@ -244,7 +257,7 @@ def validate_policy(raw):
         raise ValueError("ordering must be an object")
     # "table" (QR ordering at the table) is accepted from older admin builds
     # and stored policies, and ignored: it is off for good.
-    allowed = {"enabled", "pickup", "table", "prepMinutes", "lastOrderMinutes"}
+    allowed = {"enabled", "pickup", "table", "prepMinutes", "lastOrderMinutes", "maxPerSlot"}
     unknown = sorted(set(raw) - allowed)
     if unknown:
         raise ValueError(f"unsupported ordering fields: {', '.join(unknown)}")
@@ -259,6 +272,8 @@ def validate_policy(raw):
     policy["prepMinutes"] = _whole(raw.get("prepMinutes", 20), 5, 180, "ordering.prepMinutes")
     policy["lastOrderMinutes"] = _whole(raw.get("lastOrderMinutes", 15), 0, 120,
                                         "ordering.lastOrderMinutes")
+    if raw.get("maxPerSlot") is not None:
+        policy["maxPerSlot"] = _whole(raw["maxPerSlot"], 1, MAX_PER_SLOT, "ordering.maxPerSlot")
     if policy["enabled"] and not policy["pickup"]:
         raise ValueError("enabled ordering needs pickup orders")
     return policy
@@ -411,6 +426,120 @@ def require_pickup_time(location, tenant_row, mode, raw, now):
     if wanted not in pickup_times(location, tenant_row, now, grace=PICKUP_GRACE):
         raise Closed("pickup_time_unavailable")
     return wanted
+
+
+# --- orders per pickup time -----------------------------------------------------------
+
+def slot_of(at):
+    """The 15 minutes a time falls in (aware UTC)."""
+    step = PICKUP_STEP_MINUTES * 60
+    return datetime.fromtimestamp(int(at.timestamp()) // step * step, timezone.utc)
+
+
+def _slots_key(location_id, slot, zone):
+    return {"PK": location_pk(location_id), "SK": f"SLOTS#{local_now(zone, slot).date().isoformat()}"}
+
+
+def _asap_slot(policy, now):
+    return slot_of(now + timedelta(minutes=policy["prepMinutes"]))
+
+
+def full_slots(location, slots):
+    """Those of ``slots`` that have as many orders as the owner allows."""
+    limit = (policy_of(location) or {}).get("maxPerSlot")
+    if not limit:
+        return set()
+    counts = {}
+    for sk in {_slots_key(location["locationId"], slot, location)["SK"] for slot in slots}:
+        counts.update(dynamo.table(order_table()).get_item(
+            Key={"PK": location_pk(location["locationId"]), "SK": sk}, ConsistentRead=True).get("Item") or {})
+    return {slot for slot in slots if counts.get(iso(slot), 0) >= limit}
+
+
+def ordering_state(location, tenant_row, now):
+    """What the guest can choose now: availability plus pickupTimes, less the
+    full ones. As soon as possible is full: closed with reason "full", and the
+    first free time is offered like when the kitchen has paused."""
+    state = availability(location, tenant_row, now)
+    times = pickup_times(location, tenant_row, now)
+    asap = _asap_slot(state, now) if state["open"] else None
+    full = full_slots(location, [*(slot_of(at) for at in times), *([asap] if asap else [])])
+    if asap in full:
+        state = {**state, "open": False, "reason": "full"}
+    return {**state, "pickupTimes": [iso(at) for at in times if slot_of(at) not in full]}
+
+
+def require_slot(location, policy, pickup_at, now):
+    """The slot of a new order (pickup_at None = as soon as possible). Closed
+    when it is full; place_order checks again as it counts."""
+    slot = slot_of(pickup_at) if pickup_at else _asap_slot(policy, now)
+    if full_slots(location, [slot]):
+        raise Closed("pickup_time_unavailable")
+    return slot
+
+
+def _typed(values):
+    return {k: _serializer.serialize(v) for k, v in values.items()}
+
+
+def _slot_update(item, delta, limit=None):
+    slot = parse_iso(item["slotAt"])
+    values = {":delta": delta, ":ttl": int((slot + timedelta(days=_SLOT_ROW_DAYS)).timestamp())}
+    update = {"TableName": order_table(), "Key": _typed(_slots_key(item["locationId"], slot, item)),
+              "UpdateExpression": "SET #ttl = :ttl ADD #slot :delta",
+              "ExpressionAttributeNames": {"#slot": item["slotAt"], "#ttl": "ttl"}}
+    if limit:
+        update["ConditionExpression"] = "attribute_not_exists(#slot) OR #slot < :limit"
+        values[":limit"] = limit
+    return {"Update": {**update, "ExpressionAttributeValues": _typed(values)}}
+
+
+def _cancel_reasons(exc):
+    return [reason.get("Code") for reason in exc.response.get("CancellationReasons") or []]
+
+
+def _transact(items):
+    """One transaction. Orders of the same day meet on its SLOTS row: a
+    conflict is tried again, a failed condition is the caller's."""
+    for attempt in range(7):
+        try:
+            return dynamo.client().transact_write_items(TransactItems=items)
+        except ClientError as exc:
+            reasons = _cancel_reasons(exc)
+            if "ConditionalCheckFailed" in reasons or "TransactionConflict" not in reasons or attempt == 6:
+                raise
+        time.sleep(random.uniform(0.01, 0.03 * 2 ** attempt))
+
+
+def place_order(item, pointer, limit=None):
+    """Writes a new order with its pointer and counts it in its slot, all or
+    nothing. Closed when somebody else took the last place."""
+    try:
+        _transact([
+            *({"Put": {"TableName": order_table(), "Item": _typed({k: v for k, v in row.items() if v is not None}),
+                       "ConditionExpression": "attribute_not_exists(PK)"}} for row in (item, pointer)),
+            _slot_update(item, 1, limit)])
+    except ClientError as exc:
+        if _cancel_reasons(exc)[2:] == ["ConditionalCheckFailed"]:
+            raise Closed("pickup_time_unavailable") from None
+        raise
+
+
+def end_order(item, **update):
+    """update_item for the write that fails or cancels an order: its place in
+    the slot is free again in the same transaction. The caller's condition on
+    the status lets only one such write through. Returns the new item."""
+    if not item.get("slotAt"):  # from before orders were counted
+        return dynamo.table(order_table()).update_item(ReturnValues="ALL_NEW", **update)["Attributes"]
+    typed = {**update, "TableName": order_table(), "Key": _typed(update["Key"]),
+             "ExpressionAttributeValues": _typed(update["ExpressionAttributeValues"])}
+    try:
+        _transact([{"Update": typed}, _slot_update(item, -1)])
+    except ClientError as exc:
+        if _cancel_reasons(exc)[:1] == ["ConditionalCheckFailed"]:
+            raise ClientError({"Error": {"Code": "ConditionalCheckFailedException"}}, "UpdateItem") from exc
+        raise
+    return load(item["locationId"], item["orderId"])
 
 
 def _prep(item):
@@ -701,6 +830,23 @@ def list_day(location_id, date_str):
         request["ExclusiveStartKey"] = page["LastEvaluatedKey"]
 
 
+def list_late(location_id, today):
+    """The last LATE_DAYS' orders that were paid too late and are not settled,
+    oldest first (they are on their own day, not on today's list)."""
+    request = {
+        "KeyConditionExpression": Key("PK").eq(location_pk(location_id)) & Key("SK").between(
+            f"ORDER#{(today - timedelta(days=LATE_DAYS)).isoformat()}#", f"ORDER#{today.isoformat()}#~"),
+        "FilterExpression": Attr("paidLate").eq(True),
+    }
+    items = []
+    while True:
+        page = dynamo.table(order_table()).query(**request)
+        items.extend(i for i in page.get("Items") or [] if late_open(i))
+        if "LastEvaluatedKey" not in page:
+            return items
+        request["ExclusiveStartKey"] = page["LastEvaluatedKey"]
+
+
 def next_number(location_id, date_str):
     """The day's next order number (1, 2, ...) - shown to the guest and on
     the kitchen screen."""
@@ -724,6 +870,8 @@ def _lines_view(item):
 # unreturnedOre is the restaurant's to do: the guest gets refundIssue instead.
 GUEST_GIFT_FIELDS = ("last4", "debitedOre", "refundedOre")
 STAFF_GIFT_FIELDS = (*GUEST_GIFT_FIELDS, "refundedAt", "unreturnedOre")
+# How far back a late paid order is looked for (an unpaid one can be paid for PENDING_TTL_MINUTES).
+LATE_DAYS = 14
 
 
 def guest_view(item, location=None):
@@ -757,7 +905,11 @@ def guest_view(item, location=None):
         # A refund came back to the restaurant (refund.failed), or the gift card
         # of a cancelled order is void: the site then says the restaurant pays
         # back another way, never a method promise.
-        "refundIssue": True if item.get("refundFailed") or (item.get("giftCard") or {}).get("unreturnedOre") else None,
+        "refundIssue": True if by_hand_total(item) else None,
+        # ... and the restaurant says it has.
+        "refundHandled": True if by_hand_total(item) and not repay_amount(item) else None,
+        # Paid back the way the guest paid (öre); the gift card's part is giftCard.refundedOre.
+        "refundedOre": max(int((item.get("refund") or {}).get("amount") or 0) - failed_refund_total(item), 0) or None,
         # Paid after the order's day: never cooked, the restaurant refunds it.
         "paidLate": True if item.get("paidLate") else None,
     }
@@ -806,8 +958,51 @@ def staff_view(item):
         "history": item.get("history") or [],
         # What an owner refund can still give back (card part, öre).
         "refundable": refundable_amount(item),
+        # ... and with the gift card's part: sent back as ``left`` with a refund.
+        "refundLeft": refundable_amount(item) + gift_refundable(item),
+        # What came back or a void gift card could not take, less what the
+        # restaurant has marked as paid by hand; 0 = handled.
+        "repayOre": repay_amount(item) if by_hand_total(item) else None,
+        "lateOpen": late_open(item) if item.get("paidLate") else None,
     })
+    if view.get("giftCard"):
+        view["giftCard"]["refundableOre"] = gift_refundable(item)
     return {k: v for k, v in view.items() if v is not None}
+
+
+def failed_refund_total(item):
+    """öre of refunds Stripe gave back to the balance (refundFailed)."""
+    return sum(int(e.get("amount") or 0) for e in item.get("refundFailed") or [] if isinstance(e, dict))
+
+
+def by_hand_total(item):
+    """öre the restaurant has to pay the guest another way: failed refunds and
+    what a void gift card could not take. Only grows."""
+    return failed_refund_total(item) + int((item.get("giftCard") or {}).get("unreturnedOre") or 0)
+
+
+def repay_amount(item):
+    """... less what is marked as paid (refundHandled.amount)."""
+    return max(by_hand_total(item) - int((item.get("refundHandled") or {}).get("amount") or 0), 0)
+
+
+def late_open(item):
+    """Paid after its day and the guest does not have all the money back yet."""
+    return repay_amount(item) > 0 or refundable_amount(item) + gift_refundable(item) > 0
+
+
+def gift_returned(item):
+    """öre of the gift card's part that is settled: back on the card, or for
+    the restaurant to pay by hand because the card is void."""
+    gift = item.get("giftCard") or {}
+    return int(gift.get("refundedOre") or 0) + int(gift.get("unreturnedOre") or 0)
+
+
+def gift_refundable(item):
+    if item.get("status") not in (CONFIRMED, PREPARING, READY, COMPLETED) or item.get("paymentStatus") not in (
+            PAY_PAID, PAY_PARTLY_REFUNDED, PAY_REFUNDED):
+        return 0
+    return max(int((item.get("giftCard") or {}).get("debitedOre") or 0) - gift_returned(item), 0)
 
 
 def refundable_amount(item):

@@ -340,7 +340,6 @@ service.
 | `CLOUDFRONT_EDGE_SECRET` | Lets the function trust the viewer IP and host passed by the restaurant site's CloudFront (`shared/http.py` `edge_header`) |
 | `REQUEST_GUARD_TABLE_NAME` | Attempt counters per IP address / phone / e-mail for online bookings (`shared/request_guard.py`), and the card link SMS counters of staff phone bookings (`link-sms-loc` 60 per location a day, `link-sms-sub` 20 per staff user an hour); manage-auth uses the same table for its per-IP forgot/reset password limits |
 | `NOTIFICATION_FUNCTION_NAME` | Alias ARN of `notification:live`: a staff phone booking (`guarantee: sms`) texts its card link through it (RequestResponse, kind `reservations.guarantee-link`); unset: 503 `sms_unavailable` before anything is booked |
-| `PHONE_AGENT_TABLE_NAME` | Optional: the phone agent's location setting `phoneGuarantee` `skip` (phone bookings never need a card) for staff phone bookings; unset: the card the policy asks for is asked |
 
 **AWS resource access:** Read-only on Location and Published Layout Snapshot; full `dynamodb:*` on Slot Occupancy, Reservation, and Payment Delinquency tables; `dynamodb:UpdateItem` on the request-guard table; `lambda:InvokeFunction` on the `notification` `live` alias only (the card link SMS).
 
@@ -385,8 +384,10 @@ service.
 |---|---|
 | `ENVIRONMENT` | `dev` or `prod` |
 | `RESERVATION_TABLE_NAME` | DynamoDB table to update |
+| `FINANCE_TABLE_NAME` | Optional: this month's SMS count. `partyChange.notified` is then false when the allowance is used up |
+| `SMS_PLATFORM_PARTS_PER_MONTH` | Optional: Booqy's own monthly SMS stop, as notification's |
 
-**AWS resource access:** Full `dynamodb:*` on the Reservation table.
+**AWS resource access:** Full `dynamodb:*` on the Reservation table; `dynamodb:GetItem` on the finance table.
 
 **Note:** This function has no Scheduler permissions, so it cannot cancel the one-time no-show-check schedule that was created for this reservation when it moved to `reserved`. That's fine by design - the schedule will still fire later, but `no-show-check` is expected to no-op if the reservation is no longer in `reserved` status by then (see `no-show-check` below). Also note `reserved → arrived` is **not** one of the transitions `notification` listens for, so marking someone arrived does not send any notification.
 
@@ -664,8 +665,8 @@ The `POST` body is optional. An omitted body, an API Gateway `null` body, an emp
 string, or `{}` selects the default timing. For a replacement, define
 `eligibleAt` as local midnight (location `timezone`, default Europe/Stockholm)
 of today + booking horizon + 1 day, in every environment. The default schedules
-exactly `eligibleAt`; a booking always ends on the date it starts, so no slot
-spans that midnight. Otherwise the body must be a
+exactly `eligibleAt`; a booking that runs past that midnight is only offered
+on tables both layouts have. Otherwise the body must be a
 JSON object containing only `effectiveFrom`:
 
 ```json
@@ -1088,7 +1089,7 @@ Full details: `docs/ORDERS.md`.
 
 ### 25. `manage-order`
 **Trigger:** API Gateway - `GET /locations/{locationId}/orders`, `GET|PUT|POST /locations/{locationId}/orders/{proxy+}` - Auth: `JWT` (owner, staff of the location)
-**Purpose:** The day's orders; status moves (`preparing`, `ready` → "ready" SMS for pickup, `completed`, `cancelled` → Stripe refund + guest message); pausing orders; the old table-codes routes answer 410 `table_ordering_off`.
+**Purpose:** The day's orders; status moves (`preparing`, `ready` → "ready" SMS for pickup, `completed`, `cancelled` → refund + guest message); owner refund (`/refund`, card part first, then the gift card); `/repaid` marks money paid back by hand; `?late=true` lists unsettled late paid orders; pausing orders; the old table-codes routes answer 410 `table_ordering_off`.
 
 ### 25a. `print-jobs`
 **Trigger:** order table stream (paid, completed, cancelled; DLQ `print-stream`), Scheduler every 5 minutes (`{"source": "sweep"}`), API Gateway `GET /locations/{locationId}/print`, `GET|POST|PUT|DELETE /locations/{locationId}/print/{proxy+}` - Auth: `JWT` (owner; staff with Beställningar for status, adding a printer, renaming it, its kind, test print and reprint; removing a printer, a new secret and the settings stay the owner's)

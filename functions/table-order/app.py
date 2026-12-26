@@ -24,6 +24,8 @@ TRIGGER:
                                                                   (the guest has left: leftAt, tables free)
     POST  /locations/{locationId}/table-orders/guests/{reservationId}/left      "Har gått" without an order
     POST  /locations/{locationId}/table-orders/guests/{reservationId}/returned  undo it
+    POST  /locations/{locationId}/table-orders/guests/{reservationId}/move      {tableIds} other tables for a seated
+                                                                  party, its open orders along (Bokningar)
     POST  /locations/{locationId}/table-orders/{tabId}/reopen     within 15 minutes of close
     POST  /locations/{locationId}/table-orders/{tabId}/rounds/{n}/dispatch   tickets again
 
@@ -254,15 +256,18 @@ def _list(event, location_id, ctx):
               if x.get("status") == t.CLOSED and (x.get("closedAt") or "") >= since_close]
     closed.sort(key=lambda x: x.get("closedAt") or "", reverse=True)
     tables = t.read_tables(location_id)
-    bookings = _guest_bookings(location_id, ctx, now, today) if tables else []
+    bookings = departure.guest_bookings(location_id, ctx.location, now) if tables else []
     guests = t.guests_by_table(bookings, now, ctx.location) if tables else {}
     following = t.next_bookings(bookings, guests, now, ctx.location)
+    # Only when tonight's hours pass midnight: how far a stay may be extended.
+    closes = reservations.evening_closes_at(ctx.location, t.late_night_date(ctx.location, now) or today)
     return http.respond(200, {
         "version": version,
         "serverTime": t.iso(now),
         "tabs": [t.tab_view(x, _ticket_states(location_id, x["tabId"])) for x in open_tabs],
         "closedToday": [t.tab_view(x) for x in closed[:t.CLOSED_TODAY_MAX]],
         "tables": t.table_states(tables, locks, guests, following),
+        **({"eveningClosesAt": t.iso(closes)} if closes and closes > now else {}),
     })
 
 
@@ -365,17 +370,6 @@ def _open_conflict(location_id, table, now):
                       tab=t.tab_view(other, _ticket_states(location_id, other["tabId"])))
 
 
-def _guest_bookings(location_id, ctx, now, today):
-    """The bookings a table's guest is picked from: today's, and just after
-    midnight also last night's arrived ones."""
-    bookings = reservations.list_day(location_id, today)
-    yesterday = t.late_night_date(ctx.location, now)
-    if yesterday:
-        bookings += [x for x in reservations.list_day(location_id, yesterday)
-                     if x.get("status") == reservations.ARRIVED]
-    return bookings
-
-
 def _needs_arrival(ctx):
     """Only tenants with the "reservations" feature can mark a guest arrived;
     without it a new tab needs no guest."""
@@ -408,7 +402,10 @@ def _guest(location_id, ctx, data, table, now, today):
             # Paid and gone: the table is free for someone else.
             raise t.TabError("table_not_seated")
         seated_here = item.get("status") == reservations.ARRIVED and table["tableId"] in (item.get("tableIds") or [])
-        if item.get("date") == today and item.get("status") in (
+        last_evening = item.get("date") == t.late_night_date(ctx.location, now)
+        waited_for = last_evening and item.get("status") in (reservations.RESERVED, reservations.PENDING) \
+            and now < reservations.parse_iso(item["endsAt"])
+        if (item.get("date") == today or waited_for) and item.get("status") in (
                 reservations.ARRIVED, reservations.RESERVED, reservations.PENDING):
             if seated_here or not needs_arrival:
                 booking = t.guest_view(item, location=ctx.location)
@@ -417,14 +414,14 @@ def _guest(location_id, ctx, data, table, now, today):
                 raise t.TabError("table_not_seated")
             else:
                 raise t.TabError("guest_moved")
-        elif item.get("date") == t.late_night_date(ctx.location, now) and t.still_seated(item, now, ctx.location):
+        elif last_evening and t.still_seated(item, now, ctx.location):
             if needs_arrival and not seated_here:
                 raise t.TabError("guest_moved")
             last_night = item if seated_here else None
         else:
             raise t.TabError("booking_not_found")
     if booking is None:
-        bookings = _guest_bookings(location_id, ctx, now, today)
+        bookings = departure.guest_bookings(location_id, ctx.location, now)
         if last_night:
             # The named one over others from last night; never over today's.
             bookings = [x for x in bookings if x.get("date") == today] + [last_night]
@@ -683,11 +680,24 @@ def _void(event, location_id, ctx, tab_id):
 def _seated_at(location_id, ctx, table, now):
     """The reservationId of the party seated (arrived, not left) at the table
     now, or None. Flytta never puts an order on another party's table."""
-    today = t.local_date(ctx.location, now)
-    match = t.guests_by_table(_guest_bookings(location_id, ctx, now, today), now, ctx.location).get(table["tableId"])
-    if match and not match.get("upcoming") and match.get("status") == reservations.ARRIVED:
-        return match["reservationId"]
-    return None
+    return departure.seated_parties(location_id, ctx.location, now).get(table["tableId"])
+
+
+def _sits_there(table):
+    return t.TabError("table_taken", message=f"Det sitter gäster vid {t.table_title(table['label']).lower()}. "
+                                             "Välj ett annat bord.")
+
+
+def _booked_from(tables, exc):
+    which = t.table_title(tables[0]["label"]) if len(tables) == 1 else "Ett av borden"
+    return t.TabError("table_taken", message=f"{which} är upptaget från {exc.clock}. Välj ett annat bord.")
+
+
+def _held_tables(ids, tables):
+    """[{tableId, label, seats}] of a booking's tables. One that is no longer
+    in the floor plan keeps its id and counts no seats."""
+    by_id = {x["tableId"]: x for x in tables}
+    return [by_id.get(x) or {"tableId": x, "label": x, "seats": 0} for x in ids]
 
 
 def _booking_move_ops(location_id, ctx, original, target, tables, now):
@@ -705,14 +715,11 @@ def _booking_move_ops(location_id, ctx, original, target, tables, now):
            and x["tableId"] == left for x in t.load_by_locks(location_id, t.open_locks(location_id, now))):
         left = None  # the rest of the party still orders there
     keep = {*held, target["tableId"]} - {left}
-    by_id = {x["tableId"]: x for x in tables}
-    # A held table that is no longer in the floor plan keeps its id and counts no seats.
-    after = [by_id.get(x) or {"tableId": x, "label": x, "seats": 0} for x in sorted(keep)]
     try:
-        return departure.move_table(item, left, after, ctx.sub, now, ctx.location)
+        return departure.move_table(item, [left] if left else [], _held_tables(sorted(keep), tables), ctx.sub, now,
+                                    ctx.location)
     except departure.TableBooked as exc:
-        raise t.TabError("table_taken", message=f"{t.table_title(target['label'])} är upptaget från {exc.clock}. "
-                                                "Välj ett annat bord.") from None
+        raise _booked_from([target], exc) from None
 
 
 def _move(event, location_id, ctx, tab_id):
@@ -732,9 +739,7 @@ def _move(event, location_id, ctx, tab_id):
         seated = _seated_at(location_id, ctx, target, now)
         if seated and seated != tab.get("reservationId"):
             # Another order there says more than "guests sit there".
-            raise _open_conflict(location_id, target, now) or t.TabError(
-                "table_taken", message=f"Det sitter gäster vid {t.table_title(target['label']).lower()}. "
-                                       "Välj ett annat bord.")
+            raise _open_conflict(location_id, target, now) or _sits_there(target)
         return number
 
     def locks(original, tab):
@@ -753,6 +758,90 @@ def _move(event, location_id, ctx, tab_id):
         fresh = t.load(location_id, tab_id)
         raise t.TabError("changed_retry", tab=t.tab_view(fresh)) from None
     return _finish(ctx, location_id, outcome, now)
+
+
+def _guest_tables(event, location_id, ctx, reservation_id):
+    """Bokningar changes a seated party's tables: the booking's hold and the
+    party's open orders move in one transaction, as Flytta does from the
+    order. An order whose table is kept stays there. Asking for the tables
+    they already have changes nothing, so a retry is safe without a requestId."""
+    try:
+        wanted = reservations.validate_table_ids(http.body(event, allowed={"tableIds"}).get("tableIds"))
+    except ValueError as exc:
+        raise t.invalid(str(exc)) from None
+    tables = _tables_or_error(location_id, ctx)
+    actor = _actor(ctx)
+    now = t.now_utc()
+    for attempt in range(3):
+        item = _booking(location_id, reservation_id)
+        if not item:
+            raise t.TabError("booking_not_found")
+        if ctx.super and isinstance(item.get("cardNeeded"), dict):
+            super_access.refuse("a booking waiting for a card")
+        if item.get("status") != reservations.ARRIVED or departure.has_left(item):
+            raise t.TabError("table_not_seated")
+        ops, orders = _guest_tables_ops(location_id, ctx, item, wanted, tables, actor, now)
+        if not ops:
+            break
+        try:
+            t.transact([*ops, t.state_op(location_id)])
+            break
+        except t.TransactionFailed as exc:
+            # The booking, an order or a table changed at the same moment: read again.
+            logger.info(json.dumps({"tableOrder": "guest_tables_retry", "reasons": exc.reasons}))
+            if attempt == 2:
+                raise t.TabError("booking_changed") from None
+    warnings, moved = [], 0
+    for tab in orders:
+        for round_ in [x for x in tab["rounds"] if x["kind"] == t.MOVE and not x.get("dispatched")]:
+            moved += 1
+            tab, texts = _dispatch(ctx, location_id, tab, round_["round"], now)
+            warnings += [x for x in texts if x not in warnings]
+    logger.info(json.dumps({"tableOrder": "guest_tables", "reservationId": reservation_id, "orders": moved}))
+    return http.respond(200, {"reservation": reservations.staff_view(_booking(location_id, reservation_id)),
+                              "warnings": warnings})
+
+
+def _guest_tables_ops(location_id, ctx, item, wanted, tables, actor, now):
+    """(transaction items, the party's open orders afterwards). No items when
+    the party and its orders are at ``wanted`` already."""
+    held = item.get("tableIds") or []
+    added = [_table(tables, x) for x in wanted if x not in held]
+    locks = t.open_locks(location_id, now)
+    own = [x for x in t.load_by_locks(location_id, locks)
+           if x.get("reservationId") == item["reservationId"] and not x.get("parkedAt")]
+    moving = [x for x in own if x["tableId"] not in wanted]
+    if not moving and set(wanted) == set(held):
+        return [], own
+    parties = departure.seated_parties(location_id, ctx.location, now) if added else {}
+    own_ids = {x["tabId"] for x in own}
+    for table in added:
+        if parties.get(table["tableId"], item["reservationId"]) != item["reservationId"]:
+            raise _sits_there(table)
+        lock = locks.get(table["tableId"])
+        if lock and lock["tabId"] not in own_ids and _open_conflict(location_id, table, now):
+            # Without that order in the answer: Bokningar may not open orders.
+            raise t.TabError("table_has_open_order",
+                             message=f"{t.table_title(table['label'])} har redan en öppen beställning.")
+    # An order follows to a new table first, else to one they keep, one order per table.
+    busy = {x["tableId"] for x in own} | {x for x, lock in locks.items() if x in held and lock["tabId"] not in own_ids}
+    free = [x for x in [*added, *(y for y in tables if y["tableId"] in held and y["tableId"] in wanted)]
+            if x["tableId"] not in busy]
+    if len(free) < len(moving):
+        raise t.TabError("guest_has_orders")
+    ops = []
+    for tab, table in zip(moving, free):
+        before, left = int(tab["version"]), tab["tableId"]
+        t.move(tab, table, actor, now)
+        ops += [t.tab_put_op(location_id, tab, before), t.pointer_put_op(location_id, tab, refresh=True),
+                t.lock_delete_op(location_id, left, tab["tabId"]), t.lock_put_op(location_id, tab, now)]
+    if set(wanted) == set(held):
+        return [*ops, departure.touch(item)], own
+    try:
+        return [*ops, *departure.move_table(item, [x for x in held if x not in wanted], _held_tables(wanted, tables),
+                                            ctx.sub, now, ctx.location)], own
+    except departure.TableBooked as exc:
+        raise _booked_from(added, exc) from None
 
 
 # --- paid and gone (shared/departure.py) ------------------------------------------
@@ -917,6 +1006,8 @@ def _item_route(event, method, location_id, ctx):
         if method != "POST":
             return _not_allowed("POST")
         return _guest_move(event, location_id, ctx, parts[1], parts[2])
+    if _moves_guest(event):
+        return _guest_tables(event, location_id, ctx, parts[1]) if method == "POST" else _not_allowed("POST")
     if not parts or not t.valid_tab_id(parts[0]):
         raise t.TabError("not_found")
     tab_id = parts[0]
@@ -936,6 +1027,11 @@ def _item_route(event, method, location_id, ctx):
     raise t.TabError("not_found")
 
 
+def _moves_guest(event):
+    parts = ((event.get("pathParameters") or {}).get("proxy") or "").strip("/").split("/")
+    return len(parts) == 3 and parts[0] == "guests" and parts[2] == "move"
+
+
 @super_access.guard
 def handler(event, context):
     method, path = http.route(event)
@@ -943,7 +1039,9 @@ def handler(event, context):
         if path not in (_COLLECTION, _ITEM):
             raise t.TabError("not_found")
         location_id = http.path_id(event, "locationId")
-        ctx = tenant.for_jwt(event, location_id=location_id, feature="ordering", area="bestallningar")
+        # Changing a seated party's tables is Bokningar's own action (the same areas as mark-arrived).
+        area = ("bokningar", "layout", "bestallningar") if path == _ITEM and _moves_guest(event) else "bestallningar"
+        ctx = tenant.for_jwt(event, location_id=location_id, feature="ordering", area=area)
         if path == _COLLECTION:
             if method == "GET":
                 return _list(event, location_id, ctx)

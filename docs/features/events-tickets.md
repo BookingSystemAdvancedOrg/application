@@ -56,6 +56,10 @@ ADR: `infrastructure/docs/adr/ADR-K-events-tickets.md`. Contract:
   `refunded` orders (never `pending` or `expired`). No `TICKET#`/`TRANSFER#`
   partition scans remain; `privacy.export` by email still reads the
   tenant's `ORDER#`/`TICKET#`/`TRANSFER#` rows (no email index; rare).
+- `privacy.erase` leaves orders and tickets of an occurrence ahead or running,
+  orders whose payment is not settled, and orders of a cancelled occurrence
+  whose buyer is not e-mailed yet: listed in `keptItems` (the owner erases
+  again afterwards). A gift whose recipient is erased can still be accepted.
 - Refunds: per ticket (K13, key `ticket-refund-<ticketId>`) and cancel an
   occurrence = a resumable mass refund job (K9/K14), each ticket refunded
   once, each buyer emailed once. A refund TX row carries a sparse GSI1
@@ -78,6 +82,9 @@ ADR: `infrastructure/docs/adr/ADR-K-events-tickets.md`. Contract:
   first time, an error log line `{"event": "ticket.refund", "stripe":
   "stuck"}` is written for the alarm (Booqy acts). Attempt counts are
   approximate: K9 inline and the sweep may count the same try twice.
+  A ticket refund that Stripe answers with `charge_already_refunded` is
+  closed (`stripeRefundId` `external`): the whole payment is back already,
+  from the Stripe Dashboard.
 - `refund.failed` (Stripe took a refund and could not carry it out): the
   order gets `refundFailed` and the restaurant one e-mail per refund id
   (`events-tickets.refund-failed`): it pays the guest another way. A refund
@@ -90,9 +97,15 @@ ADR: `infrastructure/docs/adr/ADR-K-events-tickets.md`. Contract:
 - A transaction that only collides with other writes (`TransactionConflict`)
   is sent up to 5 times; then checkout answers 409 `changed_retry` and the
   webhook fails so Stripe delivers again, never a refund.
-- `replacesOrderId` at checkout: the guest's own held order is cancelled and
-  its seats are free before the new choice is checked; a paid one is 409
-  `previous_order_paid`.
+- `replacesOrderId` at checkout: the guest's own held seats count as free for
+  the new choice, and the swap is one transaction, so a refused choice
+  (`sold_out` ...) leaves the old hold and its payment as they were. A paid
+  one is 409 `previous_order_paid`.
+- Ticket e-mails: `MAIL#<orderId>` (sparse GSI1 `MAILS`) is written with the
+  tickets and deleted once notification has the e-mail. The sweep sends what
+  is left after 2 minutes, so a failed e-mail never fails the purchase or the
+  webhook. After an hour it logs `TICKETS_NOT_SENT` once per order (alarmed)
+  and keeps trying until the event is over.
 - Checkout: the hold is conditional on `seatsLeft` and the price at
   checkout, never on the type's `version`, so an owner's rename during a
   checkout is harmless (a price change gives 409 `changed_retry`).

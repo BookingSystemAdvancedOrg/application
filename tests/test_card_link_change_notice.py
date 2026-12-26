@@ -1,14 +1,17 @@
 """An edit that leaves the change SMS to the card link text puts the SMS back
 when the card link does not go out."""
 
+from datetime import date, timedelta
+
 import pytest
 
 from shared import guarantee as shared_guarantee
+from shared import marketing, sms_quota
 from shared import tenant as shared_tenant
 from test_card_link import cl, edit, env, g, grown, no_card_booking  # noqa: F401
 from test_guarantee import stored
 from test_reservations import TENANT_A, body_of
-from tenant_support import TENANT_TABLE
+from tenant_support import LOC_A, TENANT_TABLE
 
 
 def set_sms(cl, on):
@@ -96,3 +99,31 @@ def test_outside_dev_the_guest_is_told_only_when_sms_is_on(cl, monkeypatch, sms,
     body = body_of(edit(cl, rid, {"partySize": 4}))
     assert body["partyChange"]["notified"] is told
     assert ("smsBy" not in stored(cl, rid)["notice"]) is told
+
+
+@pytest.mark.parametrize("phone, room, told", [
+    ("+46701234567", True, True), ("+46812345678", True, False), ("+491701234567", True, False),
+    ("+46700000000", True, False), ("+46701234567", False, False)])
+def test_told_by_sms_only_when_one_can_really_be_sent(cl, monkeypatch, phone, room, told):
+    set_sms(cl, True)
+    monkeypatch.setattr(sms_quota, "has_room", lambda tenant_row: room)
+    rid = no_card_booking(cl, party=2, minPartySize=9)
+    cl["res"].Table("test-reservation").update_item(
+        Key={k: stored(cl, rid)[k] for k in ("PK", "SK")}, UpdateExpression="SET customerPhone = :p REMOVE customerEmail",
+        ExpressionAttributeValues={":p": phone})
+    assert body_of(edit(cl, rid, {"partySize": 3}))["partyChange"]["notified"] is told
+
+
+def test_a_new_date_and_address_names_the_old_subscriber_by_hash(cl):
+    rid = no_card_booking(cl, party=2, minPartySize=9)
+    old = stored(cl, rid)["customerEmail"]
+    day = (date.fromisoformat(stored(cl, rid)["date"]) + timedelta(days=1)).isoformat()
+    assert edit(cl, rid, {"date": day, "email": "ny@example.se"})["statusCode"] == 200
+    def moved():
+        return cl["res"].Table("test-reservation").get_item(
+            Key={"PK": f"LOCATION#{LOC_A}", "SK": f"RESERVATION#{day}#{rid}"})["Item"]
+
+    item = moved()
+    assert item[marketing.MOVED_FROM] == marketing.subscriber_id(TENANT_A, old) and old not in str(item)
+    assert edit(cl, rid, {"notes": "Fönster"})["statusCode"] == 200
+    assert marketing.MOVED_FROM not in moved()

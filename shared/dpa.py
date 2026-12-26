@@ -24,9 +24,6 @@ in docs/dpa-draft.md. Bump CURRENT_VERSION together with both.
 """
 
 CURRENT_VERSION = "2026-12-v1"
-# Admin ships its text after this backend: until then its owners read, and may
-# accept, the version before. Remove once admin with CURRENT_VERSION is live.
-PREVIOUS_VERSION = "2026-10-v1"
 
 
 def summary(row):
@@ -57,12 +54,6 @@ def status(row):
         "required": isinstance(row, dict) and row.get("dpaRequired") is True,
         "upToDate": accepted == CURRENT_VERSION,
     }
-
-
-def acceptable(version, row):
-    """CURRENT_VERSION, or PREVIOUS_VERSION while the tenant has not accepted
-    the current one (an old tab must not take that back)."""
-    return version == CURRENT_VERSION or (version == PREVIOUS_VERSION and accepted_version(row) != CURRENT_VERSION)
 
 
 def record_key(tenant_id, version, accepted_at):

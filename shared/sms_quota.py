@@ -115,6 +115,29 @@ def claim(tenant_id, limit, when=None):
     return True, month
 
 
+def has_room(tenant_row, when=None):
+    """Whether an SMS to a guest would go out now, by the restaurant's
+    allowance and Booqy's own at AWS. Reads only, claims nothing: another
+    SMS can still take the last one. True when it cannot be read (claim()
+    then lets the SMS through too)."""
+    name, tenant_id = _table_name(), (tenant_row or {}).get("tenantId")
+    if not name or not tenant_id:
+        return True
+    limit = limit_of(tenant_row)
+    if limit <= 0 or usage(tenant_id, limit, when)["used"] >= limit:
+        return False
+    cap = _platform_cap()
+    if cap is None:
+        return True
+    month = (when or datetime.now(timezone.utc)).astimezone(timezone.utc).strftime("%Y-%m")
+    try:
+        row = dynamo.table(name).get_item(Key={"PK": PLATFORM_PK, "SK": f"{SORT_PREFIX}{month}"}).get("Item") or {}
+        return int(row.get("used") or 0) < cap
+    except (BotoCoreError, ClientError):
+        logger.warning("platform sms cap not read", exc_info=True)
+        return True
+
+
 def release(tenant_id, month):
     """Gives a claimed slot back (the SMS could not be sent). Best effort."""
     name = _table_name()

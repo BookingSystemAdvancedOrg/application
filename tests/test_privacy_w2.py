@@ -137,6 +137,21 @@ def test_a_booking_moved_to_another_date_leaves_no_visit_behind(mkt_env):  # noq
     assert m.last_visit(row, _day(11)) is None
 
 
+def test_a_visit_follows_the_guest_when_the_date_and_the_address_change_together(mkt_env):  # noqa: F811
+    sync = load("marketing-sync")
+    sync.handler(stream(RES_TABLE, booking(date=_day(10), version=1)), None)
+    was = subscriber(mkt_env)
+    assert was["upcomingVisits"] == {f"{_day(10)}#r1"}
+    m.upsert_subscriber(mkt_env.table, tenant_id=TENANT_A, restaurant="A", email="ny@example.se", name="Ny",
+                        source="booking")
+    # As mark-arrived writes it: a new row, which names the old subscriber by its hash only.
+    moved = booking(date=_day(20), version=2, customerEmail="ny@example.se",
+                    **{m.MOVED_FROM: m.subscriber_id(TENANT_A, was["email"])})
+    sync.handler(stream(RES_TABLE, moved), None)
+    assert "upcomingVisits" not in subscriber(mkt_env)
+    assert subscriber(mkt_env, "ny@example.se")["upcomingVisits"] == {f"{_day(20)}#r1"}
+
+
 def test_anonymising_a_past_booking_keeps_the_visit(mkt_env):  # noqa: F811
     sync = load("marketing-sync")
     today = booking(date=_day(0))
@@ -217,6 +232,7 @@ def test_ticket_orders_are_found_by_phone_alone(tickets_env):  # noqa: F811
     hook = {"tenantId": TENANT_A, "phone": "+46701234567"}
     export = tickets_env.api.handler({"hook": "privacy.export", **hook})
     assert [i["kind"] for i in export["items"]] == ["ticket_order"]
+    tickets_env.clock.value += timedelta(days=60)  # the event is over
     erased = tickets_env.api.handler({"hook": "privacy.erase", **hook})
     assert erased["erased"]["ticketOrders"] == 1
     order = tickets_env.table.get_item(Key=key)["Item"]

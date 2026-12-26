@@ -31,7 +31,7 @@ def test_gift_order_after_a_partial_dashboard_refund_refunds_the_rest(env, monke
     item = stored(env, oid)
     assert item["refund"]["amount"] == charged
     assert [e["amount"] for e in item["refund"]["items"]] == [5000, charged - 5000]
-    assert [c["op"] for c in calls] == ["reserve", "refund"]
+    assert [c["op"] for c in calls] == ["reserve", "refundPart"]
 
 
 def test_gift_order_fully_refunded_in_stripe_cancels_without_a_new_refund(env, monkeypatch):
@@ -41,7 +41,7 @@ def test_gift_order_fully_refunded_in_stripe_cancels_without_a_new_refund(env, m
     result = body_of(set_status(env, oid, "cancelled"))
     assert result["status"] == "cancelled" and _refund_calls(env) == []
     assert stored(env, oid)["refund"]["amount"] == TOTAL - 10000
-    assert [c["op"] for c in calls] == ["reserve", "refund"]
+    assert [c["op"] for c in calls] == ["reserve", "refundPart"]
 
 
 def test_order_fully_refunded_in_the_dashboard_can_still_be_cancelled(env, monkeypatch):

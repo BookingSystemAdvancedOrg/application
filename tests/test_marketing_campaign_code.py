@@ -8,7 +8,7 @@ import pytest
 from shared import marketing as m
 from shared import marketing_offer as offer
 from tenant_support import LOC_A, TENANT_A
-from test_marketing import (ORDER_TABLE, admin, body_of, draft, env, load, make_subscribers,  # noqa: F401  env: fixture
+from test_marketing import (ORDER_TABLE, TEMPLATE, admin, body_of, draft, env, load, make_subscribers,  # noqa: F401  env: fixture
                             outbox, stream)
 
 CTX = SimpleNamespace(get_remaining_time_in_millis=lambda: 120000)
@@ -85,6 +85,15 @@ def test_test_send_shows_a_sample_code_that_can_never_be_used(env):
     assert "TEST-0000" in mail["text"] and "15 % på din nästa beställning" in mail["text"]
     assert offer.normalize_code("TEST-0000") is None
     assert env.table.scan()["Items"] and not [i for i in env.table.scan()["Items"] if i["SK"].startswith("CODE#")]
+
+
+def test_the_preview_shows_the_code_box(env):  # noqa: F811
+    fn = load("marketing")
+    html = body_of(admin(fn, "POST", "/marketing/preview", {"template": TEMPLATE, "discount": DISCOUNT}))["html"]
+    assert "TEST-0000" in html and "15 % på din nästa beställning, minst 200 kr" in html
+    assert "TEST-0000" not in body_of(admin(fn, "POST", "/marketing/preview", {"template": TEMPLATE}))["html"]
+    assert admin(fn, "POST", "/marketing/preview",
+                 {"template": TEMPLATE, "discount": {**DISCOUNT, "percent": 90}})["statusCode"] == 400
 
 
 def test_every_recipient_gets_their_own_code_bound_to_their_address(env):

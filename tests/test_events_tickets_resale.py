@@ -326,6 +326,20 @@ def test_two_buyers_one_listing_and_an_expired_hold_that_pays_late(env):
     assert len([r for r in env.stripe.refunds() if r["key"] == f"ticket-resale-{LISTING}"]) == 1
 
 
+def test_changing_a_held_listing_keeps_it_unless_the_new_choice_is_taken(env):
+    ticket = sold_with_resale(env)[0]
+    assert list_ticket(env, ticket)[0] == 201
+    assert buy_listed(env, [LISTING])[0] == 200
+    third = "01ORDERCCCCCCCCCCCCCCCCCCC"
+    assert buy_listed(env, [LISTING, "01NOSUCHLISTINGAAAAAAAAAAA"], order_id=third, replacesOrderId=BUYER)[0] == 404
+    assert transfer_row(env)["claimOrderId"] == BUYER and order_row(env, BUYER)["status"] == "pending"
+    status, body = buy_listed(env, [LISTING], order_id=third, replacesOrderId=BUYER)
+    assert status == 200, body
+    assert transfer_row(env)["claimOrderId"] == third and order_row(env, BUYER)["status"] == "expired"
+    assert ticket_row(env, ticket)["resaleClaimOrderId"] == third
+    assert pay(env, order_id=third)["result"] == "issued"
+
+
 def test_late_payment_of_an_expired_hold_wins_when_the_listing_is_still_free(env):
     t1, _ = sold_with_resale(env)
     assert list_ticket(env, t1)[0] == 201
@@ -582,6 +596,7 @@ def test_privacy_erase_and_nightly_cover_resale_rows(env):
     list_ticket(env, t1)
     buy_listed(env, [LISTING])
     pay(env, order_id=BUYER)
+    env.clock.value = datetime(2026, 12, 20, 12, 0, tzinfo=timezone.utc)  # the event is over
     erased = env.api.handler({"hook": "privacy.erase", "tenantId": TENANT_A, "email": "kim@example.se"})
     assert erased["erased"]["ticketOrders"] == 1
     new = ticket_row(env, et.ticket_id_for(BUYER, 0))

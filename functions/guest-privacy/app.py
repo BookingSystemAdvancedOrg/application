@@ -59,15 +59,26 @@ PURPOSE:
         binding, the unlocked copies of a binding contract's evidence that
         stay there until the 13-month lifecycle rule: signing.pendingEvidenceKept)
         are deleted, every version, when CATERING_DOCUMENTS_BUCKET_NAME is set
-        (documentsDeleted); the PDF of a signed version stays
-      * still in progress (a coming booking, an open order, a catering
-        request not yet delivered or closed) is kept and listed as "kept":
-        the restaurant cancels it first, then erases again
+        (documentsDeleted); the PDF of a signed version stays, and so does a
+        file still under an Object Lock (documentsLocked)
+      * the Stripe Customer a card guarantee made (name, e-mail, phone, saved
+        card on the restaurant's account): deleted before the booking is
+        anonymised (stripeCustomersDeleted). While the fee is open (running,
+        failed and chargeable again, being refunded, disputed) the booking
+        and its card stay, listed in "kept" with reason fee_open. When Stripe
+        does not answer (stripe_unavailable) or says no (stripe_refused) the
+        booking stays too, so erasing again finds it and finishes
+      * still in progress (a coming booking, a guest at the table, an open
+        order, a catering request not yet delivered or closed) is kept and
+        listed as "kept": the restaurant cancels it first, then erases again
 
-    Feature data (guest register, reviews, gift cards, queue) is asked
-    for through the privacy.export / privacy.erase hooks
-    (shared/feature_hooks.py) after this function's own steps: the export
-    gets `features: {<feature-id>: items}`, the erasure their counts. A
+    Feature data (guest register, reviews, gift cards, queue, tickets, phone
+    calls) is asked for through the privacy.export / privacy.erase hooks
+    (shared/feature_hooks.py): the export gets `features: {<feature-id>:
+    items}`, the erasure their counts, and what a feature still needs
+    (keptItems) joins "kept". The hooks get the ids of the guest's bookings
+    (the phone assistant finds the call that made one), so an erasure asks
+    them before it anonymises the bookings: a repeat still finds them. A
     failing feature makes the whole call 503; erasure is safe to repeat.
 
     Logs carry the tenant id and counts only, never the guest's address.
@@ -77,7 +88,8 @@ ENV_VARS:
     USER_TABLE_NAME, CONSENT_TABLE_NAME, MARKETING_TABLE_NAME (optional),
     RESERVATION_TABLE_NAME, ORDER_TABLE_NAME, CATERING_TABLE_NAME,
     CATERING_REQUEST_HISTORY_TABLE_NAME (export: the guest's signing events),
-    CATERING_DOCUMENTS_BUCKET_NAME (optional: erasure deletes unlocked offer files)
+    CATERING_DOCUMENTS_BUCKET_NAME (optional: erasure deletes unlocked offer files),
+    STRIPE_SECRET_ARN, STRIPE_API_VERSION (erasure: the guest's Stripe Customer)
 
 AWS RESOURCE ACCESS:
     GetItem/UpdateItem on the tenant table (PROFILE); Query/PutItem/
@@ -86,8 +98,9 @@ AWS RESOURCE ACCESS:
     the reservation, order and catering-requests tables; Query on the
     catering-request-history table (export; erasure also UpdateItem on its
     OFFER# rows, see above); with the documents bucket:
-    s3:ListBucketVersions (prefix */offers/*) and s3:DeleteObjectVersion on
-    */offers/* (never signed/, which is locked).
+    s3:ListBucketVersions (prefix */offers/*), s3:DeleteObjectVersion and
+    s3:GetObjectRetention on */offers/* (never signed/, which is locked);
+    secretsmanager:GetSecretValue on the platform Stripe key (erasure).
 """
 
 import json
@@ -99,10 +112,12 @@ import boto3
 from boto3.dynamodb.conditions import Attr, Key
 from botocore.exceptions import BotoCoreError, ClientError
 
-from shared import catering, consent, dynamo, feature_hooks, http, marketing, orders, privacy_notice, retention
+from shared import catering, consent, departure, dynamo, feature_hooks, guarantee, http, marketing, orders
+from shared import privacy_notice, retention
 from shared import tenant
 from shared import marketing_offer as offer
 from shared import reservations as r
+from shared import stripe_client as stripe
 from shared import super_access
 
 logger = logging.getLogger()
@@ -121,6 +136,11 @@ _GUEST_ROWS = (("booking", "RESERVATION_TABLE_NAME", "RESERVATION#", "bookings")
                ("card", "ORDER_TABLE_NAME", "CARD#", "cardPayments"))
 _CATERING_IN_PROGRESS = (catering.REQUESTED, catering.OFFER_SENT, catering.CUSTOMER_SIGNED,
                          catering.CHANGE_REQUESTED, catering.SIGNED, catering.CONFIRMED)
+
+# One Stripe call, and the time left for everything after the last one.
+_STRIPE_SECONDS = 5
+_FINISH_SECONDS = 4
+_KEPT_FIELDS = ("kind", "locationId", "status", "date", "id")
 
 
 def _notice(ctx, method, event):
@@ -239,10 +259,10 @@ _CARD_LINK_EXPORTED = ("expiresAt", "partySize", "sends", "textedAt", "doneAt")
 
 
 def _export_view(item):
-    """A stored row without keys, link hashes, expiry and the card links'
+    """A stored row without keys, hashes, expiry and the card links'
     bearer secrets (url, code, Stripe sessions, earlier links)."""
     view = {k: _plain(v) for k, v in item.items()
-            if k not in ("PK", "SK", "ttl") and not k.endswith("Hash")}
+            if k not in ("PK", "SK", "ttl", marketing.MOVED_FROM) and not k.endswith("Hash")}
     if isinstance(view.get("guaranteeLink"), dict):
         view["guaranteeLink"] = {k: v for k, v in view["guaranteeLink"].items() if k != "url"}
     if isinstance(view.get("cardLink"), dict):
@@ -335,19 +355,38 @@ def _erasure_note(evidence, now):
 
 def _offer_files_bucket():
     """The documents bucket, when this function may erase unlocked offer
-    files there (CATERING_DOCUMENTS_BUCKET_NAME with ListBucketVersions and
-    DeleteObjectVersion on */offers/*); else None and S3 is left alone."""
+    files there (CATERING_DOCUMENTS_BUCKET_NAME with ListBucketVersions,
+    DeleteObjectVersion and GetObjectRetention on */offers/*); else None and
+    S3 is left alone."""
     return os.environ.get("CATERING_DOCUMENTS_BUCKET_NAME") or None
+
+
+def _is_locked(s3, bucket, error):
+    """Whether an AccessDenied of DeleteObjects is an Object Lock: S3 says so
+    in its text, else the version's own retention is asked, so that a changed
+    text never stops an erasure for good."""
+    if "object lock" in str(error.get("Message")).lower():
+        return True
+    if not error.get("VersionId"):
+        return False
+    try:
+        lock = s3.get_object_retention(Bucket=bucket, Key=error["Key"], VersionId=error["VersionId"])["Retention"]
+    except ClientError:
+        return False  # no retention, or not readable: the denial was something else
+    until = lock.get("RetainUntilDate")
+    return until is not None and until > datetime.now(timezone.utc)
 
 
 def _delete_offer_files(tenant_id, item):
     """Every version of the request's files under offers/ (offer PDFs and the
     pending evidence of a first signature: unlocked, no legal value), except
-    the PDF of a signed version, which is kept like the locked package.
-    -> number of versions deleted."""
+    the PDF of a signed version, which is kept like the locked package. A
+    file with an Object Lock (offers from before the locks were set per
+    file) cannot go before its lock ends: it stays and is counted.
+    -> (versions deleted, versions still locked)."""
     bucket = _offer_files_bucket()
     if not bucket:
-        return 0
+        return 0, 0
     keep = (item.get("signing") or {}).get("pdfKey") if item.get("signedOfferVersion") else None
     s3 = boto3.client("s3")
     prefix = f"{tenant_id}/offers/{item['requestId']}/"
@@ -356,9 +395,18 @@ def _delete_offer_files(tenant_id, item):
         for entry in (page.get("Versions") or []) + (page.get("DeleteMarkers") or []):
             if entry["Key"] != keep:
                 gone.append({"Key": entry["Key"], "VersionId": entry["VersionId"]})
+    locked = 0
     for start in range(0, len(gone), 1000):
-        s3.delete_objects(Bucket=bucket, Delete={"Objects": gone[start:start + 1000], "Quiet": True})
-    return len(gone)
+        answer = s3.delete_objects(Bucket=bucket, Delete={"Objects": gone[start:start + 1000], "Quiet": True})
+        # S3 answers 200 and lists what it did not delete.
+        for error in answer.get("Errors") or []:
+            if error.get("Code") != "AccessDenied" or not _is_locked(s3, bucket, error):
+                raise ClientError({"Error": {"Code": error.get("Code") or "Unknown",
+                                             "Message": "an offer file was not deleted"}}, "DeleteObjects")
+            locked += 1
+    if locked:
+        logger.warning(json.dumps({"guestData": "offerFilesLocked", "tenantId": tenant_id, "files": locked}))
+    return len(gone) - locked, locked
 
 
 def _anonymise_offers(table_name, item, now):
@@ -488,13 +536,17 @@ def _campaign_codes(tenant_id, email):
         request["ExclusiveStartKey"] = page["LastEvaluatedKey"]
 
 
-def _hook(ctx, name, email, phone):
-    """privacy.export / privacy.erase on every deployed feature. A failure
-    or a refusal raises HookFailed (the caller answers 503)."""
+def _hook(ctx, name, email, phone, rows):
+    """privacy.export / privacy.erase on every deployed feature, with the ids
+    of the guest's bookings among `rows`. A failure or a refusal raises
+    HookFailed (the caller answers 503)."""
     subjects = {c: consent.subject(ctx.tenant_id, c, i) for c, i in ((consent.EMAIL, email), (consent.SMS, phone))
                 if i}
     payload = {"tenantId": ctx.tenant_id, "subjects": subjects}
     payload.update({k: v for k, v in (("email", email), ("phone", phone)) if v})
+    booked = [item["reservationId"] for kind, _, item in rows if kind == "booking" and item.get("reservationId")]
+    if booked:
+        payload["reservationIds"] = booked
     # Features on now or ever on are asked (a feature turned off may still
     # hold the guest's data); a tenant that never had one invokes nothing.
     results = feature_hooks.call(name, payload, targets=feature_hooks.targets_for(name, ctx.tenant, ever=True))
@@ -518,9 +570,10 @@ def _export(ctx, email, phone):
                                                           "createdAt", "redeemedAt") if c.get(k) is not None}
                             for c in _campaign_codes(ctx.tenant_id, email)]
     keys = {kind: key for kind, _, _, key in _GUEST_ROWS}
-    for kind, _, item in _guest_rows(ctx, email, phone):
+    rows = list(_guest_rows(ctx, email, phone))
+    for kind, _, item in rows:
         out[keys[kind]].append(_catering_export(item) if kind == "catering" else _export_view(item))
-    out["features"] = {f: a.get("items") or [] for f, a in _hook(ctx, "privacy.export", email, phone).items()}
+    out["features"] = {f: a.get("items") or [] for f, a in _hook(ctx, "privacy.export", email, phone, rows).items()}
     out["exportedAt"] = consent.now_iso()
     logger.info(json.dumps({"guestData": "exported", "tenantId": ctx.tenant_id,
                             "rows": sum(len(out[k]) for k in keys.values()),
@@ -530,6 +583,8 @@ def _export(ctx, email, phone):
 
 def _in_progress(kind, item, today):
     if kind == "booking":
+        if item.get("status") == r.ARRIVED and item.get("endsAt"):  # at the table now
+            return r.parse_iso(item["endsAt"]) > r.now_utc() and not departure.has_left(item)
         return item.get("status") in r.ACTIVE and str(item.get("date") or "") >= today
     if kind == "order":
         # An abandoned checkout is stored for days (late Stripe events) but is over once it can't be paid.
@@ -539,13 +594,76 @@ def _in_progress(kind, item, today):
     return item.get("status") in _CATERING_IN_PROGRESS
 
 
+def _kept(kind, item, reason=None):
+    out = {"kind": kind, "locationId": item["locationId"], "status": item.get("status"),
+           "date": item.get("date") or item.get("deliveryDate"),
+           "id": item.get("reservationId") or item.get("orderId") or item.get("requestId")}
+    return {**out, "reason": reason} if reason else out
+
+
+def _as_stored(table_name, item):
+    """The booking as it is now (a Query: the role has no GetItem), or None."""
+    found = dynamo.table(table_name).query(
+        KeyConditionExpression=Key("PK").eq(item["PK"]) & Key("SK").eq(item["SK"]), ConsistentRead=True)["Items"]
+    return {**found[0], "locationId": item["locationId"]} if found else None
+
+
+class _Cards:
+    """Deletes the Stripe Customers of the bookings an erasure anonymises. A
+    Stripe that does not answer is not asked again in the same call."""
+
+    def __init__(self, context):
+        self.context = context
+        self.down = False
+        self.deleted = 0
+
+    def _timeout(self):
+        if self.context is None:
+            return _STRIPE_SECONDS
+        left = self.context.get_remaining_time_in_millis() / 1000 - _FINISH_SECONDS
+        return min(_STRIPE_SECONDS, left) if left >= 1 else None
+
+    def forget(self, item):
+        """None when nothing of the booking is left in Stripe, else why the
+        booking has to stay as it is."""
+        if not item.get("stripeCustomerId") or not item.get("stripeAccountId"):
+            return None
+        try:
+            if self.down or not (timeout := self._timeout()):
+                return "stripe_unavailable"
+            if guarantee.fee_disputed(item, timeout=timeout):
+                return "fee_open"
+            if not (timeout := self._timeout()):
+                return "stripe_unavailable"
+            outcome = guarantee.forget_customer(item, timeout=timeout)
+        except stripe.StripeUnavailable:
+            outcome = "StripeUnavailable"
+        except stripe.StripeError:
+            outcome = "StripeError"
+        if outcome == "deleted":
+            self.deleted += 1
+            return None
+        self.down = outcome == "StripeUnavailable"
+        logger.warning(json.dumps({"guestData": "stripeCustomerKept", "tenantId": item.get("tenantId"),
+                                   "reservationId": item.get("reservationId"), "reason": outcome}))
+        return "stripe_unavailable" if self.down else "stripe_refused"
+
+
 def _anonymise(name, kind, item, now, note=None):
-    expr, names, values = retention.anonymise_update(kind, item, now, note=note)
+    """False when it was already done, or a fee started since `item` was read."""
+    expr, names, values = retention.anonymise_update(kind, item, now, note=note, also=guarantee.CARD_FIELDS)
     names["#pk"] = "PK"
+    condition = "attribute_exists(#pk) AND attribute_not_exists(#a)"
+    if kind == "booking":
+        names["#pay"] = "payment"
+        if "payment" in item:
+            condition += " AND #pay = :seen"
+            values[":seen"] = item["payment"]
+        else:
+            condition += " AND attribute_not_exists(#pay)"
     try:
         dynamo.table(name).update_item(
-            Key={"PK": item["PK"], "SK": item["SK"]}, UpdateExpression=expr,
-            ConditionExpression="attribute_exists(#pk) AND attribute_not_exists(#a)",
+            Key={"PK": item["PK"], "SK": item["SK"]}, UpdateExpression=expr, ConditionExpression=condition,
             ExpressionAttributeNames=names, ExpressionAttributeValues=values)
         return True
     except ClientError as exc:
@@ -602,12 +720,12 @@ def _delete_marketing(tenant_id, email):
     return deleted
 
 
-def _erase(ctx, email, phone):
+def _erase(ctx, email, phone, context=None):
     now = consent.now_iso()
     # A booking from yesterday (UTC) may still be today in Stockholm: one day of margin.
     today = (datetime.now(timezone.utc) - timedelta(days=1)).date().isoformat()
     result = {"consentWithdrawn": [], "marketingRowsDeleted": 0, "anonymised": 0, "kept": [], "keptEvidence": [],
-              "documentsDeleted": 0, "offerRecordsAnonymised": 0}
+              "documentsDeleted": 0, "documentsLocked": 0, "offerRecordsAnonymised": 0, "stripeCustomersDeleted": 0}
     name = consent.table_name()
     if name:
         table = dynamo.table(name)
@@ -629,12 +747,25 @@ def _erase(ctx, email, phone):
                                            "channel": channel}))
     if email and os.environ.get("MARKETING_TABLE_NAME"):
         result["marketingRowsDeleted"] = _delete_marketing(ctx.tenant_id, email)
-    for kind, table_name, item in _guest_rows(ctx, email, phone):
+    # Bookings with a card last: a slow Stripe must not hold up the rest.
+    rows = sorted(_guest_rows(ctx, email, phone), key=lambda row: bool(row[2].get("stripeCustomerId")))
+    features = _hook(ctx, "privacy.erase", email, phone, rows)
+    result["features"] = {f: {"erased": a.get("erased") or {}, "kept": a.get("kept") or {}}
+                          for f, a in features.items()}
+    cards = _Cards(context)
+    for kind, table_name, item in rows:
+        if kind == "booking" and item.get("stripeCustomerId"):
+            item = _as_stored(table_name, item)  # a fee may have started since the rows were read
+            if not item:
+                continue
         if _in_progress(kind, item, today):
-            result["kept"].append({"kind": kind, "locationId": item["locationId"], "status": item.get("status"),
-                                   "date": item.get("date") or item.get("deliveryDate"),
-                                   "id": item.get("reservationId") or item.get("orderId") or item.get("requestId")})
+            result["kept"].append(_kept(kind, item))
             continue
+        if kind == "booking":
+            reason = "fee_open" if guarantee.fee_open(item) else cards.forget(item)
+            if reason:
+                result["kept"].append(_kept(kind, item, reason))
+                continue
         note = None
         if kind == "catering":
             # The locked contract evidence stays (contract and bookkeeping), and the
@@ -643,8 +774,10 @@ def _erase(ctx, email, phone):
             note = _erasure_note(evidence, now)
             if note:
                 result["keptEvidence"].append({"id": item.get("requestId"), "locationId": item["locationId"], **note})
-            result["documentsDeleted"] += _delete_offer_files(ctx.tenant_id, item)
-            if _offer_files_bucket() and (item.get("signing") or {}).get("pendingEvidenceKept"):
+            deleted, locked = _delete_offer_files(ctx.tenant_id, item)
+            result["documentsDeleted"] += deleted
+            result["documentsLocked"] += locked
+            if _offer_files_bucket() and not locked and (item.get("signing") or {}).get("pendingEvidenceKept"):
                 # Those copies were under offers/ too: gone now, so the export stops listing them.
                 try:
                     dynamo.table(table_name).update_item(
@@ -654,27 +787,34 @@ def _erase(ctx, email, phone):
                     if not consent.conditional_failed(exc):
                         raise
         if not item.get("anonymisedAt"):
-            result["anonymised"] += int(_anonymise(table_name, kind, item, now, note))
+            done = _anonymise(table_name, kind, item, now, note)
+            result["anonymised"] += int(done)
+            if kind == "booking" and not done:
+                item = _as_stored(table_name, item)
+                if item and not item.get("anonymisedAt"):  # staff charged a fee in the same moment
+                    result["kept"].append(_kept(kind, item, "fee_open"))
         if kind == "catering" and not item.get("guestTextAnonymisedAt"):
             result["offerRecordsAnonymised"] += _anonymise_offers(table_name, item, now)
-    result["features"] = {f: {"erased": a.get("erased") or {}, "kept": a.get("kept") or {}}
-                          for f, a in _hook(ctx, "privacy.erase", email, phone).items()}
+    result["stripeCustomersDeleted"] = cards.deleted
+    for answer in features.values():
+        result["kept"].extend({k: kept.get(k) for k in _KEPT_FIELDS} for kept in answer.get("keptItems") or [])
     logger.info(json.dumps({"guestData": "erased", "tenantId": ctx.tenant_id, "anonymised": result["anonymised"],
                             "kept": len(result["kept"]), "keptEvidence": len(result["keptEvidence"]),
                             "documentsDeleted": result["documentsDeleted"],
+                            "stripeCustomersDeleted": result["stripeCustomersDeleted"],
                             "marketingRows": result["marketingRowsDeleted"],
                             "channels": result["consentWithdrawn"], "features": result["features"]}))
     return result
 
 
-def _guests(ctx, method, path, event):
+def _guests(ctx, method, path, event, context):
     if method == "GET" and path == _GUESTS:
         q = http.query(event)
         email, phone = _guest(q.get("email"), q.get("phone"))
         return http.respond(200, _export(ctx, email, phone))
     data = http.body(event, allowed={"email", "phone"})
     email, phone = _guest(data.get("email"), data.get("phone"))
-    return http.respond(200, _erase(ctx, email, phone))
+    return http.respond(200, _erase(ctx, email, phone, context))
 
 
 @super_access.guard
@@ -687,7 +827,7 @@ def handler(event, context):
         if (path == _CONSENTS and method == "GET") or (path == _WITHDRAW and method == "POST"):
             return _consents(ctx, method, path, event)
         if (path == _GUESTS and method == "GET") or (path == _ERASE and method == "POST"):
-            return _guests(ctx, method, path, event)
+            return _guests(ctx, method, path, event, context)
         return http.error(404, "not found")
     except tenant.TenantError as exc:
         return exc.response()

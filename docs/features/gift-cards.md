@@ -41,7 +41,8 @@ ADR: `infrastructure/docs/adr/ADR-E-gift-cards.md`. Contract: CONTRACTS.md 6.E, 
   `changed_retry`, so a code never goes to the address typed first.
 - **Online**: `checkout.giftcard` reserve debits `min(balance, total)` with
   TX `order-<orderId>`; reverse / refund credit it back once per order,
-  and a new reserve for that order id is then refused (`changed_retry`).
+  refundPart {amountOre, n} credits part of it (TX `refund-order-<orderId>-<n>`,
+  all parts together at most the debit), and a new reserve for that order id is then refused (`changed_retry`).
 - **Kassa** (E11-E13, the `kassa.giftcard` hook and the nightly reversal of
   unverified Kassa redemptions) was removed on 2026-11-14: gift cards are
   redeemed online only. See `docs/FUTURE-kassa.md`.
@@ -50,12 +51,16 @@ ADR: `infrastructure/docs/adr/ADR-E-gift-cards.md`. Contract: CONTRACTS.md 6.E, 
   failure; failures are counted per day, `failedDays`), TX `expire-<cardId>` once. The same
   index carries `CLEANUP#<day>` 24 months after a card is used, expired or
   void, when buyer/recipient contact, message and the email hashes are
-  removed (privacy.erase removes the same fields, hashes included).
+  removed. `privacy.erase` removes only the asker's side (buyer: e-mail and hash; recipient: name,
+  e-mail, hash and message) from the card and its purchase; the last address on a card that can still be
+  used stays and is listed in `keptItems`. `privacy.export` shows the asker's side only.
 - **Accounting** (`accounting.events`): sale debit Stripe / credit 2421; the
   card part of an online order moved from Stripe to 2421 (the order export
   books the whole order on Stripe); breakage debit 2421 / credit 3990; owner
   refund or lost dispute debit 2421 / credit Stripe; the card part of a
-  refunded order goes to the OBS account with a warning.
+  refunded order debit Stripe / credit 2421 (the order export takes back the
+  sale and its VAT through Stripe). Orders cancelled before refundPart: OBS
+  account with a warning.
 
 ## Deviations and open items
 
@@ -83,4 +88,11 @@ ADR: `infrastructure/docs/adr/ADR-E-gift-cards.md`. Contract: CONTRACTS.md 6.E, 
 - The code email stamps `codeSentAt` on the card once notification has it.
   A `payment_intent.succeeded` replay for an issued card without
   `codeSentAt` (older than 2 minutes) rotates the code and sends it again.
+- An order's debit stays in `byExpiry` (`REDEEM#<day>` on its `TXREF#` row)
+  until the nightly job has seen what became of the order: one that failed or
+  does not exist gets `reverse-order-<orderId>` (once, whoever asks first),
+  one that came through is only unmarked, an unpaid one waits. What the job
+  can't settle logs `GIFT_CARD_DEBIT_STUCK` (alarmed): a credit that has
+  failed for two days, an order unpaid for a week, or a card whose unused
+  part was refunded meanwhile.
 - Withdrawal right (14 days) and 24-month default validity: lawyer to confirm.

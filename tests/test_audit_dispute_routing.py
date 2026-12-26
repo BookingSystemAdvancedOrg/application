@@ -116,6 +116,6 @@ def test_a_failed_refund_of_another_kind_answers_200_and_is_logged(g, hook, monk
     stripe_calls = _stripe_with(monkeypatch, intent)
     calls = install_hook(monkeypatch, "gift-cards", "stripe.event", lambda r: {"ok": True, "result": "x"})
     response = hook(stripe_event("refund.failed", {**REFUND, "metadata": refund}))
-    assert response["statusCode"] == 200 and body_of(response)["result"] == "ignored:type"
+    assert response["statusCode"] == 200 and body_of(response)["result"] == "ignored"  # no booking has this payment
     assert calls == [] and len(stripe_calls) == reads
-    assert '"type": "refund.failed", "result": "ignored:type"' in caplog.text
+    assert '"type": "refund.failed", "result": "ignored"' in caplog.text

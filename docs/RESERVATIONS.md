@@ -139,7 +139,7 @@ Slot Occupancy table:
 
 | Key | Item |
 |---|---|
-| `LOCATION#<l>` / `SLOT#<date>#<s>-<e>#<table>` | hold per booked table (`reservationId`, `ttl` = end). Exactly the rows availability excludes. |
+| `LOCATION#<l>` / `SLOT#<date>#<s>-<e>#<table>` | hold per booked table (`reservationId`, `ttl` = end). Exactly the rows availability excludes. Two rows when the booking runs past midnight ("Past midnight"). |
 | `LOCATION#<l>` / `LOCK#<date>#<table>` | lock counter (`version`) |
 
 `ttl` on a booking = visit end + `RESERVATION_RETENTION_DAYS` (default 395,
@@ -265,7 +265,10 @@ SetupIntent with `payment_method` expanded on `POST .../confirm`, from the
 PaymentMethod on the webhook (best effort).
 
 Guests get a receipt (`fee_charged` notice), the restaurant an email when a
-fee fails (`fee_failed`). Off-session charges that need 3-D Secure fail as
+fee fails (`fee_failed`) or when a refund of one comes back
+(`refund.failed`: `fee_refund_failed`, once per refund id in `refundFailed`,
+staff view only; `payment.refundedAmount` stays, the guest is still owed it
+and the restaurant pays another way). Off-session charges that need 3-D Secure fail as
 `authentication_required` - the restaurant settles those with the guest
 (a pay-by-link flow is a later addition).
 
@@ -402,12 +405,8 @@ count). No card is asked (reserved at once, the normal confirmation) when
 the booking starts less than 47 minutes ahead (30 minute lead time, the
 32 minute hold and a 15 minute buffer, so a pending hold never lapses
 while the guest is seated): the 201 says `guaranteeSkipped: too_soon` and
-the `created` history entry `cardSkipped: too_soon`. The location's phone
-agent setting `phoneGuarantee` `skip` (the agent's rule) is honoured only
-where the function has `PHONE_AGENT_TABLE_NAME` and read access to the
-phone agent table; neither is configured today (an IAM change, owner
-decision), so staff phone bookings ask the card the policy asks for. The
-agent's `link` mode keeps its own rules (no lead or mobile rule).
+the `created` history entry `cardSkipped: too_soon`. The agent's `link`
+mode keeps its own rules (no lead or mobile rule).
 
 A failed SMS (an invoke error such as AccessDenied, a timeout, a
 FunctionError, a dropped notice, or too little Lambda time left to send
@@ -506,10 +505,8 @@ the restaurant's own site, or on `SHORT_LINK_BASE` when that saves an SMS part. 
 row cannot be written the SMS carries the long link.
 A move never texts a pending booking's link: any party change of a booking
 waiting for its card is a callback (a reserved booking that grows into a
-card size gets the card link above). The phone
-agent's location setting `phoneGuarantee` (`link` default, `skip` = phone
-bookings never need a card) and hidden or foreign numbers (restaurant
-calls back) decide whether the agent asks for it.
+card size gets the card link above). A hidden or foreign number cannot get
+the SMS: the agent makes it a callback.
 
 ## Admin
 
@@ -521,7 +518,8 @@ retry a failed charge, refund (owner), and new phone / walk-in bookings.
 
 Bookings start on the clock's half hours (14:00, 14:30 - never 14:02),
 every 30 minutes inside opening hours, with the whole booking before
-closing (a booking that runs to midnight is stored as ending 23:59, one
+closing (also when closing is after midnight, see "Past midnight"; a booking
+that runs exactly to midnight is stored as ending 23:59, one
 minute under its rule: 22:00 with two hours is 22:00-23:59) and no start later than `lastSeatingMinutes` before it (`shared/availability.py`, `SLOT_STEP_MINUTES`). A booking must
 start at least 30 minutes from now (`LEAD_TIME`) - online, by phone and
 when staff move a booking to another time. At 13:32 the first bookable
@@ -530,7 +528,8 @@ start is 14:30. Exceptions, all staff-only:
 - a walk-in (the guest is there) sits down now: its start is the local time
   rounded down to 5 minutes (12:38 -> 12:35), whatever the opening hours,
   special days, lead time or last seating. Its length is the booking time
-  rule of that minute, ending at 23:59 at the latest, on tables free from
+  rule of that minute, past midnight only on an evening open past it (else it
+  ends 23:59), on tables free from
   that start until the end; a clock change inside it leaves no slot.
   `?walkIn=true` on GET availability returns exactly that slot and POST
   manual with `source: walk_in` accepts it or one up to 10 minutes older,
@@ -546,7 +545,11 @@ start is 14:30. Exceptions, all staff-only:
   and for an offer later today, the half-hour grid). A walk-in is always booked for today
   in the location's timezone and is never moved to another day;
 - a seated guest of any source may change tables (`tableIds`), never date or
-  time (`409 not_movable`);
+  time (`409 not_movable`). The new table must be free from now to the
+  booking's end, with nobody else sitting there (`409 table_taken`), and a
+  guest who stays past the end may still change. Where the restaurant takes
+  table orders the admin calls table-order `guests/{r}/move`, so the open
+  order follows (docs/TABLE_ORDERS.md);
 - editing a booking that keeps its own date and time (new tables, more
   guests) works right up to and during the visit, even when that time
   predates the grid (a booking made under an older schedule).
@@ -554,6 +557,42 @@ start is 14:30. Exceptions, all staff-only:
 Manual table blocks (block-table) use the same half-hour starts. Holds
 are checked by interval overlap and serialised by the per-table lock, so
 overlapping half-hour starts can never double-book a table.
+
+## Past midnight
+
+Open 18:00 to 02:00 with two hour bookings: 22:30, 23:00 and 23:30 are
+offered and end 00:30, 01:00 and 01:30.
+
+- **One booking, one date.** A booking belongs to the date it starts: its
+  key, the day list, statistics and messages use that date. `endTime` at or
+  before `startTime` is on the next date; `endsAt` is the real instant. A
+  start after midnight belongs to the new date, as before.
+- **Two slot rows, two locks.** 22:30-00:30 on the 20th claims
+  `SLOT#<20th>#22:30-23:59#<table>` and `SLOT#<21st>#00:00-00:30#<table>` and
+  bumps the table's lock on both dates, in the booking's one transaction
+  (`slot_rows`, `read_locks`, `bump_locks` in shared/reservations.py). Every
+  writer reads the locks of both dates first, then the rows
+  (`availability.context_occupancies`). So availability under either date
+  excludes the table, and two writers that overlap on either side of midnight
+  always meet on a lock: one gets 409 `table_taken`. Cancel, no-show, leaving,
+  expiry, moves and extensions give back or swap both rows together. A manual
+  block's two rows name each other in `otherRow`; unblocking either removes both.
+- **Bookings from before** (cut at 23:59, one row) stay as they are and need
+  no migration: 23:59 is still how an end at midnight is stored. Each row on its
+  own has the old format, so a release before this one reads the rows of either
+  date and never double-books. It cannot release a booking that ends past
+  midnight, though (both rows stay until their `ttl`): fix forward, do not
+  roll back while such bookings are ahead.
+- **Clock changes.** A booking is always as long as its clock times say:
+  one that starts or ends in the skipped or repeated hour, or runs across the
+  change, is not offered. With two hours 22:30 to 23:30 are not affected.
+- **New floor plan.** A plan takes over at midnight. On the evening before, a
+  booking that runs past it is offered only the tables both plans have. A
+  drop-in with no such table ends 23:59.
+- **Closing.** Guests, staff and blocks stay within closing time. Hours
+  after midnight follow `closed_hours` and the special days of both dates.
+- `GET table-order tabs` carries `eveningClosesAt` (UTC) while tonight's
+  hours pass midnight: how far the admin offers to extend a stay.
 
 ## Booking length and extension
 
@@ -578,9 +617,11 @@ the admin's Inställningar > Profil "Bokningstid"):
   the party keeps the booking's own end; a move to another time takes the
   rule of that time.
 - **Extension (staff only).** `PATCH .../reservations/{r}` `{endTime,
-  overrideRule?}` for `reserved`/`arrived`: 15-minute steps (or 23:59), at least 15
+  overrideRule?}` for `reserved`/`arrived`: 15-minute steps (or 23:59), an end
+  at or before the start is on the next date, at least 15
   minutes long, never past closing (`after_closing`; a walk-in or a party seated from
-  the waitlist may pass it, and its quarters may also count from its own start), free on every table
+  the waitlist may pass it, over midnight only on an evening open past it and to 06:00,
+  and its quarters may also count from its own start), free on every table
   of the booking (`table_taken`). Longer than the rule needs the rule to
   allow it (`not_extendable`), within its max (`extension_too_long`) and not
   into a window without extension (`window_not_extendable`); staff may
@@ -596,7 +637,7 @@ the admin's Inställningar > Profil "Bokningstid"):
 - `gracePeriodHours` must stay shorter than the shortest booking length.
 - Availability slots carry `durationMinutes`, `extendable` and `ruleName`;
   so do the hold and the guest view. Manual blocks (block-table) take the
-  same length as a booking starting then, to midnight stored as 23:59 too.
+  same length as a booking starting then, past midnight or to it (23:59) too.
 
 ## Online table rules
 

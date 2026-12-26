@@ -89,6 +89,8 @@ computed from the fee).
 |---|---|---|---|
 | Online order (Stripe Checkout) | paid (`confirmedAt`) | Stripe settlement | sales + output VAT per rate |
 | Order refund | refund day | sales + VAT (scaled by amount if partial) | Stripe settlement |
+| ... its gift card part | refund day | sales + VAT | Stripe settlement, moved on to 2421 by the gift cards' own event |
+| ... the gift card is void | refund day | sales + VAT | refunds owed, with a warning: pay the guest by hand |
 | No-show / late-cancel fee | charged (`payment.settledAt`) | Stripe settlement | sales 12 % + VAT 12 % |
 | Catering, private guest, paid before delivery | paid | Stripe settlement | advances (net) + VAT |
 | ... on the delivery date | delivery date | advances | sales |
@@ -111,6 +113,10 @@ rounding; above 1 kr it adds a warning. The export also compares, per day,
 the card payments Booqy booked for all locations in the file with Stripe's
 own charges and refunds, and warns when they differ. Warnings appear in admin
 after the download and in the JSON.
+
+A refund is booked on its own day also when the order or visit is older than
+the period, up to 400 days before the period starts (the same for a no-show
+fee charged late).
 
 A day without anything is an empty entry (left out of the SIE and CSV files).
 Exporting a day again gives the same entries: everything is read from stored
@@ -153,6 +159,8 @@ listing; Visma API access is requested by e-mail.
 
 ## Still open
 
+- A refund of an order or visit dated more than 400 days before the period is
+  not in the file (the Stripe reconciliation warning shows the difference).
 - Guarantee fees refunded in several parts are booked on the last refund's
   day (the reservation keeps only the total and the last date).
 - Tips: tipping is not recorded by Booqy; if it is ever added it needs

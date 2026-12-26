@@ -59,7 +59,7 @@ ANONYMISED_NAME = "Anonymiserad"
 # Fields removed when a record is anonymised. Everything else (amounts, VAT,
 # lines, dates, numbers, payment ids, company invoice details) stays.
 BOOKING_GUEST_FIELDS = ("customerEmail", "customerPhone", "notes", "marketingOptIn", "language",
-                        "manageTokenHash", "attribution")
+                        "manageTokenHash", "attribution", "movedFromSubscriber")
 ORDER_GUEST_FIELDS = ("customerEmail", "customerPhone", "notes", "marketingOptIn", "language", "attribution")
 # In-person card payments hold no guest data except a receipt address.
 CARD_GUEST_FIELDS = ("receiptEmail", "notice")
@@ -333,17 +333,18 @@ def suppression_ttl(withdrawn_at, p):
     return int(end.timestamp()) + 7 * 86400
 
 
-def anonymise_update(kind, item, now_iso, ttl=None, note=None):
+def anonymise_update(kind, item, now_iso, ttl=None, note=None, also=()):
     """(UpdateExpression, names, values) that strips the guest's details
     (and sets the row's expiry when `ttl` is given; `note`: why something
-    was kept, stored as privacyErasure)."""
+    was kept, stored as privacyErasure; `also`: more fields of a booking to
+    remove)."""
     if kind == "card":
         present = [f for f in CARD_GUEST_FIELDS if f in item]
         names = {"#a": "anonymisedAt", **{f"#r{i}": f for i, f in enumerate(present)}}
         expr = "SET #a = :a" + (" REMOVE " + ", ".join(f"#r{i}" for i in range(len(present))) if present else "")
         return expr, names, {":a": now_iso}
     if kind == "booking":
-        fields = BOOKING_GUEST_FIELDS
+        fields = BOOKING_GUEST_FIELDS + tuple(also)
     elif kind == "order":
         fields = ORDER_GUEST_FIELDS
     else:

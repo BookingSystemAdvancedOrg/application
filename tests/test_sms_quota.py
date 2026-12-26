@@ -172,3 +172,19 @@ def test_an_unreachable_table_never_blocks_on_the_platform_cap(aws, monkeypatch)
     monkeypatch.setenv("SMS_PLATFORM_PARTS_PER_MONTH", "5")
     monkeypatch.setenv("FINANCE_TABLE_NAME", "no-such-table")
     assert sms_quota.claim_platform(1, DEC) == (True, None)
+
+
+def test_has_room_follows_the_allowance_and_booqys_own_cap(aws, monkeypatch):
+    row = tenant_row(TENANT_A, limits={"smsPerMonth": 2})
+    assert sms_quota.has_room(row, DEC)
+    sms_quota.claim(TENANT_A, 2, DEC)
+    assert sms_quota.has_room(row, DEC) and aws.get_item(Key=KEY)["Item"]["used"] == 1   # reads only
+    sms_quota.claim(TENANT_A, 2, DEC)
+    assert not sms_quota.has_room(row, DEC)
+    other = tenant_row(TENANT_B, limits={"smsPerMonth": 2})
+    monkeypatch.setenv("SMS_PLATFORM_PARTS_PER_MONTH", "3")
+    assert sms_quota.has_room(other, DEC)
+    sms_quota.claim_platform(3, DEC)
+    assert not sms_quota.has_room(other, DEC)
+    monkeypatch.delenv("FINANCE_TABLE_NAME")
+    assert sms_quota.has_room(row, DEC)

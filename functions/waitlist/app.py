@@ -196,8 +196,7 @@ def _day_free(ctx, location_id, day, now, drop_in=False, start_time=None):
         context = availability.day_context(location_id, day, now, include_started=True)
     if context is None:
         raise tenant.TenantError(404, "not found")
-    occupancies = availability.query_occupancies(location_id, day) if context["slots"] else []
-    return context, availability.free_tables(context, occupancies)
+    return context, availability.free_tables(context, availability.context_occupancies(context))
 
 
 def _current_slot(context, now):
@@ -235,7 +234,7 @@ def _checked(ctx, location_id, day, start_time, table_ids, party, now, drop_in=F
     the live check. ``drop_in`` (a party seated or offered a table now) uses
     the walk-in slot of create-pending-reservation, the one at ``start_time``
     when given."""
-    versions = r.read_lock_versions(location_id, day, table_ids)
+    versions = r.read_locks(location_id, r.night_locks(day, table_ids))
     context, free = _day_free(ctx, location_id, day, now, drop_in, start_time)
     if drop_in:
         if not context["slots"]:
@@ -550,9 +549,10 @@ def offer(event, ctx):
                               by=ctx.sub, hold_expires=expires)
     offer_row = {"reservationId": held["reservationId"], "tableIds": table_ids, "startTime": slot["startTime"],
                  "endTime": slot["endTime"], "expiresAt": wl.iso(expires), "offeredBy": ctx.sub}
-    _transact(r.lock_updates(ctx.location_id, day, versions)
-              + r.hold_items(ctx.location_id, day, slot["startTime"], slot["endTime"], table_ids,
-                             held["reservationId"], slot["endUtc"], now=now, hold_expires=expires)
+    rows = r.item_rows(held)
+    _transact(r.bump_locks(ctx.location_id, versions, rows)
+              + r.hold_items(ctx.location_id, rows, held["reservationId"], slot["endUtc"], now=now,
+                             hold_expires=expires)
               + puts
               + [_entry_update(entry, status="offered", sets={"offer": offer_row},
                                history=wl.history_entry("offered", ctx.sub, now, tableIds=table_ids))])
@@ -591,9 +591,9 @@ def seat(event, ctx):
                                               int(entry["partySize"]), now, drop_in=True)
     booked, puts = _reservation(ctx, entry, context, slot, seats, table_ids, now, day=day, status=r.ARRIVED,
                                 by=ctx.sub)
-    _transact(r.lock_updates(ctx.location_id, day, versions)
-              + r.hold_items(ctx.location_id, day, slot["startTime"], slot["endTime"], table_ids,
-                             booked["reservationId"], slot["endUtc"], now=now)
+    rows = r.item_rows(booked)
+    _transact(r.bump_locks(ctx.location_id, versions, rows)
+              + r.hold_items(ctx.location_id, rows, booked["reservationId"], slot["endUtc"], now=now)
               + puts
               + [_entry_update(entry, status="seated", sets={"reservationId": booked["reservationId"]},
                                history=wl.history_entry("seated", ctx.sub, now, tableIds=table_ids))])
@@ -806,7 +806,9 @@ def _hook(event):
         return {"ok": False, "status": 400, "code": "tenant_required"}
     if hook == "privacy.export":
         items = [{"kind": "waitlist_entry", "locationId": e["locationId"], "date": e["date"], "name": e.get("name"),
-                  "partySize": int(e["partySize"]), "status": e.get("status"), "joinedAt": e.get("joinedAt")}
+                  "phone": e.get("phone"), "email": e.get("email"), "note": e.get("note"),
+                  "partySize": int(e["partySize"]), "wantFrom": e.get("wantFrom"), "wantUntil": e.get("wantUntil"),
+                  "status": e.get("status"), "joinedAt": e.get("joinedAt")}
                  for e in _guest_entries(tenant_id, event)]
         return {"ok": True, "items": items}
     if hook == "privacy.erase":

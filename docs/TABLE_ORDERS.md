@@ -76,6 +76,7 @@ Not dependent on online ordering being on, the pause flag or Stripe.
 | `POST /{tabId}/reopen` | Undo a close within 15 minutes |
 | `POST /guests/{reservationId}/left` | "Har gått": a seated guest without an open order leaves |
 | `POST /guests/{reservationId}/returned` | Undo it, while the table is still free |
+| `POST /guests/{reservationId}/move` | Other tables (`tableIds`) for a seated party, its open orders along: Bokningar's table change (staff areas `bokningar`, `layout` or `bestallningar`) |
 | `POST /{tabId}/rounds/{n}/dispatch` | Tickets for a round that was not dispatched |
 
 With the plan feature `reservations`, a new tab opens only where a guest has
@@ -158,8 +159,10 @@ Past midnight: before 06:00 local time yesterday's `arrived` bookings also
 count, until two hours after their end (a drop-in capped at 23:59 until
 01:59), both in the tables list and for a named `reservationId`. Today's
 arrived guest on the same table always wins (naming yesterday's booking
-then answers `409 guest_moved`). Yesterday's bookings with any other status never count; naming
-one, or one past the two hours, answers `409 booking_not_found`.
+then answers `409 guest_moved`). Yesterday's `reserved` or `pending`
+booking that runs past midnight keeps its table until its end and needs Anlänt
+first. Other statuses never count; naming
+one, or one past its time, answers `409 booking_not_found`.
 
 ## Paid and gone
 
@@ -179,6 +182,15 @@ table free, the new one taken. The new table must be free from now to the
 booking's end (`409 table_taken` with the time it is taken from). A table
 another open order of the party stands on is kept.
 
+Bokningar goes the other way: `POST /guests/{reservationId}/move` with all
+the tables the party should have. The booking's hold and its open orders
+change in one transaction and the kitchen gets the same moved slip. An order
+on a kept table stays; the others go to the new tables, one per table (more
+orders than tables: `409 guest_has_orders`, nothing moves). The answer has
+the booking and print warnings, never an order. The same request again
+changes nothing. Without the plan feature `ordering` the admin uses the
+booking PATCH (mark-arrived, which cannot see orders).
+
 ## Stay over: tables free themselves
 
 A seated party's stay ends at its booking's `endsAt`: the booking length set
@@ -188,8 +200,9 @@ next booking on the table, `nextStartsAt`, with 15 minutes of air). The admin
 map counts down to it. Every 15 minutes reservation-reminders runs
 `shared/table_auto_free.py` for each location:
 
-A booking cannot pass midnight in the data (it ends 23:59). On an evening open
-past midnight such a booking's guests stay until closing (06:00 at the latest,
+A booking that runs past midnight has its real end (docs/RESERVATIONS.md "Past
+midnight"). One that ends at midnight is stored as 23:59; on an evening open
+past midnight its guests stay until closing (06:00 at the latest,
 `reservations.stay_ends_at`): the hold still ends at 23:59, but the sweep and
 the guest list go by the closing time.
 

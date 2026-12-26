@@ -64,8 +64,10 @@ from shared import stripe_client as stripe
 
 MAX_DAYS = 366
 ROUNDING_WARN = 100          # öre
-ORDER_LOOKBACK_DAYS = 31     # an order refunded this long after it was placed is still found
-FEE_LOOKBACK_DAYS = 31       # a no-show fee charged this long after the visit
+ORDER_LOOKBACK_DAYS = 31     # orders this old are read whole (paid in the period)
+FEE_LOOKBACK_DAYS = 31       # visits this old are read whole (a fee charged in the period)
+# Older records are read only when money moved in or after the period: a refund has no time limit.
+OLDER_DAYS = 400
 FEE_LOOKAHEAD_DAYS = 8       # a late-cancellation fee is charged up to 7 days before the visit
 SERIES_DEFAULT = "B"
 FEE_VAT_RATE = 12            # no-show and late-cancel fees: payment for the booked restaurant service
@@ -119,6 +121,7 @@ T_PAYOUT_BACK = "Utbetalning tillbaka till Stripe"
 T_STRIPE_OTHER = "Övrig Stripe-händelse (kontrollera)"
 T_REFUND_FAILED = "Återbetalning som inte gick fram (Stripe)"
 T_REFUNDS_OWED = "Återbetalning catering att göra"
+T_ORDER_REFUNDS_OWED = "Återbetalning beställning att göra"
 T_ROUNDING = "Öresavrundning"
 
 _ACCOUNT = re.compile(r"[1-8]\d{3}")
@@ -472,12 +475,26 @@ def order_events(orders, first, last, tz):
         if _in(paid_day, first, last):
             out.append(sale(paid_day, rows, "stripe", role_text, item.get("totalAmount")))
         refund = item.get("refund") or {}
-        for refund_day, amount in refund_days(refund.get("items"), refund.get("amount"), refund.get("at"), tz):
+        # A gift card's part goes back through Stripe like the sale did: the feature's own event moves
+        # it to 2421. Cancelled before refundItems: the feature books it alone (OBS account).
+        parts = (item.get("giftCard") or {}).get("refundItems") or []
+        back = [e for e in parts if not e.get("void")]
+        refunded = dict(refund_days(refund.get("items"), refund.get("amount"), refund.get("at"), tz))
+        for day, amount in refund_days(back, sum(int(e["amount"]) for e in back), None, tz):
+            refunded[day] = refunded.get(day, 0) + amount
+        # The card is void: the restaurant owes the guest that part.
+        by_hand = [e for e in parts if e.get("void")]
+        owed = refund_days(by_hand, sum(int(e["amount"]) for e in by_hand), None, tz)
+        for refund_day, amount, role, text in [*((*day, "stripe", role_text) for day in sorted(refunded.items())),
+                                               *((*day, "refundsOwed", T_ORDER_REFUNDS_OWED) for day in owed)]:
             if not _in(refund_day, first, last):
                 continue
-            event = sale(refund_day, scaled_rows(rows, amount), "stripe", role_text, amount, refund=True)
+            event = sale(refund_day, scaled_rows(rows, amount), role, text, amount, refund=True)
             if amount < int(item.get("totalAmount") or 0):
                 event.warnings.append("Delvis återbetald beställning: momsen fördelad efter belopp.")
+            if role == "refundsOwed":
+                event.warnings.append("Beställning betald med spärrat presentkort: betala tillbaka för hand och boka "
+                                      "mot skuldkontot.")
             out.append(event)
     return out
 
@@ -708,13 +725,29 @@ def _between(table_name, pk, prefix, first, last):
                   Key("PK").eq(pk) & Key("SK").between(f"{prefix}{first}", f"{prefix}{last}#~"))
 
 
-def load_orders(location_id, first, last):
-    return _between(o.order_table(), o.location_pk(location_id), "ORDER#", shift(first, -ORDER_LOOKBACK_DAYS), last)
+def _older(table_name, pk, prefix, first, lookback, since):
+    """Records from before the lookback, down to OLDER_DAYS, that match `since`. The filter saves
+    the answer's size, not the read: still one Query on the location's partition."""
+    return _query(dynamo.table(table_name),
+                  Key("PK").eq(pk) & Key("SK").between(f"{prefix}{shift(first, -OLDER_DAYS)}",
+                                                       f"{prefix}{shift(first, -lookback - 1)}#~"),
+                  FilterExpression=since)
 
 
-def load_reservations(location_id, first, last):
-    items = _between(r.reservation_table(), r.location_pk(location_id), "RESERVATION#",
-                     shift(first, -FEE_LOOKBACK_DAYS), shift(last, FEE_LOOKAHEAD_DAYS))
+def load_orders(location_id, first, last, tz):
+    table, pk = o.order_table(), o.location_pk(location_id)
+    start = o.iso(day_bounds(first, tz)[0])
+    refunded = Attr("refund.at").gte(start) | Attr("giftCard.refundedAt").gte(start)
+    return (_older(table, pk, "ORDER#", first, ORDER_LOOKBACK_DAYS, refunded)
+            + _between(table, pk, "ORDER#", shift(first, -ORDER_LOOKBACK_DAYS), last))
+
+
+def load_reservations(location_id, first, last, tz):
+    table, pk = r.reservation_table(), r.location_pk(location_id)
+    start = r.iso(day_bounds(first, tz)[0])
+    moved = Attr("payment.refundedAt").gte(start) | Attr("payment.settledAt").gte(start)
+    items = (_older(table, pk, "RESERVATION#", first, FEE_LOOKBACK_DAYS, moved)
+             + _between(table, pk, "RESERVATION#", shift(first, -FEE_LOOKBACK_DAYS), shift(last, FEE_LOOKAHEAD_DAYS)))
     return [i for i in items if isinstance(i.get("payment"), dict)]
 
 
@@ -823,8 +856,8 @@ def location_events(location, first, last):
     location_id = location["locationId"]
     catering = load_catering(location_id, first, last, tz)
     events = []
-    events += order_events(load_orders(location_id, first, last), first, last, tz)
-    events += guarantee_events(load_reservations(location_id, first, last), first, last, tz)
+    events += order_events(load_orders(location_id, first, last, tz), first, last, tz)
+    events += guarantee_events(load_reservations(location_id, first, last, tz), first, last, tz)
     events += catering_events(catering, first, last, tz)
     events += feature_events(location, first, last)
     accounts = {i.get("stripeAccountId") for i, _, _ in catering if _acct(i.get("stripeAccountId"))}

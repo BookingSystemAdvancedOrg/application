@@ -209,6 +209,10 @@ def parse_stats_sk(sk):
             "campaign": None if campaign == "-" else campaign}
 
 
+# Reservation row attribute (mark-arrived): the subscriber id the booking had
+# before an edit that changed both its date and its e-mail (marketing-sync).
+MOVED_FROM = "movedFromSubscriber"
+
 STAT_FIELDS = ("visits", "pageviews", "bookings", "guests", "orders", "catering", "revenueOre")
 
 
@@ -760,10 +764,11 @@ def upsert_subscriber(table, *, tenant_id, restaurant, email, name, source, ref_
     return sid
 
 
-def forget_visit(table, tenant_id, email, ref_id):
-    """Takes back every date held for a booking that was cancelled, missed or moved."""
+def forget_visit(table, tenant_id, sid, ref_id):
+    """Takes back every date subscriber `sid` holds for a booking that was
+    cancelled, missed, moved or given another address."""
     from botocore.exceptions import ClientError
-    key = sub_key(tenant_id, subscriber_id(tenant_id, email.strip().lower()))
+    key = sub_key(tenant_id, sid)
     row = table.get_item(Key=key, ConsistentRead=True).get("Item") or {}
     held = {v for v in row.get("upcomingVisits") or () if str(v).partition("#")[2] == ref_id}
     if not held:

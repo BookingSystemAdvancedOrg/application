@@ -54,6 +54,11 @@ PURPOSE:
     opening hours: it may still change tables, time (today) and party while
     arrived, and its end may pass closing.
 
+    A seated guest's new table has to be free from now to their end, not for
+    the whole booked time. Where tables take orders the admin moves them with
+    table-order (guests/{reservationId}/move), which takes the open order
+    along; this function cannot see orders, on purpose.
+
     A move re-checks availability with the shared engine (ignoring the
     booking's own holds) and swaps holds, locks and - for a new date - the
     row itself in ONE transaction, so it can't collide with a guest booking.
@@ -82,10 +87,13 @@ ENV_VARS:
     NOTIFICATION_FUNCTION_NAME (notification:live alias ARN: the card link
         SMS, RequestResponse; unset: no link, cardLinkSkipped sms_unavailable)
     SHORT_LINK_BASE (the SMS link's short form; unset: no link)
+    FINANCE_TABLE_NAME, SMS_PLATFORM_PARTS_PER_MONTH (optional: is the
+        month's SMS allowance used up, for partyChange.notified; read only)
 
 AWS RESOURCE ACCESS:
     Item access on the reservation and slot occupancy tables, read on the
-    published layouts, GetSecretValue on the Stripe key,
+    published layouts, GetItem on the finance table (the month's SMS count),
+    GetSecretValue on the Stripe key,
     lambda:InvokeFunction on notification:live only (the card link SMS).
 
 Full details: docs/RESERVATIONS.md
@@ -99,7 +107,8 @@ from decimal import Decimal
 
 from botocore.exceptions import BotoCoreError, ClientError
 
-from shared import availability, booking_rules, card_link, departure, dynamo, guarantee, http, refunds, table_names, tenant
+from shared import availability, booking_rules, card_link, departure, dynamo, guarantee, http, marketing, refunds
+from shared import sms, sms_quota, table_names, table_orders, tenant
 from shared import reservations as r
 from shared import stripe_client as stripe
 from shared import super_access
@@ -108,6 +117,7 @@ _STATUS = "/locations/{locationId}/reservations/{reservationId}/status"
 _EDIT = "/locations/{locationId}/reservations/{reservationId}"
 _PAYMENT = "/locations/{locationId}/reservations/{reservationId}/payment"
 _ARRIVE_EARLY = timedelta(hours=3)
+_MIDNIGHT = 24 * 60
 _EDIT_FIELDS = {"date", "startTime", "tableIds", "partySize", "name", "email",
                 "phone", "notes", "language", "notifyGuest", "endTime", "overrideRule", "waiveCard",
                 "sendCardLink"}
@@ -129,8 +139,7 @@ def _status_update(item, new_status, actor, now, *, release=False, retake=None, 
     entry = r.history_entry("status", actor, now, status=new_status, previous=item["status"], reason=reason)
     ops = []
     if release:
-        versions = r.read_lock_versions(item["locationId"], item["date"], item.get("tableIds") or [])
-        ops += r.lock_updates(item["locationId"], item["date"], versions) + r.release_items(item)
+        ops += r.release_items(item)
         ops += guarantee.marker_delete_ops(item)
     if retake:
         ops += retake
@@ -297,7 +306,7 @@ class _RefundRefused(Exception):
 
 
 def _own_minutes(item):
-    return availability.minute_of_day(item["endTime"]) - availability.minute_of_day(item["startTime"])
+    return availability.booked_minutes(item["startTime"], item["endTime"])
 
 
 def _extend(ctx, item, end_time, override, now):
@@ -314,26 +323,33 @@ def _extend(ctx, item, end_time, override, now):
     start = availability.minute_of_day(item["startTime"])
     end = availability.minute_of_day(r.validate_time(end_time, "endTime"))
     if end < start:
-        # Past midnight ("00:15" after 23:00): bookings end by 24:00 on their own day.
-        raise r.InvalidState("after_closing")
+        end += _MIDNIGHT  # "00:15" after 23:00 is on the next date
     walk_in = item.get("source") == "walk_in" or item.get("dropIn") is True  # or seated from the queue
     # A drop-in starts on any 5 minutes: its quarters may count from its start.
-    # 23:59 is midnight: a booking ends on the date it starts.
+    # 23:59 is midnight, also when asked for as 00:00.
+    if end == _MIDNIGHT:
+        end, end_time = end - 1, r.DAY_END
     if end_time != r.DAY_END and end % booking_rules.TIME_STEP and not (walk_in and (end - start) % booking_rules.TIME_STEP == 0):
         raise ValueError(f"endTime must be in steps of {booking_rules.TIME_STEP} minutes")
     if end - start < booking_rules.MIN_MINUTES:
         raise ValueError(f"endTime must be at least {booking_rules.MIN_MINUTES} minutes after startTime")
-    if end == availability.minute_of_day(item["endTime"]):
+    if end_time == item["endTime"]:
         return None
     availability.set_tenant(ctx.tenant_id)
     location = availability.read_location(location_id)
     if location is None:
         raise r.NotFound
-    # A drop-in is not bound by opening hours: staff decide how long it sits.
+    # A drop-in is not bound by opening hours: staff decide how long it sits,
+    # past midnight only on an evening that is open past it.
     if not walk_in:
         closes = availability.closing_minute(location, date_str, start)
-        if closes is None or end > closes:
-            raise r.InvalidState("after_closing")
+    elif end > _MIDNIGHT:
+        late = availability.closes_after_midnight(location, date_str)
+        closes = late and max(late, _MIDNIGHT + r.STAY_UNTIL_LATEST)
+    else:
+        closes = end
+    if closes is None or end > closes:
+        raise r.InvalidState("after_closing")
     rule = r.booking_rule(item)
     extended = (end - start) - rule["durationMinutes"]
     overridden = False
@@ -350,32 +366,23 @@ def _extend(ctx, item, end_time, override, now):
                                      else "extension_too_long")
             overridden = True
     try:
-        ends_at = availability.local_instant(location, date_str, end)
-        starts_at = availability.local_instant(location, date_str, start)
+        _, ends_at = availability.booking_instants(location, date_str, start, end)
     except ValueError:
         raise ValueError("endTime falls on a clock change") from None
-    if ends_at - starts_at != timedelta(minutes=end - start):
-        raise ValueError("endTime falls on a clock change")
     if ends_at <= now:
         raise r.InvalidState("already_ended")
 
     tables = item.get("tableIds") or []
-    versions = r.read_lock_versions(location_id, date_str, tables)
-    new_end = f"{end // 60:02d}:{end % 60:02d}"
+    versions = r.read_locks(location_id, r.night_locks(date_str, tables))
+    new_end = end_time
     if departure.taken_from(item, tables, now, ctx.location, end_time=new_end) is not None:
         raise r.Conflict("table_taken")
-    ops = r.lock_updates(location_id, date_str, versions)
-    for t in tables:
-        ops.append({"Delete": {
-            "TableName": r.occupancy_table(),
-            "Key": r.serialize(r.slot_key(location_id, date_str, item["startTime"], item["endTime"], t)),
-            # TTL may already have removed the row (extending after the old end).
-            "ConditionExpression": "attribute_not_exists(PK) OR reservationId = :rid",
-            "ExpressionAttributeValues": r.serialize({":rid": item["reservationId"]}),
-        }})
-    ops += r.hold_items(location_id, date_str, item["startTime"], new_end, tables,
-                        item["reservationId"], ends_at, now=now)
-    action = "extended" if end > availability.minute_of_day(item["endTime"]) else "shortened"
+    old_rows, new_rows = r.item_rows(item), r.slot_rows(date_str, item["startTime"], new_end, tables)
+    ops = (r.bump_locks(location_id, versions, old_rows | new_rows)
+           # TTL may already have removed a row (extending after the old end).
+           + r.drop_items(location_id, old_rows - new_rows, item["reservationId"])
+           + r.hold_items(location_id, new_rows - old_rows, item["reservationId"], ends_at, now=now))
+    action = "extended" if end - start > _own_minutes(item) else "shortened"
     entry = r.history_entry(action, ctx.sub, now, previous=item["endTime"], endTime=new_end,
                             override=True if overridden else None)
     version = int(item.get("version", 0))
@@ -531,10 +538,13 @@ def _card_link(ctx, after, now, lambda_context, *, force=False, notify=True):
 
 
 def _change_texted(ctx, item):
-    """notification only texts a `changed` notice with the SMS setting on (every time in dev) or of
-    a booking the phone assistant made."""
-    return (os.environ.get("ENVIRONMENT") == "dev" or r.always_texted(item, r.NOTICE_CHANGED)
-            or (ctx.tenant.get("notifications") or {}).get("sms") is True)
+    """Whether the guest can get a `changed` notice by SMS: a number that takes one, the SMS setting
+    on (always in dev and for a booking the phone assistant made) and the month's allowance not used up."""
+    phone = item.get("customerPhone")
+    return (sms.textable(phone) and not sms.filler(phone)
+            and (os.environ.get("ENVIRONMENT") == "dev" or r.always_texted(item, r.NOTICE_CHANGED)
+                 or (ctx.tenant.get("notifications") or {}).get("sms") is True)
+            and sms_quota.has_room(ctx.tenant))
 
 
 def _text_change(ctx, stored, reason, now):
@@ -635,9 +645,8 @@ def _edit(event, ctx, item, lambda_context=None):
 
         availability.set_tenant(ctx.tenant_id)
         old_tables = item.get("tableIds") or []
-        lock_sets = {new_date: set(new_tables)}
-        lock_sets.setdefault(item["date"], set()).update(old_tables)
-        versions = {d: r.read_lock_versions(location_id, d, sorted(t)) for d, t in lock_sets.items()}
+        versions = r.read_locks(
+            location_id, r.night_locks(new_date, new_tables) | r.night_locks(item["date"], old_tables))
         # Keeping its own date and time (new tables, more guests) may happen
         # right up to and during the booking - even when that time predates
         # the half-hour grid. A move to another time needs the usual 30 min
@@ -647,8 +656,11 @@ def _edit(event, ctx, item, lambda_context=None):
         # whatever the location's rules say today.
         if same_time and (item.get("source") == "walk_in" or item["status"] == r.ARRIVED):
             # A drop-in may sit outside opening hours and off the grid; a seated guest just stays.
+            # One who stays past the end may change tables too, as Flytta lets them.
+            late = same_time and item["status"] == r.ARRIVED and table_orders.still_seated(item, now, ctx.location)
             context = availability.own_time_context(
-                location_id, new_date, now, item["startTime"], _own_minutes(item))
+                location_id, new_date, min(now, r.parse_iso(item["endsAt"]) - timedelta(minutes=1)) if late else now,
+                item["startTime"], _own_minutes(item))
         else:
             context = availability.day_context(
                 location_id, new_date, now,
@@ -660,7 +672,17 @@ def _edit(event, ctx, item, lambda_context=None):
             )
         if context is None:
             raise r.NotFound
-        occupancies = availability.query_occupancies(location_id, new_date) if context["slots"] else []
+        if same_time and item["status"] == r.ARRIVED:
+            # They sit down now: a new table only has to be free from now to
+            # their end, as Flytta checks it (departure.move_table).
+            added = [x for x in new_tables if x not in old_tables]
+            parties = departure.seated_parties(location_id, ctx.location, now) if added else {}
+            if (any(parties.get(x, item["reservationId"]) != item["reservationId"] for x in added)
+                    or departure.taken_from(item, added, now, ctx.location, before_start=True) is not None):
+                raise r.Conflict("table_taken")
+            occupancies = []
+        else:
+            occupancies = availability.context_occupancies(context)
         free = availability.free_tables(context, occupancies, ignore_reservation_id=item["reservationId"])
         slot, seats = r.check_tables(context, free, new_start, new_tables, party, None)
         # The tables' names in this slot's layout version; not a tracked
@@ -668,20 +690,11 @@ def _edit(event, ctx, item, lambda_context=None):
         table_labels = table_names.stamp(new_tables, slot["tables"])
         restamp = True
 
-        old_keys = {(item["date"], item["startTime"], item["endTime"], t) for t in old_tables}
-        new_keys = {(new_date, slot["startTime"], slot["endTime"], t) for t in new_tables}
+        old_rows, new_rows = r.item_rows(item), r.slot_rows(new_date, slot["startTime"], slot["endTime"], new_tables)
         ends_at = slot["endUtc"]
-        for d, t_set in versions.items():
-            ops += r.lock_updates(location_id, d, t_set)
-        for d, s, e, t in sorted(old_keys - new_keys):
-            ops.append({"Delete": {
-                "TableName": r.occupancy_table(),
-                "Key": r.serialize(r.slot_key(location_id, d, s, e, t)),
-                "ConditionExpression": "attribute_not_exists(PK) OR reservationId = :rid",
-                "ExpressionAttributeValues": r.serialize({":rid": item["reservationId"]}),
-            }})
-        for d, s, e, t in sorted(new_keys - old_keys):
-            ops += r.hold_items(location_id, d, s, e, [t], item["reservationId"], ends_at)
+        ops += (r.bump_locks(location_id, versions, old_rows | new_rows)
+                + r.drop_items(location_id, old_rows - new_rows, item["reservationId"])
+                + r.hold_items(location_id, new_rows - old_rows, item["reservationId"], ends_at))
         changes.update({
             "date": new_date, "startTime": slot["startTime"], "endTime": slot["endTime"],
             "bookedFor": r.iso(slot["startUtc"]), "endsAt": r.iso(ends_at),
@@ -718,6 +731,12 @@ def _edit(event, ctx, item, lambda_context=None):
     # A notice is a one-shot signal: the rewritten row never carries an old
     # one (a date move is a new row = stream INSERT, which would resend it).
     new_item.pop("notice", None)
+    # A new date is a new row, so its stream record has no old image: when the
+    # e-mail changes too, marketing-sync finds the visit held for the old
+    # address by its subscriber id (a hash, never the address itself).
+    new_item.pop(marketing.MOVED_FROM, None)
+    if {"date", "customerEmail"} <= set(changes) and item.get("customerEmail"):
+        new_item[marketing.MOVED_FROM] = marketing.subscriber_id(ctx.tenant_id, item["customerEmail"])
     if {"date", "startTime"} & set(changes):
         new_item.pop("reminderSentAt", None)  # a new time earns a new reminder
         new_item["timeChangedAt"] = r.iso(now)  # unless the change itself was that late

@@ -136,6 +136,7 @@ RULES: dict = {
     f"GET {L}/table-orders/{{proxy+}}": rule(sub=("menu",), keep=PRICES),
     f"POST {L}/table-orders/{{proxy+}}": rule(sub=("{}/items", "{}/send", "{}/void", "{}/move", "{}/close",
                                                    "{}/reopen", "guests/{}/left", "guests/{}/returned",
+                                                   "guests/{}/move",
                                                    "{}/rounds/{}/dispatch"), drop=("history",)),
     f"PATCH {L}/table-orders/{{proxy+}}": rule(sub=("**",), drop=("history",)),
     # --- printing (no new device secrets) --------------------------------------------
@@ -211,7 +212,7 @@ RULES: dict = {
     "GET /tenant/phone-agent": ALLOW,
     "PUT /tenant/phone-agent/config": rule(deny=("minutesCapPerMonth", "recording")),
     f"GET {L}/phone-agent": ALLOW,
-    f"PUT {L}/phone-agent": rule(echo=("phoneGuarantee",)),         # the handler pins money and redirects
+    f"PUT {L}/phone-agent": ALLOW,                                  # the handler pins redirects
     f"POST {L}/phone-agent/kill-switch": ALLOW,
     f"POST {L}/phone-agent/simulate": ALLOW,
     f"GET {L}/phone-agent/calls": rule(drop=_CALLS),

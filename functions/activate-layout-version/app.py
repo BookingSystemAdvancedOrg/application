@@ -97,9 +97,9 @@ _LIFECYCLE_FIELDS = frozenset(
 )
 _ACTIVATION_REQUEST_FIELDS = frozenset({"effectiveFrom", "effectiveDate"})
 _MINIMUM_SCHEDULE_LEAD = timedelta(minutes=1)
-# A default (no effectiveFrom) cutover is a local midnight: a booking always
-# ends on the date it starts (shared/availability _DAY_END), so no slot spans
-# it and none is dropped on the cutover day.
+# A default (no effectiveFrom) cutover is a local midnight. A booking that runs
+# past it is only offered on tables both plans have (shared/availability
+# _layout_slots), so nobody loses their table on the cutover day.
 _DEFAULT_LOCATION_TIMEZONE = "Europe/Stockholm"
 _ENVIRONMENTS = frozenset({"dev", "prod"})
 _SNAPSHOT_REQUIRED_FIELDS = frozenset(
@@ -1874,7 +1874,7 @@ def _resume_pending_activation(
         # renewal, and the rotated token turns any survivor into a no-op.
         # Bookings kept landing on the current layout meanwhile, so the
         # renewed cutover keeps the booking-horizon rule, as for a new
-        # default activation (a local midnight no booking slot spans).
+        # default activation (a local midnight).
         renewed_cutover = _isoformat(
             _replacement_eligibility(target, now, location)
         )

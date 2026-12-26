@@ -502,6 +502,17 @@ def test_fee_receipt_goes_to_the_guest_and_a_failed_fee_to_the_restaurant(env):
     assert "insufficient_funds" in staff["Message"]["Body"]["Text"]["Data"]
 
 
+def test_a_fee_refund_that_came_back_goes_to_the_restaurant_only(env, caplog):
+    module, ses, sns = env
+    paid = booking(status="no_show_charged", source="phone")
+    failed = {**paid, "refundFailed": [{"refundId": "re_1", "amount": 60000, "at": NOW.isoformat()}],
+              "notice": {"id": "d" * 32, "type": "fee_refund_failed", "at": NOW.isoformat()}}
+    run(module, record(failed, old=paid))
+    (staff,) = ses.calls
+    assert staff["Destination"] == {"ToAddresses": ["soder@roma.se"]} and sns.calls == []
+    assert "600 kr" in staff["Message"]["Body"]["Text"]["Data"] and "Swish" in staff["Message"]["Body"]["Text"]["Data"]
+
+
 @pytest.mark.parametrize("phone, sent", [
     ("+46701234567", True), ("+4520123456", True), ("+4791234567", True),
     ("+358401234567", True), ("+3545512345", True),

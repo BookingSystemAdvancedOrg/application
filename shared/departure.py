@@ -10,7 +10,7 @@ booking itself, guarded like every other reservation write. So is moving a
 seated party to another table with its order (``move_table``).
 """
 
-from datetime import timedelta
+from datetime import date, timedelta
 
 from shared import availability, orders
 from shared import reservations as r
@@ -25,7 +25,7 @@ class TableBooked(Exception):
 
     def __init__(self, minute):
         super().__init__("table_booked")
-        self.clock = f"{minute // 60:02d}:{minute % 60:02d}"
+        self.clock = f"{minute // 60 % 24:02d}:{minute % 60:02d}"
 
 
 def has_left(item):
@@ -67,8 +67,7 @@ def leave(item, actor, now, *, tab_id=None):
     if item.get("status") != r.ARRIVED or has_left(item):
         raise r.InvalidState("not_seated")
     entry = r.history_entry("left", actor, now)
-    versions = r.read_lock_versions(item["locationId"], item["date"], item.get("tableIds") or [])
-    ops = r.lock_updates(item["locationId"], item["date"], versions) + r.release_items(item)
+    ops = r.release_items(item)
     sets = [f"{LEFT_AT} = :now", "holdsReleased = :true"]
     values = {":true": True}
     changes = {LEFT_AT: r.iso(now), "holdsReleased": True}
@@ -82,51 +81,73 @@ def leave(item, actor, now, *, tab_id=None):
 
 
 def taken_from(item, table_ids, now, location, *, end_time=None, before_start=False):
-    """The minute another booking or block takes one of ``table_ids`` from,
+    """The minute (from the booking's own midnight) another booking or block takes one of ``table_ids`` from,
     between now and the booking's end (``end_time`` when that is about to
     change), or None. What ended earlier stops nobody. ``before_start``: also
     the time from now to a start still ahead (a party that sat down early)."""
     location_id, date_str = item["locationId"], item["date"]
     first, last = item["startTime"], end_time or item["endTime"]
-    end = availability.minute_of_day(last)
+    begins = availability.minute_of_day(first)
+    end = begins + availability.booked_minutes(first, last)
     local = orders.local_now(location, now)
-    today = local.date().isoformat()
-    start = 0 if today < date_str else 24 * 60 if today > date_str else local.hour * 60 + local.minute
+    days = (local.date() - date.fromisoformat(date_str)).days
+    start = max(days * 24 * 60 + local.hour * 60 + local.minute, 0)
     if not before_start:
-        start = max(start, availability.minute_of_day(first))
+        start = max(start, begins)
+    own = {r.slot_key(location_id, *x)["SK"] for x in r.slot_rows(date_str, first, last, table_ids)}
     taken = []
-    for row in availability.query_occupancies(location_id, date_str):
+    for row in availability.context_occupancies(
+            {"locationId": location_id, "date": date_str, "slots": [{"endMinute": end}]}):
         other = availability.validate_occupancy(row, location_id, date_str)
         if other["tableId"] not in table_ids or row.get("reservationId") == item["reservationId"]:
             continue
         # The same start and end is the same row key: it cannot be written next to it, even afterwards.
-        same_row = row["SK"].split("#")[2] == f"{first}-{last}"
+        same_row = row["SK"] in own
         if same_row or (start < end and availability.intervals_overlap(
                 start, end, other["startMinute"], other["endMinute"])):
             taken.append(other["startMinute"])
     return min(taken, default=None)
 
 
+def guest_bookings(location_id, location, now):
+    """The bookings a table's guest is picked from: today's, and just after
+    midnight also last night's (seated, or booked past midnight and not here yet)."""
+    bookings = r.list_day(location_id, t.local_date(location, now))
+    yesterday = t.late_night_date(location, now)
+    if yesterday:
+        bookings += r.list_day(location_id, yesterday)
+    return bookings
+
+
+def seated_parties(location_id, location, now):
+    """{table id: reservationId} of the parties seated (arrived, not left) now. One who stays past their booked end
+    holds no slot row any more, but nobody else is moved onto their table."""
+    guests = t.guests_by_table(guest_bookings(location_id, location, now), now, location)
+    return {table_id: g["reservationId"] for table_id, g in guests.items()
+            if not g.get("upcoming") and g.get("status") == r.ARRIVED}
+
+
 def move_table(item, dropped, tables, actor, now, location):
     """Transaction items that move a seated booking's table hold: ``dropped``
-    (a table id or None) is given back, ``tables`` ([{tableId, label, seats}])
+    (table ids) are given back, ``tables`` ([{tableId, label, seats}])
     are its tables afterwards. The booking keeps its own start and end, but a
     new table only has to be free from now on. Raises TableBooked."""
     location_id, date_str = item["locationId"], item["date"]
     old = item.get("tableIds") or []
     new = [x["tableId"] for x in tables]
     added = [x for x in new if x not in old]
-    versions = r.read_lock_versions(location_id, date_str, sorted({*added, *([dropped] if dropped else [])}))
+    leaving = r.item_rows({**item, "tableIds": sorted(dropped)})
+    taking = r.item_rows({**item, "tableIds": added})
+    versions = r.read_locks(location_id, r.night_locks(date_str, {t for *_, t in leaving | taking}))
     taken = taken_from(item, added, now, location, before_start=True)
     if taken is not None:
         raise TableBooked(taken)
     seats = sum(int(x["seats"]) for x in tables)
     entry = r.history_entry("edited", actor, now, fields=["tableIds"], previousTableIds=list(old), tableIds=new)
     return [
-        *r.lock_updates(location_id, date_str, versions),
-        *r.release_items({**item, "tableIds": [dropped] if dropped else []}),
-        *r.hold_items(location_id, date_str, item["startTime"], item["endTime"], added, item["reservationId"],
-                      r.parse_iso(item["endsAt"]), now=now),
+        *r.bump_locks(location_id, versions, leaving | taking),
+        *(() if item.get("holdsReleased") else r.drop_items(location_id, leaving, item["reservationId"])),
+        *r.hold_items(location_id, taking, item["reservationId"], r.parse_iso(item["endsAt"]), now=now),
         _booking_update(item, actor, now, entry, condition=f"attribute_not_exists({LEFT_AT})",
                         sets=("tableIds = :tables", "tableLabels = :labels", "seats = :seats"),
                         values={":tables": new, ":labels": [x["label"] for x in tables], ":seats": seats}),
@@ -139,13 +160,12 @@ def retake_holds(item, now, location):
     that is not over."""
     location_id, date_str = item["locationId"], item["date"]
     tables = item.get("tableIds") or []
-    versions = r.read_lock_versions(location_id, date_str, tables)
+    rows = r.item_rows(item)
+    versions = r.read_locks(location_id, r.night_locks(date_str, tables))
     if taken_from(item, tables, now, location) is not None:
         raise r.Conflict("table_taken")
-    return r.lock_updates(location_id, date_str, versions) + r.hold_items(
-        location_id, date_str, item["startTime"], item["endTime"], tables,
-        item["reservationId"], r.parse_iso(item["endsAt"]), now=now,
-    )
+    return r.bump_locks(location_id, versions, rows) + r.hold_items(
+        location_id, rows, item["reservationId"], r.parse_iso(item["endsAt"]), now=now)
 
 
 def touch(item):

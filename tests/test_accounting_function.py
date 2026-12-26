@@ -159,6 +159,29 @@ def test_export_json_month_balances_and_reconciles(app, env):
     assert fake.calls[0]["created"]["lt"] == int(datetime(2026, 10, 31, 23, tzinfo=timezone.utc).timestamp())
 
 
+def test_a_refund_made_long_after_the_order_or_visit_is_in_its_own_month(app, env):
+    res, _ = env
+    pk, then = f"LOCATION#{LOC_A}", "2026-09-10T09:00:00Z"
+    later = "2026-10-31T23:00:00Z"  # 1 November, the first instant of the period
+    vat = [{"rate": 12, "gross": 11200, "net": 10000, "vat": 1200}]
+    order = {"paymentStatus": "refunded", "confirmedAt": then, "totalAmount": 11200, "vat": vat}
+    for key, extra in (("c", {"refund": {"amount": 11200, "at": later}}),
+                       ("d", {"giftCard": {"refundedAt": later, "refundItems": [{"amount": 11200, "at": later}]}}),
+                       ("e", {"refund": {"amount": 11200, "at": "2026-10-31T22:59:59Z"}})):  # still October
+        res.Table("test-order").put_item(Item={"PK": pk, "SK": f"ORDER#2026-09-10#{key * 32}",
+                                               "orderId": key * 32, **order, **extra})
+    for key, payment in (("f", {"status": "refunded", "settledAt": then, "refundedAmount": 22400,
+                                "refundedAt": later}),
+                         ("g", {"status": "succeeded", "settledAt": later})):  # charged long after the visit
+        res.Table("test-reservation").put_item(Item={
+            "PK": pk, "SK": f"RESERVATION#2026-09-10#{key * 32}", "payment": {"amount": 22400, **payment}})
+    status, body = call(app, "GET", "/export", query={"from": "2026-11-01", "to": "2026-11-30", "format": "json"})
+    assert status == 200, body
+    # two orders and one fee refunded, one fee charged; nothing sold in September is booked again
+    assert body["summary"]["sales"] == -10000 - 10000 - 20000 + 20000
+    assert body["summary"]["vat"] == -1200 - 1200 - 2400 + 2400
+
+
 def test_export_sie_and_csv_files(app):
     status, body = call(app, "GET", "/export", query={"from": "2026-10-01", "to": "2026-10-31", "format": "sie"})
     assert status == 200 and body["filename"] == "booqy-sodermalm-2026-10-01-2026-10-31.se"

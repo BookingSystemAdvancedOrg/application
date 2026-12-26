@@ -118,9 +118,7 @@ location and forwards the restaurant's number.
   may book without a number; no mobile or 47-minute rule). What changes for agent bookings: they store
   `guaranteeLink` {url, page, by: `caller`, sends: 1}, so staff see the link in the booking and may send it
   again (`POST .../reservations/{r}/guarantee-link`, at most 2 staff resends; the agent's own resend comes on top), and once the card is in the
-  confirmation always goes by SMS too, also at tenants with `notifications.sms` off. `phoneGuarantee`
-  `skip` would apply to staff phone bookings as well, but only once create-pending-reservation has
-  `PHONE_AGENT_TABLE_NAME` and read access to this table (not configured: an IAM change, owner decision).
+  confirmation always goes by SMS too, also at tenants with `notifications.sms` off.
 - **Counter-offers** (decision 13): requested time; a nearby table (`adjacent_pair` within 1.0 m on the
   same floor, `larger`, `phone_only`, each switchable per location); the three closest same-day times;
   the next day once; then a callback. `counterOffer` on the call row and `PhoneCall.Ended`: the accepted
@@ -128,7 +126,8 @@ location and forwards the restaurant's number.
   (`{option, tables, seats, kind}`, "Table 3"), never ids; `hold_table` takes the `option` key back and the
   server maps it to the tables (`state.nearbyRefs`).
 - **No phone numbers, names or transcript text in events or logs.** Callers are found for privacy hooks by
-  `fromHash = sha256(tenant|phone)`.
+  `fromHash = sha256(tenant|phone)`, a callback's `phoneHash`, and `reservationIds` (the guest's bookings,
+  sent by guest-privacy); a callback and its call are followed both ways through `callId`.
 
 - **Prompt caching (Bedrock, `agent_model_real`).** Three `cachePoint`s: after the tool specs, after the
   static system prompt (the per-turn notes follow `copy.TURN_SECTION`) and after the last message.

@@ -185,7 +185,7 @@ _TEXT = {
 
 GUEST_NOTICES = ("confirmed", "changed", "cancelled_by_guest", "cancelled_by_restaurant", "reminder",
                  "fee_charged", "fee_refunded", "changed_by_guest", "card_added")
-STAFF_ONLY_NOTICES = ("fee_failed",)
+STAFF_ONLY_NOTICES = ("fee_failed", "fee_refund_failed")
 
 
 def money(ore):
@@ -235,6 +235,12 @@ def when(item, lang=None):
     day = _date.fromisoformat(item["date"])
     return _t(lang, "when", weekday=_WEEKDAYS[lang][day.weekday()], day=day.day,
               month=_MONTHS[lang][day.month - 1], time=item["startTime"])
+
+
+def _times(item):
+    """"22:30-00:30"; a booking to midnight is stored as ending 23:59."""
+    end = item["endTime"]
+    return f"{item['startTime']}-{'00:00' if end == '23:59' else end}"
 
 
 def _long_date(item, lang):
@@ -380,7 +386,7 @@ def guest_email(kind, item, tenant_row, location, link):
     rows = [
         (_t(lang, "restaurant"), name),
         (_t(lang, "date"), _long_date(item, lang)),
-        (_t(lang, "time"), f"{item['startTime']}-{item['endTime']}"),
+        (_t(lang, "time"), _times(item)),
         (_t(lang, "guests"), _guests(item, lang)),
     ]
     if (location or {}).get("address"):
@@ -556,7 +562,7 @@ def staff_email(kind, item, tenant_row, location, admin_url):
     lines = [
         f"Namn: {item.get('customerName') or '-'}",
         f"Datum: {_long_date(item, 'sv')}",
-        f"Tid: {item['startTime']}-{item['endTime']}",
+        f"Tid: {_times(item)}",
         f"Antal: {_guests(item, 'sv')}",
         f"Bord: {tables}",
     ]
@@ -568,6 +574,13 @@ def staff_email(kind, item, tenant_row, location, admin_url):
         subject = f"Avgiften kunde inte dras: {fee_label.lower()} {amount} - {name}"
         lead = (f"{fee_label} på {amount} kunde inte dras från gästens kort ({error}). "
                 "Försök igen från bokningen i admin, eller kontakta gästen.")
+    elif kind == "fee_refund_failed":
+        failed = [e for e in item.get("refundFailed") or [] if isinstance(e, dict)]
+        amount = money((failed[-1] if failed else {}).get("amount") or 0)
+        subject = f"Återbetalningen kom inte fram: bokning {item['date']} {item['startTime']} - {name}"
+        lead = (f"Återbetalningen på {amount} av avgiften kom inte fram till gästen. "
+                "Pengarna är tillbaka på ert Stripe-saldo. Betala tillbaka till gästen på annat sätt, "
+                "till exempel med Swish eller kontant.")
     elif kind == "confirmed":
         subject = f"Ny bokning {item['date']} {item['startTime']}, {_guests(item, 'sv')} - {name}"
         lead = "En gäst har bokat bord via er webbplats."

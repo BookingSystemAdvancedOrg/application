@@ -476,6 +476,8 @@ def test_privacy_hooks_and_purge(env):
     walk_in(env, entry=E2, location=LOC_A2, phone="0701234567")
     answer = env.api.handler({"hook": "privacy.export", "tenantId": TENANT_A, "phone": "+46701234567"})
     assert answer["ok"] and len(answer["items"]) == 2
+    assert {i["phone"] for i in answer["items"]} == {"+46701234567"}
+    assert all("email" in i and "note" in i for i in answer["items"])
     assert env.api.handler({"hook": "privacy.export", "tenantId": TENANT_B, "phone": "+46701234567"})["items"] == []
     erased = env.api.handler({"hook": "privacy.erase", "tenantId": TENANT_A, "phone": "070-123 45 67"})
     assert erased["erased"] == {"waitlistEntries": 2}

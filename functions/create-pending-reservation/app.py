@@ -130,11 +130,7 @@ PURPOSE:
                 "sms_limit"; given back when nothing was sent). No card is
                 asked when the booking starts less than 47 minutes ahead (the
                 hold could lapse after the start): reserved at once with
-                guaranteeSkipped "too_soon" (history cardSkipped). The
-                location's phone agent setting phoneGuarantee "skip" is
-                honoured only with PHONE_AGENT_TABLE_NAME and read access to
-                that table (not configured in Terraform today: the card is
-                asked).
+                guaranteeSkipped "too_soon" (history cardSkipped).
       "waived"  staff book without the card the policy asks for ("Boka utan
                 kort"): reserved at once, history guarantee_waived.
     Both texting modes store guaranteeLink {url, page, by: "booqy" |
@@ -183,8 +179,6 @@ ENV_VARS:
     REQUEST_GUARD_TABLE_NAME (attempt limits, shared/request_guard.py)
     NOTIFICATION_FUNCTION_NAME (the notification:live alias ARN: staff phone
         bookings text the card link through it; unset: 503 sms_unavailable)
-    PHONE_AGENT_TABLE_NAME (optional: the phone agent's phoneGuarantee
-        "skip"; unset: a staff phone booking asks the card the policy asks)
 
 AWS RESOURCE ACCESS:
     Read on the location and published layout tables; item access on slot
@@ -454,7 +448,7 @@ def _checked_slot(ctx, location_id, now, *, staff, source, date_str, start_time,
     availability.set_tenant(ctx.tenant_id)
     # Lock versions first, then holds: a write in between bumps a version
     # and the transaction below fails instead of double-booking.
-    versions = r.read_lock_versions(location_id, date_str, table_ids)
+    versions = r.read_locks(location_id, r.night_locks(date_str, table_ids))
     walk_in = staff and source == "walk_in"
     if walk_in:
         # A drop-in is a guest standing in the restaurant: today only (else
@@ -474,8 +468,7 @@ def _checked_slot(ctx, location_id, now, *, staff, source, date_str, start_time,
         raise r.Conflict("table_taken")
     if not staff and (context["day"] or {}).get("kind") == "no_online":
         raise ValueError("online booking is closed for this date")
-    occupancies = availability.query_occupancies(location_id, date_str) if context["slots"] else []
-    free = availability.free_tables(context, occupancies)
+    free = availability.free_tables(context, availability.context_occupancies(context))
     slot, seats = r.check_tables(
         context, free, start_time, table_ids, party_size,
         None if staff else _max_online_party(ctx.location),
@@ -555,35 +548,17 @@ def _site_card_page(ctx, item):
         return None
 
 
-def _phone_card_skipped(tenant_id, location_id):
-    """The location's phone agent setting phoneGuarantee "skip": phone
-    bookings never need a card (the agent follows it as well). Read from the
-    phone agent table when this function has it (PHONE_AGENT_TABLE_NAME);
-    unset or unreadable: the card is asked."""
-    if not os.environ.get("PHONE_AGENT_TABLE_NAME"):
-        return False
-    from shared.features import phone_agent as pa  # local: only staff phone bookings need it
-    try:
-        return pa.phone_guarantee(pa.get_loc(tenant_id, location_id)) == "skip"
-    except (BotoCoreError, ClientError) as exc:
-        logger.warning(json.dumps({"phoneGuarantee": "unreadable", "reason": type(exc).__name__}))
-        return False
-
-
-def _card_decision(ctx, location_id, now, starts_at, *, mode, party_size):
+def _card_decision(ctx, now, starts_at, *, mode, party_size):
     """(card, skipped) of a staff booking: card = it waits pending for the
     card the guest adds from a phone link; skipped = why a card the policy
     asks for is not asked ("waived" by staff, "too_soon": the hold could
-    lapse after the start, "phone_skip": the location's phoneGuarantee)."""
+    lapse after the start)."""
     if not mode or not guarantee.required(ctx.location, ctx.tenant, party_size):
         return False, None
     if mode == "waived":
         return False, "waived"
-    if mode == "sms":
-        if _phone_card_skipped(ctx.tenant_id, location_id):
-            return False, "phone_skip"
-        if not guarantee.phone_link_fits(now, starts_at):
-            return False, "too_soon"
+    if mode == "sms" and not guarantee.phone_link_fits(now, starts_at):
+        return False, "too_soon"
     return True, None
 
 
@@ -713,7 +688,7 @@ def _book(ctx, location_id, now, *, staff, date_str, start_time, table_ids,
     labels = table_names.stamp(table_ids, slot["tables"])
     if labels:
         item["tableLabels"] = labels
-    card, skipped = (_card_decision(ctx, location_id, now, starts_at, mode=guarantee_mode, party_size=party_size)
+    card, skipped = (_card_decision(ctx, now, starts_at, mode=guarantee_mode, party_size=party_size)
                      if staff else (False, None))
     if skipped == "too_soon":
         item["history"] = [r.history_entry("created", actor, now, status=r.RESERVED, source=source,
@@ -755,9 +730,8 @@ def _book(ctx, location_id, now, *, staff, date_str, start_time, table_ids,
             "ttl": item["ttl"],
         }
         r.transact(
-            r.lock_updates(location_id, date_str, versions)
-            + r.hold_items(location_id, date_str, slot["startTime"], slot["endTime"],
-                           table_ids, reservation_id, ends_at, now=now)
+            r.bump_locks(location_id, versions, r.item_rows(item))
+            + r.hold_items(location_id, r.item_rows(item), reservation_id, ends_at, now=now)
             + [
                 {"Put": {"TableName": r.reservation_table(), "Item": r.serialize(item),
                          "ConditionExpression": "attribute_not_exists(PK)"}},
@@ -1055,9 +1029,8 @@ def _hold(event):
         "ttl": r.retention_ttl(ends_at),
     }
     r.transact(
-        r.lock_updates(location_id, date_str, versions)
-        + r.hold_items(location_id, date_str, slot["startTime"], slot["endTime"],
-                       table_ids, hold_id, ends_at, now=now, hold_expires=expires)
+        r.bump_locks(location_id, versions, r.item_rows(item))
+        + r.hold_items(location_id, r.item_rows(item), hold_id, ends_at, now=now, hold_expires=expires)
         + [
             {"Put": {"TableName": r.reservation_table(), "Item": r.serialize(item),
                      "ConditionExpression": "attribute_not_exists(PK)"}},

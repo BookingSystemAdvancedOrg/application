@@ -8,6 +8,7 @@ from datetime import timedelta
 
 from boto3.dynamodb.conditions import Key
 
+from shared import reservations as shared_r
 from test_guarantee import ACCOUNT, g, markers, stored  # noqa: F401
 from test_reservations import (DAY, LOC_A, OCCUPANCY_TABLE, OWNER_A, body_of, env, event,  # noqa: F401
                                free_tables_at, guest_booking, load, staff_list)
@@ -191,7 +192,8 @@ def test_staff_block_sees_a_live_hold_and_may_take_over_an_expired_one(env, monk
 
     later(env, 15)
     assert block._query_occupancies(pk, prefix) == []
-    block._put_manual_item({"PK": row["PK"], "SK": row["SK"], "reservationId": "MANUAL_BLOCK#x", "ttl": 1}, {})
+    block._put_manual_item({"PK": row["PK"], "SK": row["SK"], "reservationId": "MANUAL_BLOCK#x", "ttl": 1},
+                           shared_r.read_locks(LOC_A, {(DAY, "table-b")}))
     assert [r["reservationId"] for r in rows(env)] == ["MANUAL_BLOCK#x"]
 
 

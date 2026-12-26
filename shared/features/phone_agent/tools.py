@@ -572,13 +572,11 @@ class Executor:
 
     def _guarantee_mode(self, party):
         """How a card guarantee the location asks for this party is taken by
-        phone: None (no card: none required, or phoneGuarantee "skip"),
+        phone: None (no card required),
         "link" (create_reservation books it pending and texts the caller a
         Stripe link) or "callback" (hidden or foreign number, no SMS: the
         restaurant calls back)."""
         if not guarantee.required(self.location, self.tenant_row, party):
-            return None
-        if pa.phone_guarantee(self.loc) == "skip":
             return None
         if self.dry_run or (self.send_sms is not None and self.sms_reachable):
             return "link"

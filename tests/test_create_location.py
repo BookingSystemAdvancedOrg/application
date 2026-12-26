@@ -1393,6 +1393,10 @@ def test_owner_sets_and_removes_the_ordering_policy(app_and_table):
                                    location_id="location-id"), None)
     assert older["statusCode"] == 200 and "table" not in get_location(location_table)["ordering"]
     assert get_location(location_table)["ordering"]["prepMinutes"] == 25
+    # The limit per pickup time stays when an admin build that does not know it saves; null removes it.
+    for sent, stored in (({"maxPerSlot": 4}, 4), ({}, 4), ({"maxPerSlot": None}, None)):
+        saved = app.handler(make_event({"ordering": {**policy, **sent}}, method="PUT", location_id="location-id"), None)
+        assert saved["statusCode"] == 200 and get_location(location_table)["ordering"].get("maxPerSlot") == stored
     removed = app.handler(make_event({"ordering": None}, method="PUT", location_id="location-id"), None)
     assert removed["statusCode"] == 200 and "ordering" not in get_location(location_table)
 

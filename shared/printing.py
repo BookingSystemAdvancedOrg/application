@@ -111,6 +111,8 @@ MAX_DEVICES = 12
 NAME_MAX = 40
 
 _ID = re.compile(r"[0-9a-f]{32}")
+REALM = "booqy"
+_SECRET_CHARS = "abcdefghijkmnpqrstuvwxyzABCDEFGHJKLMNPQRSTUVWXYZ23456789"
 _TOKEN = re.compile(r"[0-9a-z]{1,40}\.[0-9a-z]{1,40}(?:-[0-9a-z]{1,40}){0,3}")
 
 
@@ -157,6 +159,16 @@ def _ms(now):
 def job_token(sk):
     """The job's id for the printer (CloudPRNT jobToken): no '#', which a URL would cut."""
     return sk[len("JOB#"):].replace("#", ".")
+
+
+def epson_job_id(sk):
+    """The job's id for an Epson printer, which takes at most 30 characters."""
+    return hashlib.sha256(sk.encode("utf-8")).hexdigest()[:24]
+
+
+def epson_job(location_id, job_id):
+    """The open job an Epson printer reports on, or None."""
+    return next((j for j in queue(location_id) if epson_job_id(j["SK"]) == job_id), None)
 
 
 def job_sk(token):
@@ -309,6 +321,47 @@ def hash_secret(secret):
     return hashlib.sha256(secret.encode("utf-8")).hexdigest()
 
 
+def new_secret():
+    """24 characters, about 139 random bits. Epson takes at most 30 letters,
+    digits, "_", "." and "-", and the secret is often typed by hand: no
+    characters that look alike. Booqy Console makes the same (api printers.py)."""
+    return "".join(secrets.choice(_SECRET_CHARS) for _ in range(24))
+
+
+def username(device_id):
+    """The user name typed into the printer: Epson takes at most 30 characters
+    and the id is 32. Not a secret; the id in the URL names the device."""
+    return device_id[:12]
+
+
+def _login(device_id, protocol, secret):
+    """The stored side of a secret. Epson logs in with HTTP Digest, which
+    needs MD5(user:realm:secret) on the server; it opens this printer only."""
+    login = {"secretHash": hash_secret(secret)}
+    if protocol == "epson":
+        login["digestHa1"] = _md5(f"{username(device_id)}:{REALM}:{secret}")
+    return login
+
+
+def _md5(text):
+    return hashlib.md5(text.encode("utf-8"), usedforsecurity=False).hexdigest()
+
+
+def digest_matches(device, method, params):
+    """HTTP Digest (RFC 7616, MD5) as Epson's Server Direct Print sends it.
+    ``params``: the fields of the Authorization header."""
+    ha1 = (device or {}).get("digestHa1") or ""
+    if not ha1 or params.get("username") != username(device["deviceId"]) or params.get("realm") != REALM:
+        return False
+    if params.get("algorithm", "MD5").upper() != "MD5" or params.get("qop", "auth") != "auth":
+        return False
+    if not params.get("uri", "").partition("?")[0].endswith(f"/print/epson/{device['deviceId']}"):
+        return False
+    middle = f"{params.get('nc', '')}:{params.get('cnonce', '')}:auth:" if "qop" in params else ""
+    expected = _md5(f"{ha1}:{params.get('nonce', '')}:{middle}{_md5(method + ':' + params['uri'])}")
+    return hmac.compare_digest(expected.encode(), params.get("response", "").lower().encode())
+
+
 def secret_matches(device, secret):
     stored = (device or {}).get("secretHash") or ""
     return bool(stored) and isinstance(secret, str) and hmac.compare_digest(stored, hash_secret(secret))
@@ -384,14 +437,14 @@ def add_device(tenant_id, location_id, name, actor, now, protocol="star", kind=N
     if len(devices) >= MAX_DEVICES:
         raise Conflict("too_many_printers")
     device_id = uuid.uuid4().hex
-    secret = None if protocol == SIM else secrets.token_urlsafe(32)
+    secret = None if protocol == SIM else new_secret()
     item = {**_key(location_id, f"DEVICE#{device_id}"), "deviceId": device_id, "deviceKey": device_id,
             "tenantId": tenant_id, "locationId": location_id, "name": name, "protocol": protocol,
             "createdAt": iso(now), "createdBy": actor}
     if kind:
         item["kind"] = kind
     if secret:
-        item["secretHash"] = hash_secret(secret)
+        item.update(_login(device_id, protocol, secret))
     _table().put_item(Item=item, ConditionExpression="attribute_not_exists(PK)")
     _set_printer_if_unset(tenant_id, location_id, device_id, now, auto=bool(kind))
     if kind:
@@ -423,14 +476,17 @@ def update_device(tenant_id, location_id, device_id, changes, actor, now):
 def rotate_device(location_id, device_id, actor, now):
     """New secret; the MAC binding is cleared too, so a replaced printer can
     take over the same entry. The old secret stops working at once."""
-    if is_sim(get_device(location_id, device_id)):
+    device = get_device(location_id, device_id)
+    if is_sim(device):
         raise Conflict("simulated_printer")
-    secret = secrets.token_urlsafe(32)
+    secret = new_secret()
+    login = _login(device_id, device.get("protocol"), secret)
     _table().update_item(
         Key=_key(location_id, f"DEVICE#{device_id}"),
-        UpdateExpression="SET secretHash = :h, rotatedAt = :now, rotatedBy = :by REMOVE mac",
+        UpdateExpression=("SET " + ", ".join(f"{k} = :{k}" for k in login)
+                          + ", rotatedAt = :now, rotatedBy = :by REMOVE mac"),
         ConditionExpression="attribute_exists(PK)",
-        ExpressionAttributeValues={":h": hash_secret(secret), ":now": iso(now), ":by": actor},
+        ExpressionAttributeValues={**{f":{k}": v for k, v in login.items()}, ":now": iso(now), ":by": actor},
     )
     return secret
 

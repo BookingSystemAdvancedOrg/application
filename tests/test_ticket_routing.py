@@ -5,6 +5,8 @@ Epson (Server Direct Print) printer. DynamoDB is moto (test_printing's env)."""
 
 import base64
 import json
+import re
+import urllib.request
 from datetime import timedelta
 from urllib.parse import urlencode
 
@@ -223,6 +225,90 @@ def test_epson_failure_backs_off_and_unknown_connection_type(env):
     assert sorted(j["status"] for j in jobs) == ["PENDING", "PENDING"] and max(j["attempts"] for j in jobs) == 1
     assert epson_call(env, bar, bars, {"ConnectionType": "Nope"})["statusCode"] == 400
     assert epson_call(env, bar, "wrong", {"ConnectionType": "GetRequest"})["statusCode"] == 401
+
+
+def epson_raw(env, device_id, form, authorization=None):
+    event = {"routeKey": "POST /print/epson/{deviceId}", "pathParameters": {"deviceId": device_id},
+             "headers": {"Authorization": authorization} if authorization else {}, "body": urlencode(form),
+             "requestContext": {"http": {"method": "POST", "sourceIp": "198.51.100.7"}}}
+    return env["device"].handler(event, None)
+
+
+def digest_answer(challenge, device_id, username, secret, path=None):
+    """Python's own HTTP Digest client, so the server is not tested against itself."""
+    passwords = urllib.request.HTTPPasswordMgrWithDefaultRealm()
+    url = f"https://api.example{path or '/print/epson/' + device_id}"
+    passwords.add_password(None, url, username, secret)
+    fields = urllib.request.parse_keqv_list(urllib.request.parse_http_list(challenge.removeprefix("Digest ")))
+    handler = urllib.request.HTTPDigestAuthHandler(passwords)
+    return "Digest " + handler.get_authorization(urllib.request.Request(url, data=b"x", method="POST"), fields)
+
+
+GET = {"ConnectionType": "GetRequest", "ID": "x"}
+
+
+def test_epson_logs_in_with_digest_and_prints(env):
+    status, body = api(env, "POST", "devices", {"name": "Bar", "protocol": "epson"})
+    bar, user, secret = body["device"]["deviceId"], body["username"], body["secret"]
+    # Epson: at most 30 letters, digits, "_", "." and "-"
+    assert status == 201 and all(re.fullmatch(r"[A-Za-z0-9_.-]{1,30}", v) for v in (user, secret))
+    assert api(env, "POST", f"devices/{bar}/test")[0] == 202
+
+    first = epson_raw(env, bar, {})
+    challenge = first["headers"]["WWW-Authenticate"]
+    assert first["statusCode"] == 401 and challenge.startswith("Digest ")
+    got = epson_raw(env, bar, GET, digest_answer(challenge, bar, user, secret))
+    assert got["statusCode"] == 200 and "TESTUTSKRIFT" in got["body"]
+    job_id = re.search("<printjobid>(.*)</printjobid>", got["body"])[1]
+    assert re.fullmatch(r"[A-Za-z0-9_.-]{1,30}", job_id)
+    result = (f'<PrintResponseInfo Version="2.00"><ePOSPrint><Parameter><printjobid>{job_id}</printjobid></Parameter>'
+              '<PrintResponse><response success="true" code=""/></PrintResponse></ePOSPrint></PrintResponseInfo>')
+    done = epson_raw(env, bar, {"ConnectionType": "SetResponse", "ResponseFile": result},
+                     digest_answer(challenge, bar, user, secret))
+    assert done["statusCode"] == 200 and p.queue(LOC_A) == []
+
+
+def test_epson_digest_refuses_what_it_should(env):
+    _, body = api(env, "POST", "devices", {"name": "Bar", "protocol": "epson"})
+    _, other = api(env, "POST", "devices", {"name": "Kök", "protocol": "epson"})
+    bar, user, secret = body["device"]["deviceId"], body["username"], body["secret"]
+    challenge = epson_raw(env, bar, {})["headers"]["WWW-Authenticate"]
+    good = digest_answer(challenge, bar, user, secret)
+    assert epson_raw(env, bar, GET, good)["statusCode"] == 200
+    for answer in (digest_answer(challenge, bar, user, "wrong"),
+                   digest_answer(challenge, bar, other["username"], secret),
+                   digest_answer(challenge, bar, user, secret, path="/print/epson/" + "0" * 32),
+                   good.replace("response=", "x="), "Digest", "Digest ,,=\""):
+        refused = epson_raw(env, bar, GET, answer)
+        assert refused["statusCode"] == 401 and refused["headers"]["WWW-Authenticate"].startswith("Digest ")
+    assert epson_raw(env, other["device"]["deviceId"], GET, good)["statusCode"] == 401
+    env["clock"]["now"] += timedelta(minutes=6)
+    late = epson_raw(env, bar, GET, good)
+    assert late["statusCode"] == 401 and "stale=true" in late["headers"]["WWW-Authenticate"]
+    # a new secret: the old one stops working, the new one logs in
+    _, rotated = api(env, "POST", f"devices/{bar}/rotate")
+    challenge = late["headers"]["WWW-Authenticate"].replace(", stale=true", "")
+    assert epson_raw(env, bar, GET, digest_answer(challenge, bar, user, secret))["statusCode"] == 401
+    assert epson_raw(env, bar, GET, digest_answer(challenge, bar, user, rotated["secret"]))["statusCode"] == 200
+
+
+def test_epson_challenges_are_not_failed_logins(env):
+    """The printer asks for a challenge before its requests, all day long."""
+    _, body = api(env, "POST", "devices", {"name": "Bar", "protocol": "epson"})
+    bar = body["device"]["deviceId"]
+    assert {epson_raw(env, bar, {})["statusCode"] for _ in range(40)} == {401}
+
+
+def test_a_printer_from_before_keeps_its_login(env):
+    """The user name was the whole id and the secret 43 characters."""
+    bar, _, _ = add(env, "Bar", "epson")
+    kok, _, _ = add(env, "Kök")
+    for device in (bar, kok):
+        env["res"].Table("test-print").update_item(
+            Key={"PK": f"LOCATION#{LOC_A}", "SK": f"DEVICE#{device}"}, UpdateExpression="SET secretHash = :h REMOVE digestHa1",
+            ExpressionAttributeValues={":h": p.hash_secret("s" * 43)})
+    assert epson_call(env, bar, "s" * 43, GET)["statusCode"] == 200
+    assert device_call(env, "POST", kok, "s" * 43, body={})["statusCode"] == 200
 
 
 def test_no_printers_still_makes_kitchen_display_tickets(env):

@@ -9229,7 +9229,8 @@ paths:
       tags: [Printing]
       summary: Epson Server Direct Print (the printer polls)
       operationId: epsonServerDirectPrint
-      description: HTTP Basic (device id, secret). Form field ConnectionType=GetRequest answers the next job as
+      description: HTTP Digest (MD5, qop auth) with the username and secret from admin; a request without a login
+        gets the 401 challenge. Basic works too. Form field ConnectionType=GetRequest answers the next job as
         PrintRequestInfo with ePOS-Print XML (empty body when none); SetResponse with ResponseFile confirms jobs.
       security:
         - printerBasic: []
@@ -9329,7 +9330,7 @@ components:
     printerBasic:
       type: http
       scheme: basic
-      description: Kitchen printer (Star CloudPRNT) - user = device id, password = the device secret shown once in admin.
+      description: Kitchen printer - user = the username from admin (the full device id works too), password = the device secret shown once in admin.
     bearerAuth:
       type: http
       scheme: bearer
@@ -10069,8 +10070,8 @@ components:
       type: object
       properties:
         device: {$ref: '#/components/schemas/Printer'}
-        username: {type: string}
-        secret: {type: string, description: Shown once; only its SHA-256 is stored.}
+        username: {type: string, maxLength: 30, description: The first 12 characters of the device id.}
+        secret: {type: string, maxLength: 30, description: Shown once and never stored in clear text. Letters and digits (Epson takes at most 30 characters).}
     PrintStatus:
       type: object
       properties:

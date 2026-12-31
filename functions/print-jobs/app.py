@@ -170,7 +170,7 @@ def _credentials(device, secret):
     """What the printer's CloudPRNT settings need; the secret only here."""
     if secret is None:  # a simulated printer has nothing to type in
         return {"device": p.device_view(device, p.now_utc())}
-    return {"device": p.device_view(device, p.now_utc(), _server_url()), "username": device["deviceId"],
+    return {"device": p.device_view(device, p.now_utc(), _server_url()), "username": p.username(device["deviceId"]),
             "secret": secret}
 
 

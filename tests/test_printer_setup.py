@@ -155,7 +155,7 @@ def test_bestallningar_staff_add_rename_and_test_but_never_remove_or_rotate(env)
     """Staff with Beställningar set printers up; removing one and a new
     secret stay the owner's (test_staff_access covers the area check)."""
     status, body = api(env, "POST", "devices", {"name": "Baren", "kind": "dryck"}, role="staff_user")
-    assert status == 201 and body["secret"] and body["username"] == body["device"]["deviceId"]
+    assert status == 201 and body["secret"] and body["username"] == body["device"]["deviceId"][:12]
     device = body["device"]["deviceId"]
     status, overview = api(env, "PUT", f"devices/{device}", {"name": "Bar 1", "kind": "kok"}, role="staff_user")
     assert status == 200 and next(d for d in overview["devices"] if d["deviceId"] == device)["name"] == "Bar 1"

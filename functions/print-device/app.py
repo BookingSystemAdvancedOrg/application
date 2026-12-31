@@ -2,15 +2,16 @@
 
 TRIGGER:
     API Gateway -- Auth: NONE at the gateway; the printer authenticates here
-    with HTTP Basic over TLS (user = device id, password = the device's
-    secret from admin). Star CloudPRNT protocol:
+    over TLS (user = the first 12 characters of the device id, or all of it;
+    password = the device's secret from admin). Star CloudPRNT protocol, HTTP
+    Basic:
       POST   /print/cloudprnt/{deviceId}   poll: printer status in,
                                            {"jobReady", "mediaTypes", "jobToken"} out
       GET    /print/cloudprnt/{deviceId}?type=&mac=&token=
                                            the job as StarPRNT bytes (leases it)
       DELETE /print/cloudprnt/{deviceId}?code=&mac=&token=
                                            printed (code 2xx) or failed
-    Epson Server Direct Print (form posts, same Basic auth):
+    Epson Server Direct Print (form posts, HTTP Digest; Basic works too):
       POST   /print/epson/{deviceId}       ConnectionType=GetRequest: the next
                                            job as ePOS-Print XML (empty if none);
                                            ConnectionType=SetResponse: the
@@ -24,9 +25,11 @@ PURPOSE:
     sends no MAC, so an Epson device authenticates with its secret only (a
     device bound through Star cannot switch to Epson). Failed logins are counted per IP address
     after the check fails (shared/request_guard.py): past the limit the
-    answer is 429 instead of 401. The secret is 256 random bits, so the
+    answer is 429 instead of 401. The secret is about 139 random bits, so the
     counter limits noise and cost, not guessing; counting before every check
-    would cost two writes per poll. Firmware
+    would cost two writes per poll. A Digest printer sends an
+    empty request first and gets the 401 challenge: that is no failed login.
+    Firmware
     without Basic auth may send the secret as ?k= instead: the query string
     is never logged (the API stage has no access log; this function logs
     only ids and outcomes).
@@ -51,6 +54,7 @@ import binascii
 import json
 import logging
 import re
+import secrets
 from urllib.parse import parse_qs, unquote
 
 from botocore.exceptions import BotoCoreError, ClientError
@@ -64,6 +68,8 @@ logger.setLevel(logging.INFO)
 
 _FAILED_LOGINS = 20
 _FAILED_WINDOW = 900
+_NONCE_SECONDS = 300
+_DIGEST_FIELD = re.compile(r'(\w+)\s*=\s*(?:"([^"]*)"|([^\s,"]+))')
 _EPSON_JOB = re.compile(r"<printjobid>\s*([^<\s]{1,200})\s*</printjobid>")
 _EPSON_OK = re.compile(r"<response\b[^>]*\bsuccess\s*=\s*\"(true|false)\"")
 _EPSON_CODE = re.compile(r"<response\b[^>]*\bcode\s*=\s*\"([^\"]{0,40})\"")
@@ -81,30 +87,66 @@ def _basic(event):
     return user, password
 
 
+def _digest(event):
+    """The fields of a Digest Authorization header, or None."""
+    raw = http.header(event, "authorization") or ""
+    if not raw.lower().startswith("digest "):
+        return None
+    return {k.lower(): quoted or plain for k, quoted, plain in _DIGEST_FIELD.findall(raw[7:2000])}
+
+
+def _digest_challenge(stale=False):
+    """The nonce carries its time. It needs no signature: only the holder of
+    the secret can answer a nonce, so an old answer is the one to refuse."""
+    nonce = f"{int(p.now_utc().timestamp()):x}-{secrets.token_hex(8)}"
+    return http.respond(401, {"error": "unauthorized"}, {
+        "WWW-Authenticate": f'Digest realm="{p.REALM}", qop="auth", algorithm=MD5, nonce="{nonce}"'
+                            + (", stale=true" if stale else "")})
+
+
+def _nonce_fresh(nonce):
+    try:
+        age = p.now_utc().timestamp() - int((nonce or "").partition("-")[0], 16)
+    except ValueError:
+        return False
+    return -5 <= age <= _NONCE_SECONDS
+
+
 def _mac(value):
     value = unquote(str(value or "")).strip().lower()
     return value[:32] or None
 
 
-def _unauthorized(event, reason, device_id):
+def _unauthorized(event, reason, device_id, digest=False):
     logger.warning(json.dumps({"print": "auth_failed", "reason": reason, "deviceId": device_id}))
     try:
         request_guard.check([("print_login", http.source_ip(event), _FAILED_LOGINS, _FAILED_WINDOW)], p.now_utc())
     except request_guard.Limited as exc:
         return http.respond(429, {"error": "too_many_attempts"}, {"Retry-After": str(exc.retry_after)})
-    return http.respond(401, {"error": "unauthorized"}, {"WWW-Authenticate": 'Basic realm="booqy"'})
+    if digest:
+        return _digest_challenge()
+    return http.respond(401, {"error": "unauthorized"}, {"WWW-Authenticate": f'Basic realm="{p.REALM}"'})
 
 
-def _authenticate(event, device_id, mac):
+def _authenticate(event, device_id, mac, epson=False):
     """-> (device, ctx) or an error response."""
+    digest = _digest(event) if epson else None
+    if epson and not http.header(event, "authorization") and not http.query(event).get("k"):
+        return None, _digest_challenge()
     user, secret = _basic(event)
     if secret is None:
         secret = http.query(event).get("k")  # fallback for firmware without Basic auth
         user = device_id
     device = p.find_device(device_id)
     # A simulated printer (dev only) has no secret and never polls.
-    if not device or p.is_sim(device) or user != device_id or not p.secret_matches(device, secret):
-        return None, _unauthorized(event, "secret", device_id if p.valid_device_id(device_id) else None)
+    if digest is not None:
+        known = p.digest_matches(device, "POST", digest)
+    else:
+        known = user in (device_id, p.username(device_id or "")) and p.secret_matches(device, secret)
+    if not device or p.is_sim(device) or not known:
+        return None, _unauthorized(event, "secret", device_id if p.valid_device_id(device_id) else None, epson)
+    if digest is not None and not _nonce_fresh(digest.get("nonce")):
+        return None, _digest_challenge(stale=True)
     if device.get("mac") and mac != device["mac"]:
         return None, _unauthorized(event, "mac", device_id)
     ctx = tenant.for_public(device["locationId"], feature="ordering")
@@ -255,7 +297,8 @@ def _epson_get(device, ctx, now):
     token = p.job_token(leased["SK"])
     logger.info(json.dumps({"print": "job_sent", "job": token, "attempt": int(leased["attempts"]), "protocol": "epson"}))
     return _xml('<?xml version="1.0" encoding="utf-8"?><PrintRequestInfo Version="2.00"><ePOSPrint><Parameter>'
-                f'<devid>local_printer</devid><timeout>10000</timeout><printjobid>{token}</printjobid></Parameter>'
+                f'<devid>local_printer</devid><timeout>10000</timeout>'
+                f'<printjobid>{p.epson_job_id(leased["SK"])}</printjobid></Parameter>'
                 f'<PrintData>{document}</PrintData></ePOSPrint></PrintRequestInfo>')
 
 
@@ -264,8 +307,7 @@ def _epson_set(form, device, ctx, now):
     response = form.get("ResponseFile") or ""
     for chunk in response.split("</ePOSPrint>"):
         found = _EPSON_JOB.search(chunk)
-        sk = p.job_sk(found.group(1)) if found else None
-        job = p.get_job(ctx.location_id, sk) if sk else None
+        job = p.epson_job(ctx.location_id, found.group(1)) if found else None
         if not job:
             continue
         ok = (_EPSON_OK.search(chunk) or [None, "false"])[1] == "true"
@@ -278,7 +320,7 @@ def _epson_set(form, device, ctx, now):
 
 def _epson(event, device_id):
     form = _form(event)
-    auth, error = _authenticate(event, device_id, None)
+    auth, error = _authenticate(event, device_id, None, epson=True)
     if error:
         return error
     device, ctx = auth

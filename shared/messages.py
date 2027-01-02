@@ -595,5 +595,13 @@ def staff_email(kind, item, tenant_row, location, admin_url):
         lead = "En gäst har avbokat sin bokning. Bordet är frigjort."
     body = [lead, ""] + lines
     if admin_url:
-        body += ["", f"Se dagens bokningar: {admin_url.rstrip('/')}/bokningar?date={item['date']}"]
+        # Admin looks the booking up in the location picked there, which a link
+        # cannot change: with several locations it opens the day only.
+        url = f"{admin_url.rstrip('/')}/bokningar?datum={item['date']}"
+        count = int(tenant_row.get("locationCount") or 0)
+        if count == 1:
+            body += ["", f"Öppna bokningen: {url}&bokning={item['reservationId']}"]
+        else:
+            place = (location or {}).get("name") if count > 1 else None
+            body += ["", f"Se bokningarna den dagen{f' (välj {place} i admin)' if place else ''}: {url}"]
     return subject, "\n".join(body)

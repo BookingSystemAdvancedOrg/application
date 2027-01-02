@@ -500,3 +500,57 @@ def test_confirm_returns_actual_status_when_it_loses_the_race(env):
     env["res"].Table("test-print").update_item(Key={"PK": stale["PK"], "SK": stale["SK"]},
                                                UpdateExpression="SET leasedBy = :d", ExpressionAttributeValues={":d": device_id})
     assert p.confirm(stale, device_id, False, NOW) == "CANCELLED"
+
+
+# --- printer faults and waiting tickets -----------------------------------------------------
+
+def _poll_with(env, device_id, secret, status):
+    device_call(env, "POST", device_id, secret, body={"printerMAC": MAC, "statusCode": status})
+    _, overview = api(env, "GET", "")
+    return overview["status"], overview["devices"][0]
+
+
+@pytest.mark.parametrize("status, fault", [
+    ("410%20Out%20of%20paper", "paper"), ("420%20Cover%20open", "cover"), ("411%20Paper%20jam", "error"),
+    ("510%20Incompatible", "error"), ("200%20OK", None), ("211%20Paper%20low", None),
+])
+def test_star_status_is_shown_as_a_fault(env, status, fault):
+    device_id, secret = add_printer(env)
+    summary, device = _poll_with(env, device_id, secret, status)
+    assert (summary["online"], summary.get("reason"), device.get("fault")) == (True, fault, fault)
+
+
+def test_fault_clears_with_the_next_ok_poll_and_is_silent_for_an_offline_or_epson_printer(env):
+    device_id, secret = add_printer(env)
+    _poll_with(env, device_id, secret, "410 Out of paper")
+    summary, device = _poll_with(env, device_id, secret, "200 OK")
+    assert "reason" not in summary and "fault" not in device
+    _poll_with(env, device_id, secret, "420 Cover open")
+    env["clock"]["now"] += timedelta(seconds=p.OFFLINE_SECONDS)
+    _, overview = api(env, "GET", "")
+    assert overview["status"]["online"] is False
+    assert "reason" not in overview["status"] and "fault" not in overview["devices"][0]
+    assert p.fault({"statusCode": "epson"}) is None
+
+
+def test_waiting_counts_jobs_pending_for_more_than_90_seconds(env):
+    add_printer(env, autoPrint=True)
+    stream(env, order(status="pending_payment"), order())
+    env["clock"]["now"] = NOW + timedelta(seconds=90)
+    assert api(env, "GET", "status")[1]["waiting"] == 0
+    env["clock"]["now"] = NOW + timedelta(seconds=91)
+    assert api(env, "GET", "status")[1]["waiting"] == 1
+
+
+def test_reprinting_one_ticket_closes_its_failed_jobs(env):
+    add_printer(env, autoPrint=True)
+    stream(env, order(status="pending_payment"), order())
+    failed = job(env, auto_sk())
+    assert p.fail(failed, env["clock"]["now"], expected=p.PENDING)
+    assert api(env, "GET", "status")[1]["failed"] == 1
+    env["clock"]["now"] += timedelta(seconds=5)
+    station = failed["ticketSk"].rsplit("#", 1)[1]
+    status, _ = api(env, "POST", f"tickets/{ORDER_ID}/{station}/print")
+    assert status == 202
+    assert job(env, failed["SK"])["status"] == p.CANCELLED
+    assert api(env, "GET", "status")[1]["failed"] == 0

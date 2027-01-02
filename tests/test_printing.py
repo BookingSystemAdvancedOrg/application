@@ -317,11 +317,35 @@ def test_owner_manages_printers_and_secret_is_shown_once(env):
     assert body["devices"][0]["serverUrl"] == f"https://api.example/print/cloudprnt/{device_id}"
     status, rotated = api(env, "POST", f"devices/{device_id}/rotate")
     assert status == 200 and rotated["secret"] != secret
+    assert body["devices"][0]["username"] == rotated["username"] == device_id[:12]
     assert device_call(env, "POST", device_id, secret, body={})["statusCode"] == 401
     assert device_call(env, "POST", device_id, rotated["secret"], body={})["statusCode"] == 200
     status, body = api(env, "DELETE", f"devices/{device_id}")
     assert status == 200 and body["devices"] == [] and body["settings"]["printerId"] is None
     assert device_call(env, "POST", device_id, rotated["secret"], body={})["statusCode"] == 401
+
+
+def test_printer_reads_as_connected_only_while_it_calls(env):
+    """Switched off: "Ej ansluten" within a minute. A new secret: not
+    connected until the printer calls with it."""
+    device_id, secret = add_printer(env)
+
+    def online():
+        return api(env, "GET", "")[1]["devices"][0]["online"]
+    assert online() is False
+    for _ in range(30):  # polls every 5 s: never flickers
+        assert device_call(env, "POST", device_id, secret, body={"printerMAC": MAC})["statusCode"] == 200
+        assert online() is True
+        env["clock"]["now"] += timedelta(seconds=5)
+    env["clock"]["now"] += timedelta(seconds=45)
+    assert online() is False
+    device_call(env, "POST", device_id, secret, body={"printerMAC": MAC})
+    assert online() is True
+    fresh = api(env, "POST", f"devices/{device_id}/rotate")[1]
+    device = api(env, "GET", "")[1]["devices"][0]
+    assert device["online"] is False and "lastSeenAt" not in device and fresh["device"]["online"] is False
+    device_call(env, "POST", device_id, fresh["secret"], body={"printerMAC": MAC})
+    assert online() is True
 
 
 def test_settings_validation_version_and_roles(env):

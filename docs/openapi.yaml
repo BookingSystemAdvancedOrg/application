@@ -10058,14 +10058,15 @@ components:
         deviceId: {type: string}
         name: {type: string}
         mac: {type: string}
-        lastSeenAt: {type: string, format: date-time}
+        lastSeenAt: {type: string, format: date-time, description: Missing until the printer has called with its current secret.}
         statusCode: {type: string}
         createdAt: {type: string, format: date-time}
-        online: {type: boolean, description: Always true for a simulated printer.}
+        online: {type: boolean, description: 'The printer called within the last 45 seconds. Always true for a simulated printer.'}
         protocol: {type: string, enum: [star, epson, sim]}
         kind: {type: string, enum: [kok, dryck, annat], description: 'Stored, or for a printer from before kinds what it does (Dryck when it serves only the Bar station, else Kök).'}
         simulated: {type: boolean, description: A simulated printer (dev only); it has no server URL or secret.}
         serverUrl: {type: string, description: CloudPRNT server URL to enter in the printer}
+        username: {type: string, maxLength: 30, description: 'The user name to enter in the printer, with serverUrl. The secret is only in PrinterCredentials.'}
     PrinterCredentials:
       type: object
       properties:

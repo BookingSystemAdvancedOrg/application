@@ -99,8 +99,8 @@ LEASE_SECONDS = 60
 BACKOFF_SECONDS = (15, 30, 60, 120)
 MAX_ATTEMPTS = 5
 JOB_TTL_DAYS = 30
-OFFLINE_SECONDS = 120        # no poll for this long: "Skrivaren svarar inte"
-SEEN_WRITE_SECONDS = 30      # lastSeenAt is written at most this often
+OFFLINE_SECONDS = 45         # no poll for this long: "Ej ansluten" (Booqy Console: api printers.py)
+SEEN_WRITE_SECONDS = 15      # lastSeenAt is written at most this often
 STUCK_SECONDS = 300          # a job waiting longer counts as stuck (sweep metric)
 TEST_SECONDS = 600           # an unprinted test print is dropped after this
 FAILED_SECONDS = 24 * 3600   # an open or FAILED job is closed after this
@@ -475,7 +475,8 @@ def update_device(tenant_id, location_id, device_id, changes, actor, now):
 
 def rotate_device(location_id, device_id, actor, now):
     """New secret; the MAC binding is cleared too, so a replaced printer can
-    take over the same entry. The old secret stops working at once."""
+    take over the same entry. The old secret stops working at once, so the
+    printer reads as not connected until it calls with the new one."""
     device = get_device(location_id, device_id)
     if is_sim(device):
         raise Conflict("simulated_printer")
@@ -484,7 +485,7 @@ def rotate_device(location_id, device_id, actor, now):
     _table().update_item(
         Key=_key(location_id, f"DEVICE#{device_id}"),
         UpdateExpression=("SET " + ", ".join(f"{k} = :{k}" for k in login)
-                          + ", rotatedAt = :now, rotatedBy = :by REMOVE mac"),
+                          + ", rotatedAt = :now, rotatedBy = :by REMOVE mac, lastSeenAt, statusCode"),
         ConditionExpression="attribute_exists(PK)",
         ExpressionAttributeValues={**{f":{k}": v for k, v in login.items()}, ":now": iso(now), ":by": actor},
     )
@@ -569,6 +570,7 @@ def device_view(device, now, server_url=None):
         if view["protocol"] == "epson":
             server_url = server_url.replace("/print/cloudprnt", "/print/epson")
         view["serverUrl"] = f"{server_url}/{device['deviceId']}"
+        view["username"] = username(device["deviceId"])  # with the URL: all but the secret
     return {k: v for k, v in view.items() if v is not None}
 
 

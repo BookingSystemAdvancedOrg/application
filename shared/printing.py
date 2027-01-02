@@ -102,6 +102,7 @@ JOB_TTL_DAYS = 30
 OFFLINE_SECONDS = 45         # no poll for this long: "Ej ansluten" (Booqy Console: api printers.py)
 SEEN_WRITE_SECONDS = 15      # lastSeenAt is written at most this often
 STUCK_SECONDS = 300          # a job waiting longer counts as stuck (sweep metric)
+WAITING_SECONDS = 90         # a job PENDING longer is shown to the restaurant ("waiting")
 TEST_SECONDS = 600           # an unprinted test print is dropped after this
 FAILED_SECONDS = 24 * 3600   # an open or FAILED job is closed after this
 DONE_GRACE_SECONDS = 3600    # unprinted auto job of a finished order is kept this long
@@ -560,10 +561,22 @@ def online(device, now):
     return bool(last) and (now - parse_iso(last)).total_seconds() < OFFLINE_SECONDS
 
 
+def fault(device):
+    """What a Star printer says is wrong in its poll ("410 Out of paper"):
+    "paper", "cover", "error" (any other 4xx or 5xx) or None. Epson sends no
+    status (statusCode "epson")."""
+    code = str((device or {}).get("statusCode") or "")[:3]
+    if not code.isdigit() or code[0] not in "45":
+        return None
+    return {"410": "paper", "420": "cover"}.get(code, "error")
+
+
 def device_view(device, now, server_url=None):
     view = {k: device.get(k) for k in ("deviceId", "name", "kind", "mac", "lastSeenAt", "statusCode", "createdAt")}
     view["protocol"] = device.get("protocol") or "star"
     view["online"] = online(device, now)
+    if view["online"]:
+        view["fault"] = fault(device)  # an old status says nothing about a silent printer
     if is_sim(device):
         view["simulated"] = True
     elif server_url:
@@ -854,14 +867,19 @@ def on_order_cancelled(order, now):
     return made
 
 
+def close_failed(location_id, source_id, now, *, ticket_sk=None):
+    """The FAILED jobs of an order (or of one ticket) are superseded by a reprint."""
+    for job in order_jobs(location_id, source_id):
+        if job.get("status") == FAILED and (not ticket_sk or job.get("ticketSk") == ticket_sk):
+            close_job(job, CANCELLED, now, expected=FAILED)
+
+
 def reprint(tenant_id, location_id, order_id, now, station_id=None):
     """"Skriv ut igen": the order's tickets (or one station's) again on
     their printers; failed jobs of the order are superseded. An order from
     before stations gets its tickets now, and one for later is released to
     the kitchen (only the station printed, when one is named)."""
-    for job in order_jobs(location_id, order_id):
-        if job.get("status") == FAILED:
-            close_job(job, CANCELLED, now, expected=FAILED)
+    close_failed(location_id, order_id, now)
     settings = get_settings(location_id)
     config = routing.get_config(location_id, settings["printerId"])
     tickets = routing.source_tickets(location_id, order_id)
@@ -1046,23 +1064,31 @@ def summary(location_id, settings, devices, now):
     printer = next((d for d in devices if d.get("deviceId") == settings.get("printerId")), None)
     jobs = [j for j in tidy(location_id, queue(location_id), settings, devices, now)
             if j.get("kind") != TEST and (j.get("printAt") or "") <= iso(now)]
+    connected = online(printer, now) if printer else False
+    sims = {d.get("deviceId") for d in devices if is_sim(d)}  # they never poll
     orders = {}
     for job in sorted(jobs, key=lambda j: j.get("createdAt") or ""):
         if job.get("orderId") and job.get("kind") != CANCEL:
             orders[job["orderId"]] = job["status"]
-    return {
+    out = {
         "autoPrint": settings.get("autoPrint", False),
         "printerConfigured": printer is not None,
         "printerCount": len(devices),
         "setupSkipped": bool(settings.get("setupSkipped")),
-        "online": online(printer, now) if printer else False,
+        "online": connected,
         "lastSeenAt": (printer or {}).get("lastSeenAt"),
         "unprinted": sum(1 for j in jobs if j["status"] in (PENDING, PRINTING)),
+        "waiting": sum(1 for j in jobs if j["status"] == PENDING and j.get("deviceId") not in sims
+                       and _age(j, now) > WAITING_SECONDS),
         "failed": sum(1 for j in jobs if j["status"] == FAILED),
         "orders": orders,
         "offline": [d.get("name") for d in devices if not online(d, now)],
         "tickets": order_tickets(location_id, now),
     }
+    reason = fault(printer) if connected else None
+    if reason:
+        out["reason"] = reason
+    return out
 
 
 def order_tickets(location_id, now):

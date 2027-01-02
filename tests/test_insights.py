@@ -277,6 +277,27 @@ def test_refunds_are_taken_off_dish_catering_and_fee_figures():
     assert s["cateringRevenue"] == 380000 and s["revenue"] == 395000
 
 
+def test_lunch_and_dinner_leave_catering_money_out():
+    row = build(
+        orders=[order("2026-10-20T10:00:00Z", 10000, [line("a", "Pasta", 1, 10000)]),
+                order("2026-10-20T17:00:00Z", 20000, [line("a", "Pasta", 2, 20000)])],
+        catering=[{"createdAt": "2026-10-10T08:00:00Z", "status": "delivered", "deliveryDate": DAY,
+                   "offer": {"totals": {"total": 1000000}}}],
+    )
+    assert ins.summarize([row])["revenue"] == 1030000
+    for service, orders_only in (("lunch", 10000), ("dinner", 20000)):
+        s = ins.summarize([row], service=service)
+        assert (s["revenue"], s["cateringRevenue"], s["catering"]["cateringRevenue"]) == (orders_only, 0, 0)
+        assert (s["byDay"][0]["revenue"], s["byDay"][0]["cateringRevenue"]) == (orders_only, 0)
+        assert s["catering"]["delivered"] == 1 and s["catering"]["avgCatering"] is None
+
+
+def test_an_order_paid_too_late_is_no_revenue():
+    row = build(orders=[order("2026-10-20T10:00:00Z", 30000, [line("a", "Pasta", 1, 30000)], status="confirmed",
+                              paidLate=True)])
+    assert row["o"] == {} and row["d"] == {}
+
+
 def test_an_order_for_later_counts_at_its_pickup_hour_and_from_the_kitchens_start():
     later = dict(mode="pickup", pickupAt="2026-10-20T16:00:00Z", readyEstimate="2026-10-20T16:00:00Z", prepMinutes=20,
                  confirmedAt="2026-10-20T08:01:00Z")

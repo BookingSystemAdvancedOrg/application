@@ -38,6 +38,7 @@ TRIGGER:
       PUT    /locations/{locationId}/print/tickets/{src}/{station}        {status}: sent|preparing|ready,
                                                                or served (a ready table order ticket)
       POST   /locations/{locationId}/print/tickets/{src}/{station}/print  the ticket again on its printers
+                                                               (its FAILED jobs are closed)
 
 PURPOSE:
     Creates and manages kitchen print jobs (shared/printing.py); the printer
@@ -329,6 +330,8 @@ def _route(event, method, location_id, ctx):
             jobs = p.ticket_jobs(ctx.tenant_id, location_id, ticket, config, now, copy=True)
             if not jobs:
                 raise p.Conflict("no_printer")
+            # Only now: without a printer the failure stays on the screen.
+            p.close_failed(location_id, parts[1], now, ticket_sk=ticket["SK"])
             return http.respond(202, {"jobIds": [p.job_token(j["SK"]) for j in jobs]})
         allow = "POST"
     else:

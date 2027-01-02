@@ -3789,6 +3789,7 @@ paths:
             type: string
             enum: [all, lunch, dinner]
             default: all
+          description: Catering has no lunch or dinner; with one of them its money is left out of revenue, cateringRevenue and byDay.
         - name: channel
           in: query
           required: false
@@ -10060,6 +10061,7 @@ components:
         mac: {type: string}
         lastSeenAt: {type: string, format: date-time, description: Missing until the printer has called with its current secret.}
         statusCode: {type: string}
+        fault: {type: string, enum: [paper, cover, error], description: 'What a connected Star printer reports as wrong: out of paper (410), cover open (420) or another 4xx/5xx status. Absent when fine, not connected or Epson.'}
         createdAt: {type: string, format: date-time}
         online: {type: boolean, description: 'The printer called within the last 45 seconds. Always true for a simulated printer.'}
         protocol: {type: string, enum: [star, epson, sim]}
@@ -10082,7 +10084,9 @@ components:
         setupSkipped: {type: boolean, description: '"Inga skrivare än" was chosen; the step stays open.'}
         online: {type: boolean}
         lastSeenAt: {type: string, format: date-time}
+        reason: {type: string, enum: [paper, cover, error], description: 'The order printer''s fault (Printer.fault); absent when it has none.'}
         unprinted: {type: integer}
+        waiting: {type: integer, description: Due jobs of any printer that have been PENDING for more than 90 seconds.}
         failed: {type: integer}
         orders:
           type: object

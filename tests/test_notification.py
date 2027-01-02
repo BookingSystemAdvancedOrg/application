@@ -155,7 +155,8 @@ def test_online_booking_confirms_to_guest_and_tells_the_restaurant(env):
     assert staff["Message"]["Subject"]["Data"].startswith("Ny bokning 2026-09-20 18:00")
     assert staff["ReplyToAddresses"] == []
     staff_text = staff["Message"]["Body"]["Text"]["Data"]
-    assert "https://admin.example.se/bokningar?date=2026-09-20" in staff_text
+    assert "Se bokningarna den dagen: https://admin.example.se/bokningar?datum=2026-09-20" in staff_text
+    assert "bokning=" not in staff_text  # the number of locations is unknown here (locationCount 0)
     # Data minimisation: no guest contact details or free text in the shared inbox.
     assert "anna@example.se" not in staff_text and "+46701234567" not in staff_text
     (sms,) = sns.calls
@@ -163,6 +164,22 @@ def test_online_booking_confirms_to_guest_and_tells_the_restaurant(env):
     assert sms["Message"].startswith("Roma Södermalm: Hej Anna! Ditt bord är bokat")
     assert "/bokning/" in sms["Message"]
     assert sms["MessageAttributes"]["AWS.SNS.SMS.SenderID"]["StringValue"] == "Roma"
+
+
+@pytest.mark.parametrize("count, expected", [
+    (1, "Öppna bokningen: https://admin.example.se/bokningar?datum=2026-09-20&bokning=" + "a" * 32),
+    # Admin would look the booking up in whichever location is picked there: open the day only.
+    (2, "Se bokningarna den dagen (välj Södermalm i admin): https://admin.example.se/bokningar?datum=2026-09-20"),
+])
+def test_staff_email_links_to_what_admin_can_open(env, count, expected):
+    module, ses, _ = env
+    boto3.resource("dynamodb", region_name=REGION).Table(TENANT_TABLE).update_item(
+        Key={"PK": f"TENANT#{TENANT_A}", "SK": "PROFILE"},
+        UpdateExpression="SET locationCount = :n", ExpressionAttributeValues={":n": count})
+    shared_tenant.reset_caches()
+    run(module, record(booking(), event_name="INSERT"))
+    (staff,) = [c for c in ses.calls if c["Destination"]["ToAddresses"] == ["soder@roma.se"]]
+    assert staff["Message"]["Body"]["Text"]["Data"].splitlines()[-1] == expected
 
 
 def test_staff_email_flags_a_guest_message_without_quoting_it(env):

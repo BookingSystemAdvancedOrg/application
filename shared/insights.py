@@ -317,6 +317,8 @@ def _order(row, item, tz):
     # partly_refunded (owner refund of part of a kept order): still an order, revenue less the refund
     if item.get("paymentStatus") not in ("paid", "partly_refunded") or item.get("status") in NOT_AN_ORDER:
         return
+    if item.get("paidLate"):
+        return  # paid after its day (shared/order_payments.py): never cooked, the money goes back
     created, pickup = _parse_iso(item.get("createdAt")), _parse_iso(item.get("pickupAt"))
     if not created:
         return
@@ -461,7 +463,8 @@ def in_service(hour, service, split):
 def summarize(rows, *, service="all", channel="all", splits=None, compare_dishes=None):
     """Figures for a set of rows (any locations and days). `splits` is
     {locationId: lunch-until hour}. The channel filter applies to the
-    booking figures only (orders, catering and visits have no source)."""
+    booking figures only (orders, catering and visits have no source). With
+    a service, catering money is left out (revenue, cateringRevenue, byDay)."""
     splits = splits or {}
     t = {k: 0 for k in ("bookings", "guests", "arrived", "noShows", "cancelled", "lateCancels", "cardOnFile",
                         "seats", "feesCharged", "feeCount", "feesFailed", "feesRefunded", "bookedMin", "openMin",
@@ -588,10 +591,12 @@ def summarize(rows, *, service="all", channel="all", splits=None, compare_dishes
         catering["offers"] += _int(c.get("offers"))
         catering["won"] += _int(c.get("won"))
         catering["delivered"] += _int(c.get("del"))
-        catering["cateringRevenue"] += _int(c.get("rev"))
+        # Catering has no lunch or dinner: its money only counts for the whole day.
+        catering_rev = _int(c.get("rev")) if service == "all" else 0
+        catering["cateringRevenue"] += catering_rev
         catering["replyH"] += _int(c.get("replyH"))
         catering["replyN"] += _int(c.get("replyN"))
-        point["cateringRevenue"] += _int(c.get("rev"))
+        point["cateringRevenue"] += catering_rev
         m = row.get("m") or {}
         for field in web:
             web[field] += _int(m.get(field))
@@ -637,7 +642,7 @@ def summarize(rows, *, service="all", channel="all", splits=None, compare_dishes
     replies = catering.pop("replyH"), catering.pop("replyN")
     catering["replyHours"] = round(replies[0] / replies[1], 1) if replies[1] else None
     catering["conversionPct"] = _pct(catering["won"], catering["offers"])
-    catering["avgCatering"] = round(catering["cateringRevenue"] / catering["delivered"]) if catering["delivered"] else None
+    catering["avgCatering"] = round(catering["cateringRevenue"] / catering["delivered"]) if catering["delivered"] and service == "all" else None
     web["conversionPct"] = _pct(web["bookings"] + web["orders"] + web["catering"], web["visits"])
     channels = sorted(web_channels.values(), key=lambda c: (-c["visits"], c["channel"]))
     for ch in channels:

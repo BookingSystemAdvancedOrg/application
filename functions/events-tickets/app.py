@@ -92,7 +92,7 @@ import boto3
 from boto3.dynamodb.conditions import Key
 from botocore.exceptions import BotoCoreError, ClientError
 
-from shared import bot_check, console_invoke, dynamo, events, http, orders, request_guard, site, tenant
+from shared import bot_check, console_invoke, dynamo, events, http, messages, orders, request_guard, site, tenant
 from shared import payment_methods as pm
 from shared import reservations
 from shared import stripe_client as stripe
@@ -215,6 +215,10 @@ def _notify(tenant_id, location_id, kind, to, subject, text, reply_to="location"
         raise NotificationUnavailable(f"notification invoke returned {(resp or {}).get('StatusCode')}")
 
 
+def _restaurant(tenant_id, location):
+    return messages.restaurant_name(tenant.get_tenant(tenant_id), location)
+
+
 def _site_link(tenant_id, path, token):
     tenant_row = tenant.get_tenant(tenant_id) or {}
     base, slug = site.base(tenant_id, tenant_row)
@@ -228,7 +232,7 @@ def _send_tickets(tenant_id, order, event_row, occ, location):
     so a failure here never fails the purchase or the webhook."""
     if order.get("ticketsSentAt") or not order.get("buyerEmail"):
         return True
-    name = (location.get("name") or "restaurangen").strip()
+    name = _restaurant(tenant_id, location)
     link = _site_link(tenant_id, "/biljett", qr.token("o", tenant_id, order["orderId"]))
     count = int(order["qty"])
     text = (f"Hej {order.get('buyerName') or ''}!\n\nTack för ditt köp. Här är "
@@ -915,7 +919,9 @@ def _run_job(tenant_id, job_id, *, limit=JOB_BATCH, time_left=None):
     notified = 0
     if not remaining and not stopped:  # refunded in our books: buyers hear now, whatever Stripe still owes
         notified = _notify_cancelled(tenant_id, job)
-    done = not remaining and not unfinished and not stopped and not _unnotified(tenant_id, job)
+        _notify_holders(tenant_id, job)
+    done = not remaining and not unfinished and not stopped and not _unnotified(tenant_id, job) \
+        and not _untold_holders(tenant_id, job)
     expr = "SET counts.failed = :f, counts.notified = counts.notified + :n, done = :d"
     values = {":f": unfinished, ":n": notified, ":d": done}  # failed = Stripe refunds still owed after this run
     if done:
@@ -937,6 +943,47 @@ def _unnotified(tenant_id, job):
             if o.get("buyerEmail") and o.get("cancelNotifiedJob") != job["jobId"] and int(o["amountOre"]) >= 0]
 
 
+def _untold_holders(tenant_id, job):
+    """Accepted gifts whose ticket this job refunded and whose holder is not
+    e-mailed yet: (ticket, transfer). An erased guest has no address left."""
+    out = []
+    for order in _orders_of_occurrence(tenant_id, job["occurrenceId"]):
+        for t in et.tickets_of_order(tenant_id, order):
+            if not t.get("giftedFrom") or t.get("status") != "refunded" \
+                    or not (t.get("refundTxId") or "").startswith("cancel-"):
+                continue
+            for row in et.transfers_of_ticket(tenant_id, t["giftedFrom"]):  # the gift was made on the old ticket
+                transfer = et.get(et.transfer_key(tenant_id, row["GSI1SK"])) or {}
+                if transfer.get("newTicketId") == t["ticketId"] and transfer.get("toEmail") \
+                        and transfer.get("cancelNotifiedJob") != job["jobId"]:
+                    out.append((t, transfer))
+    return out
+
+
+def _notify_holders(tenant_id, job):
+    """The guest who holds a gifted ticket hears too, without amounts: the money goes to the buyer."""
+    untold = _untold_holders(tenant_id, job)
+    if not untold:
+        return
+    ev = et.get(et.event_key(tenant_id, job["eventId"])) or {}
+    location = tenant.get_location(tenant_id, job["locationId"]) or {}
+    occ_start = et.from_compact(job["occurrenceId"][len(job["eventId"]) + 1:])
+    for ticket, transfer in untold:
+        text = (f"Hej {ticket.get('holderName') or ''}!\n\n{ev.get('title', 'Evenemanget')} på "
+                f"{_restaurant(tenant_id, location)} "
+                f"{_when(et.iso(occ_start), location) if occ_start else ''} är tyvärr inställt.\n\n"
+                + (f"{job['message']}\n\n" if job.get("message") else "")
+                + "Biljetten du fick gäller inte längre. Pengarna går tillbaka till den som köpte den.\n")
+        try:
+            _notify(tenant_id, job["locationId"], "events-tickets.cancelled", transfer["toEmail"],
+                    f"Inställt: {ev.get('title', 'evenemang')}", text)
+        except NotificationUnavailable:
+            continue
+        et.table().update_item(Key=et.transfer_key(tenant_id, transfer["transferId"]),
+                               UpdateExpression="SET cancelNotifiedJob = :j",
+                               ExpressionAttributeValues={":j": job["jobId"]})
+
+
 def _notify_cancelled(tenant_id, job):
     ev = et.get(et.event_key(tenant_id, job["eventId"])) or {}
     location = tenant.get_location(tenant_id, job["locationId"]) or {}
@@ -956,7 +1003,7 @@ def _notify_cancelled(tenant_id, job):
             else:
                 refunded_now += int(t.get("priceOre") or 0)
         text = (f"Hej {order.get('buyerName') or ''}!\n\n{ev.get('title', 'Evenemanget')} på "
-                f"{(location.get('name') or 'restaurangen').strip()} "
+                f"{_restaurant(tenant_id, location)} "
                 f"{_when(et.iso(occ_start), location) if occ_start else ''} är tyvärr inställt.\n\n"
                 + (f"{job['message']}\n\n" if job.get("message") else "")
                 + (f"Vi har återbetalat {_kr(refunded_now)} till kortet du betalade med. Det kan ta "
@@ -2053,8 +2100,9 @@ def _issue_resale(tenant_id, order, intent, ev, occ, late, at, retry=True):
         refund.update(et.refund_gsi(tenant_id, refund["txId"], et.iso(at)))
         refunds.append(refund)
         items.append(_put(refund))
-        group = per_seller.setdefault(seller["orderId"], {"order": seller, "count": 0, "ore": 0})
+        group = per_seller.setdefault(seller["orderId"], {"order": seller, "count": 0, "ore": 0, "gifted": 0})
         group["count"] += 1
+        group["gifted"] += bool(ticket.get("giftedFrom"))
         group["ore"] += price
     for group in per_seller.values():  # one update per seller order, however many of its tickets sold
         seller = group["order"]
@@ -2096,7 +2144,7 @@ def _issue_resale(tenant_id, order, intent, ev, occ, late, at, retry=True):
     location = tenant.get_location(tenant_id, order["locationId"]) or {}
     _send_tickets(tenant_id, paid, ev, occ, location)
     for group in per_seller.values():
-        _notify_seller(tenant_id, group["order"], group["count"], group["ore"], ev)
+        _notify_seller(tenant_id, group["order"], group["count"], group["gifted"], group["ore"], ev)
     for refund in refunds:  # the seller's Stripe refund now; a failure is retried by the sweep (REFUNDS row)
         try:
             _stripe_refund(tenant_id, refund)
@@ -2114,16 +2162,27 @@ def _resale_failed(tenant_id, order, intent, late):
     return result
 
 
-def _notify_seller(tenant_id, seller, count, ore, ev):
+def _notify_seller(tenant_id, seller, count, gifted, ore, ev):
+    """To the buyer, whose card gets the money, also when the holder they gave the ticket to sold it."""
     if not seller.get("buyerEmail"):
         return
+    title = ev.get("title", "evenemanget")
+    if gifted and gifted == count:
+        subject = "En biljett du gav bort är såld" if count == 1 else "Biljetter du gav bort är sålda"
+        sold = (f"{'En biljett' if count == 1 else f'{count} biljetter'} du gav bort till {title} "
+                f"{'är såld' if count == 1 else 'är sålda'} vidare")
+    else:
+        subject = "Din biljett är såld"
+        sold = (f"Din biljett till {title} är såld vidare" if count == 1 else
+                f"{count} av dina biljetter till {title} är sålda vidare"
+                + (f", {gifted} av dem hade du gett bort" if gifted else ""))
     try:
         _notify(tenant_id, seller["locationId"], "events-tickets.refunded", seller["buyerEmail"],
-                "Din biljett är såld",
+                subject,
                 f"Hej {seller.get('buyerName') or ''}!\n\n"
-                f"{'Din biljett' if count == 1 else f'{count} av dina biljetter'} till {ev.get('title', 'evenemanget')} "
-                f"är såld vidare. {_kr(ore)} återbetalas till kortet du betalade med; det kan ta några bankdagar "
-                "innan pengarna syns. Den sålda biljetten gäller inte längre.\n")
+                f"{sold}. {_kr(ore)} återbetalas till kortet du betalade med; det kan ta några bankdagar "
+                f"innan pengarna syns. {'Den sålda biljetten' if count == 1 else 'De sålda biljetterna'} "
+                "gäller inte längre.\n")
     except NotificationUnavailable as exc:
         logger.warning(json.dumps({"route": "resale", "notification": str(exc)}))
 
@@ -2231,6 +2290,8 @@ def ticket_page(event):
     for t in tickets:
         view = et.ticket_view(t)
         view["priceOre"] = int(t.get("priceOre") or 0)
+        if t.get("giftedFrom"):
+            view["gifted"] = True  # the refund of a sale or a cancellation goes to the buyer, not this holder
         if t["status"] == "valid":
             view["qr"] = qr.payload(tenant_id, t["occurrenceId"], t["ticketId"])
         if t.get("pendingTransferId"):
@@ -2360,7 +2421,7 @@ def create_transfer(event):
         _notify(tenant_id, ticket["locationId"], "events-tickets.transfer", to,
                 f"En biljett till {ev.get('title', 'ett evenemang')}",
                 f"Hej!\n\n{order.get('buyerName') or 'Någon'} ger dig en biljett ({ticket.get('typeName', '')}) till "
-                f"{ev.get('title', '')} på {(location.get('name') or 'restaurangen').strip()}, "
+                f"{ev.get('title', '')} på {_restaurant(tenant_id, location)}, "
                 f"{_when(occ['startAt'], location)}.\n\n"
                 + (f"Ta emot biljetten här: {link}\n" if link else ""))
     except NotificationUnavailable as exc:

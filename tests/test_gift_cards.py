@@ -1290,3 +1290,15 @@ def test_reserve_after_the_debit_was_given_back_is_refused(env):
     hook(env, "checkout.giftcard", op="reverse", **order)
     assert hook(env, "checkout.giftcard", op="reserve", code=code, totalOre=10000, **order) == {
         "ok": False, "status": 409, "code": "changed_retry"}
+
+
+def test_the_code_mail_names_the_restaurant_and_the_location(env):
+    env.res.Table(TENANT_TABLE).update_item(
+        Key={"PK": f"TENANT#{TENANT_A}", "SK": "PROFILE"}, UpdateExpression="SET #n = :n",
+        ExpressionAttributeNames={"#n": "name"}, ExpressionAttributeValues={":n": "Bistro Linnea"})
+    shared_tenant.reset_caches()
+    issue(env)
+    location = shared_tenant.get_location(TENANT_A, LOC_A)["name"]
+    notice = env.mail.calls[-1]["notice"]
+    assert notice["subject"] == f"Presentkort till Bistro Linnea {location}"
+    assert f"presentkort till Bistro Linnea {location}." in notice["text"]

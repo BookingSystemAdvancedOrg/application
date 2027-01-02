@@ -49,7 +49,7 @@ import boto3
 from botocore.exceptions import BotoCoreError, ClientError
 
 from shared import availability, booking_rules, dynamo, events, guarantee, http, manage_link, request_guard, site, tenant
-from shared import bot_check, console_invoke, link_sms, table_names
+from shared import bot_check, console_invoke, link_sms, messages, table_names
 from shared import reservations as r
 from shared.features import waitlist as wl
 from shared import super_access
@@ -91,8 +91,8 @@ def _site_link(tenant_id, tenant_row, token):
     return f"{site.page(base, slug, '/ko')}#{token}" if base else None
 
 
-def _text(kind, entry, location, link):
-    name = (location.get("name") or "restaurangen").strip()
+def _text(kind, entry, tenant_row, location, link):
+    name = messages.restaurant_name(tenant_row, location)
     if kind == "joined":
         return f"Du står i kö hos {name}. Vi skickar ett sms när ditt bord är klart." + (f" Se din plats: {link}"
                                                                                            if link else "")
@@ -126,7 +126,7 @@ def _notify(ctx_tenant, entry, location, kind):
     link = _site_link(entry["tenantId"], ctx_tenant, wl.token_for(entry["locationId"], entry["date"],
                                                                   entry["entryId"]))
     result, _reason, maybe_sent = link_sms.send(
-        entry["tenantId"], entry["locationId"], entry["phone"], _text(kind, updated, location, link),
+        entry["tenantId"], entry["locationId"], entry["phone"], _text(kind, updated, ctx_tenant, location, link),
         reservation_id=entry["entryId"], email=entry.get("email"), kind=f"waitlist.{kind}", reply_to="location")
     if result == "sent":
         field, value = "sentAt", wl.iso(wl.now())

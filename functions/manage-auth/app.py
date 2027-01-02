@@ -304,10 +304,10 @@ def _secret_hash(username):
     return base64.b64encode(digest).decode("ascii")
 
 
-def _auth_error_response(status_code, message, headers=None):
+def _auth_error_response(status_code, message, headers=None, code=None):
     return json_response(
         status_code,
-        {"error": message},
+        {"error": message, **({"code": code} if code else {})},
         headers={"Cache-Control": "no-store", **(headers or {})},
     )
 
@@ -332,12 +332,15 @@ def _cognito_error_response(exc):
             "account_disabled",
         )
 
+    # The invitation's temporary password is older than it lives (7 days):
+    # the same answer as a wrong password, plus a code the admin app explains.
+    expired = error_code == "NotAuthorizedException" and "temporary password has expired" in message.lower()
     status_code, message = _COGNITO_ERROR_MAPPING.get(
         error_code,
         _DEFAULT_COGNITO_ERROR,
     )
 
-    return _auth_error_response(status_code, message)
+    return _auth_error_response(status_code, message, code="invite_expired" if expired else None)
 
 
 def _cookie_mode(event):

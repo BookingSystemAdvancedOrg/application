@@ -942,3 +942,34 @@ def test_campaign_delete_loses_a_race_with_a_send_as_409(env, monkeypatch):
     out = admin(fn, "DELETE", path)
     assert out["statusCode"] == 409 and body_of(out)["error"] == "campaign_not_draft"
     assert env.table.get_item(Key=key)["Item"]["status"] == "queued"
+
+
+def test_a_company_name_is_not_the_sender_but_stays_in_the_footer_and_consent(env):
+    boto3.resource("dynamodb", region_name=REGION).Table("test-tenant").update_item(
+        Key={"PK": f"TENANT#{TENANT_A}", "SK": "PROFILE"}, UpdateExpression="SET #n = :n",
+        ExpressionAttributeNames={"#n": "name"}, ExpressionAttributeValues={":n": "Linnea Mat AB"})
+    shared_tenant.reset_caches()
+    make_subscribers(env, 1)
+    fn, sender, public = load("marketing"), load("marketing-send"), load("marketing-public")
+    where = shared_tenant.get_location(TENANT_A, LOC_A)["name"]
+    tpl, cmp = draft(env, fn)
+    admin(fn, "PUT", f"/marketing/campaigns/{cmp['campaignId']}",
+          {"name": "Höst 2026", "templateId": tpl["templateId"], "audience": {"type": "all", "locationId": LOC_A}})
+    admin(fn, "POST", f"/marketing/campaigns/{cmp['campaignId']}/send", {})
+    sender.handler({"source": "schedule"}, SimpleNamespace(get_remaining_time_in_millis=lambda: 120000))
+    (mail,) = outbox(env)
+    assert mail["subject"] == f"Hej Gäst0, höst på {where}" and mail["from"].startswith(where)
+    assert f"erbjudanden från Linnea Mat AB." in mail["text"]
+    assert mail["text"].count("Linnea Mat AB") == 2  # the consent sentence and the legal sender
+    # Without an audience location: the name without its company form.
+    assert body_of(admin(fn, "POST", "/marketing/preview", {"template": TEMPLATE}))["subject"].endswith("Linnea Mat")
+    save_offer(env, fn)
+    signup(public)
+    offer_mail = next(x for x in outbox(env) if x["to"] == "ny@example.se")
+    assert offer_mail["subject"] == f"Din rabattkod hos {where}: 15 %" and offer_mail["from"].startswith(where)
+    assert "Linnea Mat AB" in subscriber(env, "ny@example.se")["pendingConsent"]["text"]
+
+
+def test_the_miss_you_starter_reads_without_a_name():
+    (starter,) = [t for t in m.starter_templates() if t["name"] == "Vi saknar dig"]
+    assert starter["subject"] == "Länge sedan sist!"

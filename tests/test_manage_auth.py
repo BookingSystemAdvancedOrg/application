@@ -962,3 +962,22 @@ def test_forgot_and_reset_have_their_own_counters(app, guard):
         app.handler(auth_event("forgot-password", {"username": "staff@example.com"}, ip="203.0.113.5"), None)
 
     assert app.handler(auth_event("reset-password", RESET, ip="203.0.113.5"), None)["statusCode"] == 200
+
+
+def test_login_with_an_expired_temporary_password_says_the_invitation_expired(app):
+    cognito = Mock()
+    cognito.initiate_auth.side_effect = ClientError(
+        {"Error": {"Code": "NotAuthorizedException",
+                   "Message": "Temporary password has expired and must be reset by an administrator."}},
+        "InitiateAuth")
+    app._cognito_client = cognito
+    event = make_event(proxy="login")
+    event["body"] = json.dumps({"username": "staff@example.com", "password": "Correct123!"})
+
+    response = app.handler(event, None)
+
+    assert response["statusCode"] == 401
+    assert json.loads(response["body"]) == {"error": "invalid username or password", "code": "invite_expired"}
+    cognito.initiate_auth.side_effect = ClientError(
+        {"Error": {"Code": "NotAuthorizedException", "Message": "Incorrect username or password."}}, "InitiateAuth")
+    assert json.loads(app.handler(event, None)["body"])["code"] == "invalid_username_or_password"

@@ -43,7 +43,7 @@ from datetime import timedelta
 import boto3
 from botocore.exceptions import ClientError
 
-from shared import consent, dynamo, events, marketing, marketing_mail, tenant
+from shared import consent, dynamo, events, marketing, marketing_mail, messages, tenant
 from shared.features import google_business as gbp
 from shared.features import guest_crm as crm
 from shared import google_business as google_port
@@ -269,7 +269,7 @@ def send_review(job_ref: dict) -> str:
     if reason:
         return _skip(key, reason)
     # Anything that can fail without sending comes before the claim.
-    restaurant = (location.get("name") or tenant_row.get("name") or "restaurangen").strip()
+    restaurant = messages.restaurant_name(tenant_row, location)
     withdraw = consent.withdraw_link(os.environ.get("MARKETING_LINK_BASE", ""), tenant_id,
                                      **({"email": to} if channel == "email" else {"phone": to})) or ""
     subject, text, html_body, sms_text = _texts(restaurant, link["newReviewUri"], withdraw)

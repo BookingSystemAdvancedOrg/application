@@ -399,7 +399,7 @@ def starter_templates():
          "blocks": [{"type": "heading", "text": "Fira med oss"},
                     {"type": "text", "text": "Hej {förnamn}!\n\nBerätta här vad som händer: datum, tider och vad som ingår."},
                     {"type": "button", "label": "Boka bord", "destination": "book"}]},
-        {"key": "miss-you", "name": "Vi saknar dig", "subject": "Länge sedan, {förnamn}!",
+        {"key": "miss-you", "name": "Vi saknar dig", "subject": "Länge sedan sist!",
          "preheader": "Vi skulle bli glada att se dig igen",
          "blocks": [{"type": "heading", "text": "Vi saknar dig"},
                     {"type": "text", "text": "Hej {förnamn}!\n\nDet var ett tag sedan du var hos oss. Välkommen tillbaka!"},
@@ -543,8 +543,9 @@ def campaign_links(template, site_url, campaign_slug, campaign_id, extra_query=N
 
 
 def render_email(template, *, tenant_row, restaurant, values, menu_items, site_url, link_for,
-                 unsubscribe_url, postal_address=""):
-    """(subject, text, html) for one recipient.
+                 unsubscribe_url, postal_address="", legal_name=None):
+    """(subject, text, html) for one recipient. `restaurant` is the name guests
+    know; `legal_name` is the one the footer's consent sentence names.
 
     `link_for(index, url)` turns the index-th link into a tracked link (the
     click redirect) or returns it unchanged (preview, test send)."""
@@ -619,7 +620,7 @@ def render_email(template, *, tenant_row, restaurant, values, menu_items, site_u
             height = {"s": 8, "m": 20, "l": 36}[block.get("size", "m")]
             parts_html.append(f'<div style="height:{height}px;line-height:{height}px">&nbsp;</div>')
 
-    footer = (f"Du får det här mejlet för att du har sagt ja till erbjudanden från {restaurant}."
+    footer = (f"Du får det här mejlet för att du har sagt ja till erbjudanden från {legal_name or restaurant}."
               + (f" {postal_address}." if postal_address else ""))
     unsub_label = "Avsluta prenumerationen"
     text = "\n".join(parts_text + ["--", footer, f"{unsub_label}: {unsubscribe_url}"])

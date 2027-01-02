@@ -674,3 +674,22 @@ def test_the_webhook_issues_a_resale_while_the_sweep_reads_the_same_payment(env,
     assert env.api.handler({"job": "sweep"}, FakeContext(120_000))["failed"] == 0
     assert [c["key"] for c in env.stripe.refunds()] == [f"ticket-resale-{LISTING}"]  # the seller's money only
     assert order_row(env, BUYER)["status"] == "paid" and "lateRefundAt" not in order_row(env, BUYER)
+
+
+def test_the_buyer_is_told_when_the_ticket_they_gave_away_is_sold(env):
+    t1, _ = sold_with_resale(env)
+    assert call(env, "POST", "/public/tickets/{token}/transfers", params={"token": token_of(env)},
+                body={"transferId": "01GIFTAAAAAAAAAAAAAAAAAAAA", "ticketId": t1, "kind": "gift",
+                      "toEmail": "v@example.se"})[0] == 201
+    friend = call(env, "POST", "/public/ticket-transfers/{transferToken}/accept",
+                  params={"transferToken": qr.token("x", TENANT_A, "01GIFTAAAAAAAAAAAAAAAAAAAA")},
+                  body={"name": "Vän Vänsson"})[1]["ticketToken"]
+    gift_id = qr.read_token(friend)[2]
+    assert list_ticket(env, gift_id, token=friend)[0] == 201
+    assert buy_listed(env, [LISTING])[0] == 200 and pay(env, order_id=BUYER)["result"] == "issued"
+    (mail,) = [c["notice"] for c in env.mail.calls if c["notice"]["kind"] == "events-tickets.refunded"]
+    assert mail["to"] == "sara@example.se" and mail["subject"] == "En biljett du gav bort är såld"
+    assert "En biljett du gav bort till Vinmiddag är såld vidare." in mail["text"]
+    assert "kortet du betalade med" in mail["text"]
+    bought = next(t["ticketId"] for t in tickets(env) if t["orderId"] == BUYER)
+    assert "giftedFrom" not in ticket_row(env, bought)

@@ -883,3 +883,17 @@ def test_review_failure_around_the_claim_is_retried_never_done(env, monkeypatch,
                 fire(env)
     assert outbox() == []
     assert fire(env) == "sent" and len(outbox()) == 1
+
+
+def test_review_request_names_the_restaurant_and_the_location(env):
+    boto3.resource("dynamodb", region_name=REGION).Table("test-tenant").update_item(
+        Key={"PK": f"TENANT#{TENANT_A}", "SK": "PROFILE"}, UpdateExpression="SET #n = :n",
+        ExpressionAttributeNames={"#n": "name"}, ExpressionAttributeValues={":n": "Bistro Linnea"})
+    shared_tenant.reset_caches()
+    enable(env)
+    grant()
+    assert env.jobs.handler(bus_event(visit()))["result"] == "scheduled"
+    assert fire(env) == "sent"
+    location = shared_tenant.get_location(TENANT_A, LOC_A)["name"]
+    (mail,) = outbox()
+    assert mail["subject"] == f"Tack för besöket hos Bistro Linnea {location}"

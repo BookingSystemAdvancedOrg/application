@@ -15,6 +15,7 @@ from moto import mock_aws
 
 from shared import accounting, events
 from shared import stripe_client as stripe
+from shared import tenant as tenant_rows
 from shared.features import events_tickets as et
 from shared.features.events_tickets import qr, series
 from tenant_support import (LOC_A, LOC_A2, LOC_B, REGION, TENANT_A, TENANT_B, features_on, location_row,
@@ -2141,3 +2142,99 @@ def test_ticket_checkout_offers_only_card_swish_and_klarna(env, monkeypatch):
     assert intent["params"]["allowed_payment_method_types"] == ["card", "swish", "klarna"]
     assert "automatic_payment_methods" not in intent["params"]
     assert buy(env)[1]["methods"] == ["card", "swish"]
+
+
+# --- gifted tickets ------------------------------------------------------------------------------
+
+def give(e, token, ticket_id, transfer_id, to, name="Vän Vänsson"):
+    """Gives a ticket away and accepts it: the recipient's ticket token."""
+    assert call(e, "POST", "/public/tickets/{token}/transfers", params={"token": token},
+                body={"transferId": transfer_id, "ticketId": ticket_id, "kind": "gift", "toEmail": to})[0] == 201
+    status, out = call(e, "POST", "/public/ticket-transfers/{transferToken}/accept",
+                       params={"transferToken": qr.token("x", TENANT_A, transfer_id)}, body={"name": name})
+    assert status == 200
+    return out["ticketToken"]
+
+
+def cancel_mails(e):
+    return [c["notice"] for c in e.mail.calls if c["notice"]["kind"] == "events-tickets.cancelled"]
+
+
+def cancel_the_date(e):
+    assert call(e, "POST", OCC + "/cancel", params={"locationId": LOC_A, "eventId": E1, "occurrenceId": OCC1},
+                claims=OWNER_A, body={"jobId": "01JOBAAAAAAAAAAAAAAAAAAAAA", "version": 1,
+                                      "message": "Kocken är sjuk."})[0] == 202
+
+
+def test_the_ticket_page_says_a_ticket_was_a_gift(env):
+    sold(env)
+    first = sorted(t["ticketId"] for t in tickets(env))[0]
+    friend = give(env, token_of(env), first, "01TRANSFERAAAAAAAAAAAAAAAA", "van@example.se")
+    _, page = call(env, "GET", "/public/tickets/{token}", params={"token": friend})
+    assert page["tickets"][0]["gifted"] is True
+    _, page = call(env, "GET", "/public/tickets/{token}", params={"token": token_of(env)})
+    assert not any("gifted" in t for t in page["tickets"])
+
+
+def test_cancelling_a_date_tells_the_guest_holding_a_gift_of_a_gift(env):
+    sold(env)
+    first = sorted(t["ticketId"] for t in tickets(env))[0]
+    friend = give(env, token_of(env), first, "01TRANSFERAAAAAAAAAAAAAAAA", "van@example.se")
+    second = qr.read_token(friend)[2]
+    give(env, friend, second, "01TRANSFERBBBBBBBBBBBBBBBB", "sist@example.se", name="Sista Gästen")
+    cancel_the_date(env)
+    env.api.handler({"job": "sweep"})
+    mails = cancel_mails(env)
+    assert sorted(m["to"] for m in mails) == ["sara@example.se", "sist@example.se"]
+    (holder,) = [m for m in mails if m["to"] == "sist@example.se"]
+    assert holder["subject"] == "Inställt: Vinmiddag" and "Hej Sista Gästen!" in holder["text"]
+    assert "Kocken är sjuk." in holder["text"] and " kr" not in holder["text"]
+    env.api.handler({"job": "sweep"})
+    assert len(cancel_mails(env)) == 2
+
+
+def test_a_failed_mail_to_a_gift_holder_is_sent_by_a_later_sweep(env, monkeypatch):
+    sold(env)
+    first = sorted(t["ticketId"] for t in tickets(env))[0]
+    give(env, token_of(env), first, "01TRANSFERAAAAAAAAAAAAAAAA", "van@example.se")
+    real = env.api._notify
+
+    def down(tenant_id, location_id, kind, to, *rest, **kw):
+        if to == "van@example.se":
+            raise env.api.NotificationUnavailable("down")
+        return real(tenant_id, location_id, kind, to, *rest, **kw)
+    monkeypatch.setattr(env.api, "_notify", down)
+    cancel_the_date(env)
+    env.api.handler({"job": "sweep"})
+    jp = {"locationId": LOC_A, "jobId": "01JOBAAAAAAAAAAAAAAAAAAAAA"}
+    assert call(env, "GET", L + "/jobs/{jobId}", params=jp, claims=OWNER_A)[1]["done"] is False
+    monkeypatch.setattr(env.api, "_notify", real)
+    env.api.handler({"job": "sweep"})
+    assert call(env, "GET", L + "/jobs/{jobId}", params=jp, claims=OWNER_A)[1]["done"] is True
+    assert sorted(m["to"] for m in cancel_mails(env)) == ["sara@example.se", "van@example.se"]
+
+
+def test_an_erased_gift_holder_is_not_mailed(env):
+    sold(env)
+    first = sorted(t["ticketId"] for t in tickets(env))[0]
+    give(env, token_of(env), first, "01TRANSFERAAAAAAAAAAAAAAAA", "van@example.se")
+    env.api.handler({"hook": "privacy.erase", "hookVersion": 1, "tenantId": TENANT_A, "email": "van@example.se"})
+    cancel_the_date(env)
+    env.api.handler({"job": "sweep"})
+    assert [m["to"] for m in cancel_mails(env)] == ["sara@example.se"]
+    jp = {"locationId": LOC_A, "jobId": "01JOBAAAAAAAAAAAAAAAAAAAAA"}
+    assert call(env, "GET", L + "/jobs/{jobId}", params=jp, claims=OWNER_A)[1]["done"] is True
+
+
+def test_guest_mails_name_the_restaurant_not_only_the_location(env):
+    boto3.resource("dynamodb", region_name=REGION).Table("test-tenant").update_item(
+        Key={"PK": f"TENANT#{TENANT_A}", "SK": "PROFILE"}, UpdateExpression="SET #n = :n",
+        ExpressionAttributeNames={"#n": "name"}, ExpressionAttributeValues={":n": "Bistro Linnea"})
+    tenant_rows.reset_caches()
+    sold(env)
+    first = sorted(t["ticketId"] for t in tickets(env))[0]
+    give(env, token_of(env), first, "01TRANSFERAAAAAAAAAAAAAAAA", "van@example.se")
+    cancel_the_date(env)
+    env.api.handler({"job": "sweep"})
+    texts = [c["notice"]["text"] for c in env.mail.calls]
+    assert len(texts) == 4 and all("Bistro Linnea " in text for text in texts)

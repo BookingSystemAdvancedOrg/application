@@ -65,7 +65,7 @@ from decimal import Decimal
 from boto3.dynamodb.conditions import Key
 from botocore.exceptions import BotoCoreError, ClientError
 
-from shared import dynamo, feature_hooks, http, marketing as m, marketing_mail, site, tenant
+from shared import dynamo, feature_hooks, http, marketing as m, marketing_mail, messages, site, tenant
 from shared import marketing_offer as offer
 from shared import menu as menu_rules
 from shared import super_access
@@ -293,12 +293,16 @@ def _dishes(ctx, template, at=None):
     return out
 
 
-def _sender_snapshot(ctx, template, at=None):
+def _sender_snapshot(ctx, template, at=None, location_id=None):
+    # The campaign's audience location names the sender. Without one: the brand
+    # (this role may not list the restaurant's locations).
+    location = tenant.get_location(ctx.tenant_id, location_id) if location_id else None
     base, slug = site.base(ctx.tenant_id, ctx.tenant)
     branding = ctx.tenant.get("branding") or {}
     return {
         "template": template,
-        "restaurant": ctx.tenant.get("name") or "Restaurangen",
+        "restaurant": messages.restaurant_name(ctx.tenant, location),
+        "legalName": ctx.tenant.get("name"),
         "branding": {k: branding.get(k) for k in ("primaryColor", "logoUrl") if branding.get(k)},
         "dishes": _dishes(ctx, template, at),
         "siteUrl": base,
@@ -314,7 +318,7 @@ def _render(snapshot, links, *, name="", unsubscribe_url="#"):
         snapshot["template"], tenant_row={"branding": snapshot["branding"]}, restaurant=snapshot["restaurant"],
         values=values, menu_items=snapshot["dishes"], site_url=snapshot["siteUrl"],
         link_for=lambda i, url: links[i] if i < len(links) else url, unsubscribe_url=unsubscribe_url,
-        postal_address=snapshot["postalAddress"])
+        postal_address=snapshot["postalAddress"], legal_name=snapshot["legalName"])
 
 
 def _with_sample_code(template, discount):
@@ -450,7 +454,7 @@ def _campaign_action(ctx, campaign, action, event):
         if not m.valid_email(to):
             raise ValueError("your account has no email address to send a test to")
         template = _with_sample_code(_frozen_template(ctx, campaign), campaign.get("discount"))
-        snapshot = _sender_snapshot(ctx, template)
+        snapshot = _sender_snapshot(ctx, template, location_id=campaign["audience"].get("locationId"))
         links = m.campaign_links(template, snapshot["siteUrl"], m.slug(campaign["name"]), campaign["campaignId"],
                                  snapshot["siteQuery"])
         subject, text, html_body = _render(snapshot, links, name=profile.get("name") or "")
@@ -475,7 +479,7 @@ def _campaign_action(ctx, campaign, action, event):
         discount = campaign.get("discount")
         if discount:
             offer.check_campaign_claims(template, template["subject"], int(discount["percent"]))
-        snapshot = _sender_snapshot(ctx, template, when)
+        snapshot = _sender_snapshot(ctx, template, when, campaign["audience"].get("locationId"))
         if discount:
             # Frozen with the content: marketing-send issues each recipient's code from this.
             snapshot["discount"] = {k: int(discount[k]) for k in ("percent", "minOrderOre", "validDays")}

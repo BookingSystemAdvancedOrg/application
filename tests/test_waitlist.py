@@ -633,3 +633,13 @@ def test_expiry_job_and_hooks_still_run_in_prod_with_the_dev_twin_entry(env, mon
     purged = env.api.handler({"hook": "tenant.purge", "tenantId": TENANT_A, "locationIds": [LOC_A, LOC_A2],
                               "round": 1})
     assert purged["done"] and env.res.Table(WAITLIST_TABLE).scan()["Items"] == []
+
+
+def test_the_sms_names_the_restaurant_and_the_location(env):
+    env.res.Table(TENANT_TABLE).update_item(
+        Key={"PK": f"TENANT#{TENANT_A}", "SK": "PROFILE"}, UpdateExpression="SET #n = :n",
+        ExpressionAttributeNames={"#n": "name"}, ExpressionAttributeValues={":n": "Bistro Linnea"})
+    shared_tenant.reset_caches()
+    settings(env)
+    assert walk_in(env)[0] == 201
+    assert env.sms.calls[-1]["notice"]["text"].startswith("Du står i kö hos Bistro Linnea Restaurang loc-a-1.")

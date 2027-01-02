@@ -236,7 +236,7 @@ def _deliver(table, campaign, subscriber):
             template, tenant_row={"branding": snapshot.get("branding") or {}},
             restaurant=snapshot.get("restaurant") or "", values=values, menu_items=snapshot.get("dishes") or {},
             site_url=snapshot.get("siteUrl"), link_for=link_for, unsubscribe_url=unsubscribe_url,
-            postal_address=snapshot.get("postalAddress") or "")
+            postal_address=snapshot.get("postalAddress") or "", legal_name=snapshot.get("legalName"))
     except Exception as exc:  # link key, rendering: nothing was sent
         raise NotSent(str(exc)) from exc
     try:

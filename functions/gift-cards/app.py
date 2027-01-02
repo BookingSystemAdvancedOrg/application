@@ -50,7 +50,7 @@ import boto3
 from boto3.dynamodb.conditions import Key
 from botocore.exceptions import BotoCoreError, ClientError
 
-from shared import bot_check, console_invoke, dynamo, events, http, orders, request_guard, tenant
+from shared import bot_check, console_invoke, dynamo, events, http, messages, orders, request_guard, tenant
 from shared import payment_methods as pm
 from shared import stripe_client as stripe
 from shared.features import gift_cards as gc
@@ -127,7 +127,7 @@ def _notify(tenant_id, location_id, kind, to, subject, text, reply_to="location"
 
 
 def _send_code(card, code, location, *, kind, to):
-    name = (location.get("name") or "restaurangen").strip()
+    name = messages.restaurant_name(tenant.get_tenant(card["tenantId"]), location)
     who = f"Hej {card['recipientName']}!" if card.get("recipientName") else "Hej!"
     text = (f"{who}\n\nHär är ditt presentkort till {name}.\n\nKod: {gc.display_code(code)}\n"
             f"Värde: {_kr(card['balanceOre'])}\nGäller till och med {_date(card['expiresAt'])}.\n\n"

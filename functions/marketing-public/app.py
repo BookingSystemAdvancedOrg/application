@@ -55,7 +55,7 @@ from datetime import datetime, timezone
 
 from botocore.exceptions import BotoCoreError, ClientError
 
-from shared import bot_check, consent, dynamo, email_address, http, marketing as m, marketing_mail, request_guard, site, tenant
+from shared import bot_check, consent, dynamo, email_address, http, marketing as m, marketing_mail, messages, request_guard, site, tenant
 from shared import marketing_offer as offer
 
 logger = logging.getLogger()
@@ -177,14 +177,14 @@ def _signed_link(path, payload):
 
 def _mail(ctx, sid, email, name, template):
     """One email from the restaurant (code, or why there is none)."""
-    restaurant = ctx.tenant.get("name") or "Restaurangen"
+    restaurant = messages.restaurant_name(ctx.tenant, ctx.location)
     branding = ctx.tenant.get("branding") or {}
     unsubscribe_url = _signed_link("m/u", {"k": "u", "t": ctx.tenant_id, "s": sid, "c": None})
     subject, text, html_body = m.render_email(
         template, tenant_row={"branding": {k: branding.get(k) for k in ("primaryColor", "logoUrl") if branding.get(k)}},
         restaurant=restaurant, values={"förnamn": m.first_name(name) or "där", "restaurang": restaurant},
         menu_items={}, site_url=None, link_for=lambda i, url: url, unsubscribe_url=unsubscribe_url,
-        postal_address=marketing_mail.sender_identity(ctx.tenant))
+        postal_address=marketing_mail.sender_identity(ctx.tenant), legal_name=ctx.tenant.get("name"))
     message_id = marketing_mail.send(
         to=email, subject=subject, text=text, html_body=html_body, sender=marketing_mail.from_address(restaurant),
         reply_to=ctx.tenant.get("replyToEmail") or ctx.tenant.get("contactEmail"),
@@ -199,7 +199,7 @@ def _mail(ctx, sid, email, name, template):
 
 
 def _code_template(ctx, terms, code, expires, *, confirm_url):
-    restaurant = ctx.tenant.get("name") or "Restaurangen"
+    restaurant = messages.restaurant_name(ctx.tenant, ctx.location)
     percent = int(terms["percent"])
     notes = [f"Gäller till och med {offer.last_day(expires)}"]
     if int(terms.get("minOrderOre") or 0):
@@ -225,7 +225,7 @@ def _code_template(ctx, terms, code, expires, *, confirm_url):
 
 
 def _info_template(ctx, used):
-    restaurant = ctx.tenant.get("name") or "Restaurangen"
+    restaurant = messages.restaurant_name(ctx.tenant, ctx.location)
     text = ("Hej {förnamn}!\n\nDen här e-postadressen har redan använt vårt välkomsterbjudande, så vi kan "
             "tyvärr inte skicka en ny kod." if used else
             "Hej {förnamn}!\n\nRabattkoden som skickades till den här e-postadressen har gått ut, och "

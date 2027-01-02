@@ -1622,6 +1622,11 @@ components:
               checkedInAt: *id001
               qr: *id001
               priceOre: *id005
+              gifted:
+                type: boolean
+                description: >-
+                  K18 only, present (true) when this ticket was received as a gift: money from a resale or a
+                  cancellation goes to the card that bought it, not to the holder.
               pendingTransferId: *id001
               pendingTransfer:
                 type: object

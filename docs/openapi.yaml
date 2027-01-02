@@ -111,7 +111,7 @@ paths:
         '400':
           $ref: '#/components/responses/AuthBadRequest'
         '401':
-          $ref: '#/components/responses/AuthUnauthorized'
+          $ref: '#/components/responses/LoginUnauthorized'
         '403':
           $ref: '#/components/responses/AuthForbidden'
         '429':
@@ -16212,6 +16212,27 @@ components:
             invalidChallenge:
               value:
                 error: invalid challenge response
+    LoginUnauthorized:
+      description: >-
+        Cognito rejected the credentials. An invitation's temporary password that has
+        expired answers the same `error` with `code: invite_expired`: the restaurant's
+        owner (or Booqy, for an owner) sends a new invitation.
+      headers:
+        Cache-Control:
+          $ref: '#/components/headers/CacheControlNoStore'
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorResponse'
+          examples:
+            wrongPassword:
+              value:
+                error: invalid username or password
+                code: invalid_username_or_password
+            inviteExpired:
+              value:
+                error: invalid username or password
+                code: invite_expired
     AuthUnauthorized:
       description: Cognito rejected the credentials or refresh token.
       headers:

@@ -689,7 +689,7 @@ def test_the_buyer_is_told_when_the_ticket_they_gave_away_is_sold(env):
     assert buy_listed(env, [LISTING])[0] == 200 and pay(env, order_id=BUYER)["result"] == "issued"
     (mail,) = [c["notice"] for c in env.mail.calls if c["notice"]["kind"] == "events-tickets.refunded"]
     assert mail["to"] == "sara@example.se" and mail["subject"] == "En biljett du gav bort är såld"
-    assert "En biljett du gav bort till Vinmiddag är såld vidare." in mail["text"]
+    assert "En biljett till Vinmiddag som du gav bort är såld vidare." in mail["text"]
     assert "kortet du betalade med" in mail["text"]
     bought = next(t["ticketId"] for t in tickets(env) if t["orderId"] == BUYER)
     assert "giftedFrom" not in ticket_row(env, bought)

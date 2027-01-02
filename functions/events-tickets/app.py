@@ -973,7 +973,8 @@ def _notify_holders(tenant_id, job):
                 f"{_restaurant(tenant_id, location)} "
                 f"{_when(et.iso(occ_start), location) if occ_start else ''} är tyvärr inställt.\n\n"
                 + (f"{job['message']}\n\n" if job.get("message") else "")
-                + "Biljetten du fick gäller inte längre. Pengarna går tillbaka till den som köpte den.\n")
+                + "Biljetten du fick gäller inte längre."
+                + (" Pengarna går tillbaka till den som köpte den." if int(ticket.get("priceOre") or 0) else "") + "\n")
         try:
             _notify(tenant_id, job["locationId"], "events-tickets.cancelled", transfer["toEmail"],
                     f"Inställt: {ev.get('title', 'evenemang')}", text)
@@ -2169,7 +2170,7 @@ def _notify_seller(tenant_id, seller, count, gifted, ore, ev):
     title = ev.get("title", "evenemanget")
     if gifted and gifted == count:
         subject = "En biljett du gav bort är såld" if count == 1 else "Biljetter du gav bort är sålda"
-        sold = (f"{'En biljett' if count == 1 else f'{count} biljetter'} du gav bort till {title} "
+        sold = (f"{'En biljett' if count == 1 else f'{count} biljetter'} till {title} som du gav bort "
                 f"{'är såld' if count == 1 else 'är sålda'} vidare")
     else:
         subject = "Din biljett är såld"

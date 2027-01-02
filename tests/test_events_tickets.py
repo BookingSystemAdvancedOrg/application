@@ -2226,6 +2226,17 @@ def test_an_erased_gift_holder_is_not_mailed(env):
     assert call(env, "GET", L + "/jobs/{jobId}", params=jp, claims=OWNER_A)[1]["done"] is True
 
 
+def test_the_holder_of_a_free_gift_is_not_told_that_money_goes_back(env):
+    published(env, ticketTypes=FREE)
+    assert buy(env)[0] == 200
+    first = sorted(t["ticketId"] for t in tickets(env))[0]
+    give(env, token_of(env), first, "01TRANSFERAAAAAAAAAAAAAAAA", "van@example.se")
+    cancel_the_date(env)
+    env.api.handler({"job": "sweep"})
+    (holder,) = [m for m in cancel_mails(env) if m["to"] == "van@example.se"]
+    assert "gäller inte längre." in holder["text"] and "Pengarna" not in holder["text"]
+
+
 def test_guest_mails_name_the_restaurant_not_only_the_location(env):
     boto3.resource("dynamodb", region_name=REGION).Table("test-tenant").update_item(
         Key={"PK": f"TENANT#{TENANT_A}", "SK": "PROFILE"}, UpdateExpression="SET #n = :n",

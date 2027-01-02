@@ -240,6 +240,7 @@
    "setup": "printers",
    "keywords": [
     "skrivaren svarar inte",
+    "ej ansluten",
     "skriver inte ut",
     "utskriften gick inte",
     "kvittoskrivare fungerar inte",
@@ -253,13 +254,14 @@
     "klart",
     "att göra"
    ],
-   "answer": "Står det Svarar inte är skrivaren inte i kontakt med Booqy. Notor som väntar skrivs ut så fort skrivaren är tillbaka. Booqy fungerar med Star (CloudPRNT, till exempel mC-Print3) och Epson (Server Direct Print, till exempel TM-m30III) som har internet.",
+   "answer": "Står det Ej ansluten är skrivaren inte i kontakt med Booqy. Notor som väntar skrivs ut så fort skrivaren är tillbaka. Booqy fungerar med Star (CloudPRNT, till exempel mC-Print3) och Epson (Server Direct Print, till exempel TM-m30III) som har internet.",
    "steps": [
-    "Kontrollera kabeln och att skrivaren har internet.",
+    "Kontrollera att skrivaren är på, kabeln och att den har internet.",
+    "Tryck Anslut på skrivarens kort: där står alla värden som ska in i skrivaren.",
     "Star: kontrollera att CloudPRNT är på och att Server-URL är exakt rätt.",
     "Epson: fyll i användarnamn (ID) och lösenord under autentisering, spara och starta om skrivaren.",
     "Tryck Testutskrift igen.",
-    "Skrivs bara vissa rätter inte ut? Kolla Skickas till: Ingen bong betyder att inget skrivs ut.",
+    "Skrivs bara vissa rätter inte ut? Under Vad skickas vart? visas rätter med Ingen bong under sin kategori. Tryck Ändra till Kök så skrivs de ut.",
     "En obetald eller avbruten beställning skrivs aldrig ut.",
     "Fungerar det ändå inte: Står det Booqys fel i felrutan: tryck Rapportera till Booqy, så tar vi det."
    ],
@@ -1659,7 +1661,7 @@
    "steps": [
     "Öppna Inställningar, välj Beställning och sedan Kvittoskrivare.",
     "Tryck Lägg till skrivare och välj Kök, Dryck eller Annat. Ge den ett namn och tryck Lägg till.",
-    "Skriv in uppgifterna som visas i skrivaren direkt, de visas bara en gång.",
+    "Skriv in uppgifterna som visas i skrivaren direkt. Lösenordet visas bara en gång; tryck Anslut på skrivarens kort för att få ett nytt.",
     "Tryck Testutskrift för att se att den fungerar.",
     "Under Vad skickas vart? väljer du med ett tryck vilken skrivare varje kategori går till.",
     "Har ni ingen skrivare än, tryck Inga skrivare än. Steget står kvar i Kom igång tills en skrivare finns."
@@ -3922,7 +3924,7 @@
     "dag",
     "dagens"
    ],
-   "answer": "Omsättningen finns på Statistik under Omsättning.",
+   "answer": "Omsättningen finns på Statistik under Omsättning. Den räknar det som betalats via Booqy: onlinebeställningar och catering. Bordsbeställningar och drop-in betalas i er egen kassa och räknas inte.",
    "steps": [],
    "actions": [
     {
@@ -4059,7 +4061,7 @@
     "månaden",
     "månadens"
    ],
-   "answer": "Omsättningen finns på Statistik under Omsättning.",
+   "answer": "Omsättningen finns på Statistik under Omsättning. Den räknar det som betalats via Booqy: onlinebeställningar och catering. Bordsbeställningar och drop-in betalas i er egen kassa och räknas inte.",
    "steps": [],
    "actions": [
     {
@@ -4582,14 +4584,14 @@
    "area": "bestallningar"
   },
   {
-   "id": "features-bestallningar-BestallningarPage:omsattning-idag:kpi",
+   "id": "features-bestallningar-BestallningarPage:betalt-online-idag:kpi",
    "kind": "element",
    "route": "/bestallningar",
-   "title": "Omsättning idag",
+   "title": "Betalt online idag",
    "where": "Beställningar",
    "text": "",
    "highlight": [
-    "help:kpi:omsattning-idag"
+    "help:kpi:betalt-online-idag"
    ],
    "audience": "all",
    "feature": "ordering",
@@ -8155,15 +8157,29 @@
    "area": "telefon"
   },
   {
-   "id": "features-printers-PrinterTiles:skriv-in-i-skrivaren:heading",
+   "id": "features-printers-PrinterTiles:visa-nytt-losenord:button",
    "kind": "element",
    "route": "/installningar",
    "hash": "skrivare",
-   "title": "Skriv in i skrivaren",
+   "title": "Visa nytt lösenord",
    "where": "Inställningar, Beställning, Kvittoskrivare",
-   "text": "Lösenordet visas bara nu.",
+   "text": "Det gamla slutar gälla. Behövs bara om skrivaren ska ställas in på nytt.",
    "highlight": [
-    "text:Skriv in i skrivaren"
+    "text:Visa nytt lösenord"
+   ],
+   "audience": "owner",
+   "feature": "ordering"
+  },
+  {
+   "id": "features-printers-PrinterTiles:testutskrift:button",
+   "kind": "element",
+   "route": "/installningar",
+   "hash": "skrivare",
+   "title": "Testutskrift",
+   "where": "Inställningar, Beställning, Kvittoskrivare",
+   "text": "",
+   "highlight": [
+    "text:Testutskrift"
    ],
    "audience": "owner",
    "feature": "ordering"
@@ -8267,7 +8283,7 @@
    "route": "/statistik",
    "title": "Omsättning",
    "where": "Statistik",
-   "text": "Betalda beställningar och levererad catering i perioden, inklusive moms. Bara ägaren ser beloppen.",
+   "text": "Betalt via Booqy i perioden: onlinebeställningar och levererad catering, inklusive moms, idag inräknat. Bordsbeställningar och drop-in betalas i er egen kassa och finns i kassans rapporter. Bara ägaren ser beloppen.",
    "highlight": [
     "help:kpi:omsattning"
    ],

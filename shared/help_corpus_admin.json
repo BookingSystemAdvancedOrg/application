@@ -3924,7 +3924,7 @@
     "dag",
     "dagens"
    ],
-   "answer": "Omsättningen finns på Statistik under Omsättning. Den räknar det som betalats via Booqy: onlinebeställningar och catering. Bordsbeställningar och drop-in betalas i er egen kassa och räknas inte.",
+   "answer": "Omsättningen finns på Statistik under Omsättning. Den räknar onlinebeställningar betalda via Booqy och levererad catering, även före betald faktura. Bordsbeställningar och drop-in betalas i er egen kassa och räknas inte.",
    "steps": [],
    "actions": [
     {
@@ -4061,7 +4061,7 @@
     "månaden",
     "månadens"
    ],
-   "answer": "Omsättningen finns på Statistik under Omsättning. Den räknar det som betalats via Booqy: onlinebeställningar och catering. Bordsbeställningar och drop-in betalas i er egen kassa och räknas inte.",
+   "answer": "Omsättningen finns på Statistik under Omsättning. Den räknar onlinebeställningar betalda via Booqy och levererad catering, även före betald faktura. Bordsbeställningar och drop-in betalas i er egen kassa och räknas inte.",
    "steps": [],
    "actions": [
     {
@@ -8283,7 +8283,7 @@
    "route": "/statistik",
    "title": "Omsättning",
    "where": "Statistik",
-   "text": "Betalt via Booqy i perioden: onlinebeställningar och levererad catering, inklusive moms, idag inräknat. Bordsbeställningar och drop-in betalas i er egen kassa och finns i kassans rapporter. Bara ägaren ser beloppen.",
+   "text": "Bokningar för dagar i perioden som inte är avbokade (räknas på besöksdagen). Uteblivna räknas med, påbörjade bokningar som aldrig blev klara inte.",
    "highlight": [
     "help:kpi:omsattning"
    ],
